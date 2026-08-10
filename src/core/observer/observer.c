@@ -157,13 +157,60 @@ state_observation_t observer_snapshot(internal_observer_t *obs,
         o.n_top = n_active < 8 ? n_active : 8;
         o.top_amplitudes = calloc(o.n_top, sizeof(double));
         o.top_hypotheses = calloc(o.n_top, sizeof(waste_id_t));
-        /* TODO: populate from population iteration API */
+        if (o.top_amplitudes && o.top_hypotheses) {
+            /* Collect all active hypotheses with scores */
+            typedef struct { waste_id_t id; double score; } hyp_score_t;
+            hyp_score_t *scores = calloc(n_active, sizeof(hyp_score_t));
+            if (scores) {
+                size_t idx = 0;
+                /* Iterate through population nodes */
+                for (waste_id_t try_id = 1; idx < n_active && try_id < 1000; try_id++) {
+                    const hypothesis_state_t *h = population_get(pop, try_id);
+                    if (h && h->status == HYP_ACTIVE) {
+                        scores[idx].id = h->id;
+                        scores[idx].score = h->prior_score + h->support - h->contradiction;
+                        idx++;
+                    }
+                }
+                /* Selection sort top-K by score descending */
+                for (size_t i = 0; i < o.n_top && i < idx; i++) {
+                    size_t best = i;
+                    for (size_t j = i + 1; j < idx; j++) {
+                        if (scores[j].score > scores[best].score) best = j;
+                    }
+                    if (best != i) {
+                        hyp_score_t tmp = scores[i];
+                        scores[i] = scores[best];
+                        scores[best] = tmp;
+                    }
+                    o.top_amplitudes[i] = scores[i].score;
+                    o.top_hypotheses[i] = scores[i].id;
+                }
+                /* Compute entropy and effective rank from score distribution */
+                double sum = 0.0;
+                for (size_t i = 0; i < idx; i++) sum += scores[i].score > 0 ? scores[i].score : 1e-10;
+                if (sum > 0) {
+                    double ent = 0.0;
+                    for (size_t i = 0; i < idx; i++) {
+                        double p = (scores[i].score > 0 ? scores[i].score : 1e-10) / sum;
+                        if (p > 0) ent -= p * log(p);
+                    }
+                    o.entropy = ent;
+                    o.effective_rank = exp(ent);
+                }
+                /* Conflict density: pairs with opposing decisions */
+                size_t conflicts = 0;
+                for (size_t i = 0; i < idx; i++) {
+                    for (size_t j = i + 1; j < idx; j++) {
+                        if ((scores[i].score > 0.5) != (scores[j].score > 0.5)) conflicts++;
+                    }
+                }
+                size_t total_pairs = idx > 1 ? (idx * (idx - 1)) / 2 : 1;
+                o.conflict_density = (double)conflicts / (double)total_pairs;
+                free(scores);
+            }
+        }
     }
-
-    /* Entropy from score distribution */
-    o.entropy = 0.0;
-    o.effective_rank = 1.0;
-    o.conflict_density = 0.0;
 
     return o;
 }

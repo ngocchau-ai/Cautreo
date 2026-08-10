@@ -113,15 +113,15 @@ integration: $(CORE_LIB) $(ENGINE_LIB) $(INT_BINS)
 $(INT_DIR)/agent_e2e_test.exe $(INT_DIR)/agent_context_runtime_test.exe: \
     $(INT_DIR)/%.exe: tests/integration/%.c $(CORE_LIB) $(ENGINE_LIB) $(AGENT_OBJS)
 	@if not exist "$(INT_DIR)" mkdir "$(INT_DIR)"
-	$(CC) $(CFLAGS) $< $(AGENT_OBJS) $(CORE_LIB) $(ENGINE_LIB) $(LIBS) $(HAL_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(AGENT_OBJS) $(ENGINE_LIB) $(CORE_LIB) $(LIBS) $(HAL_LIBS) $(SERVER_LIBS) -o $@
 
 $(INT_DIR)/server_socket_test.exe: tests/integration/server_socket_test.c $(SERVER_OBJS) $(CORE_LIB) $(ENGINE_LIB)
 	@if not exist "$(INT_DIR)" mkdir "$(INT_DIR)"
-	$(CC) $(CFLAGS) $< $(SERVER_OBJS) $(CORE_LIB) $(ENGINE_LIB) $(LIBS) $(HAL_LIBS) $(SERVER_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(SERVER_OBJS) $(ENGINE_LIB) $(CORE_LIB) $(LIBS) $(HAL_LIBS) $(SERVER_LIBS) -o $@
 
 $(INT_DIR)/%.exe: tests/integration/%.c $(CORE_LIB) $(ENGINE_LIB)
 	@if not exist "$(INT_DIR)" mkdir "$(INT_DIR)"
-	$(CC) $(CFLAGS) $< $(CORE_LIB) $(ENGINE_LIB) $(LIBS) $(HAL_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(ENGINE_LIB) $(CORE_LIB) $(LIBS) $(HAL_LIBS) $(SERVER_LIBS) -o $@
 
 all-tests: test integration
 	@echo "=== ALL TESTS COMPLETE ==="

@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
     int          use_remote = 0;
     const char  *remote_endpoint = NULL;
     const char  *remote_model    = NULL;
+    const char  *bit1_path       = NULL;
 
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "--model-dir") == 0 && i+1 < argc)
@@ -134,6 +135,8 @@ int main(int argc, char **argv) {
             ssd_cache = (uint64_t)atoi(argv[++i]) * 1024 * 1024 * 1024;
         else if (strcmp(argv[i], "--benchmark") == 0)
             benchmark = 1;
+        else if (strcmp(argv[i], "--bit1-path") == 0 && i+1 < argc)
+            bit1_path = argv[++i];
         else if (strcmp(argv[i], "--verbose") == 0)
             verbose = 1;
         else if (strcmp(argv[i], "--provider") == 0 && i+1 < argc) {
@@ -157,6 +160,7 @@ int main(int argc, char **argv) {
                 "  --ctx-size <n>      context length   (default: 512)\n"
                 "  --ssd-streaming     stream weights from SSD\n"
                 "  --ssd-cache-gb <n>  RAM cache budget (default: 8 GB)\n"
+                "  --bit1-path <file>  .bit1 compressed weights file\n"
                 "  --provider remote   use remote API (Ollama/OpenAI)\n"
                 "  --endpoint <url>    remote API endpoint\n"
                 "  --model-name <name> remote model name\n"
@@ -239,6 +243,7 @@ int main(int argc, char **argv) {
 
     if (n_parts > 0) { eo.model_parts = parts; eo.n_model_parts = n_parts; }
     else               eo.model_path = model_path;
+    eo.bit1_path = bit1_path;
 
     /* Engine create */
     double t0 = now_sec();

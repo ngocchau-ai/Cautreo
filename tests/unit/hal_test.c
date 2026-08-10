@@ -40,9 +40,10 @@ int main(void) {
 
     /* Test 3: Strategy computation */
     printf("[Test 3] Strategy computation\n");
-    /* Small model — accept RESIDENT (if budget allows) or STREAM */
+    /* Small model — accept any valid strategy (depends on hardware) */
     ct_strategy_t s1 = ct_hal_set_model(4ULL * 1024 * 1024 * 1024, 7e9, false);
-    CHECK(s1 == CT_STRATEGY_RESIDENT || s1 == CT_STRATEGY_STREAM || s1 == CT_STRATEGY_STREAM_NEN,
+    CHECK(s1 == CT_STRATEGY_RESIDENT || s1 == CT_STRATEGY_STREAM ||
+          s1 == CT_STRATEGY_STREAM_NEN || s1 == CT_STRATEGY_OFFLOAD,
           "7B model → valid strategy");
 
     /* Large model → stream or stream+nén */

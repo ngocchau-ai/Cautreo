@@ -148,6 +148,19 @@ double population_score(const hypothesis_population_t *pop, waste_id_t id) {
     return 0.0;
 }
 
+bool population_set_score(hypothesis_population_t *pop, waste_id_t id, double new_score) {
+    if (!pop) return false;
+    if (new_score < 0.0) new_score = 0.0;
+    if (new_score > 1.0) new_score = 1.0;
+    for (size_t i = 0; i < pop->count; i++) {
+        if (pop->nodes[i].state.id == id && pop->nodes[i].used) {
+            pop->nodes[i].state.prior_score = new_score;
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t population_active_count(const hypothesis_population_t *pop) {
     if (!pop) return 0;
     size_t n = 0;

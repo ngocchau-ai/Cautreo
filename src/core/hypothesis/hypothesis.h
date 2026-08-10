@@ -58,6 +58,9 @@ bool population_prune(hypothesis_population_t *pop, waste_id_t id);
 /* Score a hypothesis */
 double population_score(const hypothesis_population_t *pop, waste_id_t id);
 
+/* Set prior_score of a hypothesis (returns true on success) */
+bool population_set_score(hypothesis_population_t *pop, waste_id_t id, double new_score);
+
 /* Counts */
 size_t population_active_count(const hypothesis_population_t *pop);
 size_t population_dormant_count(const hypothesis_population_t *pop);

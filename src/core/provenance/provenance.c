@@ -154,9 +154,70 @@ uint64_t event_store_count(const event_store_t *store, event_type_t type) {
 }
 
 event_t *event_store_get(const event_store_t *store, uint64_t event_id) {
-    (void)store;
-    (void)event_id;
-    /* TODO: binary search on sorted event IDs */
+    if (!store || !store->path) return NULL;
+    FILE *f = fopen(store->path, "rb");
+    if (!f) return NULL;
+
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    rewind(f);
+
+    while (ftell(f) < fsize) {
+        event_t ev = {0};
+        uint32_t desc_len, span_len, plen;
+
+        if (fread(&ev.type, sizeof(ev.type), 1, f) != 1) break;
+        if (fread(&ev.event_id, sizeof(ev.event_id), 1, f) != 1) break;
+        if (fread(&ev.timestamp, sizeof(ev.timestamp), 1, f) != 1) break;
+        if (fread(&ev.entity_id, sizeof(ev.entity_id), 1, f) != 1) break;
+
+        if (fread(&desc_len, sizeof(desc_len), 1, f) != 1) break;
+        ev.description = NULL;
+        if (desc_len > 0) {
+            ev.description = malloc(desc_len + 1);
+            if (ev.description) { fread(ev.description, 1, desc_len, f); ev.description[desc_len] = '\0'; }
+        } else {
+            fseek(f, desc_len, SEEK_CUR);
+        }
+
+        if (fread(&span_len, sizeof(span_len), 1, f) != 1) {
+            free(ev.description); break;
+        }
+        ev.source_span = NULL;
+        if (span_len > 0) {
+            ev.source_span = malloc(span_len + 1);
+            if (ev.source_span) { fread(ev.source_span, 1, span_len, f); ev.source_span[span_len] = '\0'; }
+        } else {
+            fseek(f, span_len, SEEK_CUR);
+        }
+
+        if (fread(&plen, sizeof(plen), 1, f) != 1) {
+            free(ev.description); free(ev.source_span); break;
+        }
+        ev.payload = NULL;
+        ev.payload_len = plen;
+        if (plen > 0) {
+            ev.payload = malloc(plen);
+            if (ev.payload) fread(ev.payload, 1, plen, f);
+        }
+
+        if (ev.event_id == event_id) {
+            /* Found it — return a copy */
+            event_t *result = calloc(1, sizeof(event_t));
+            if (result) {
+                *result = ev;
+                fclose(f);
+                return result;
+            }
+        }
+
+        /* Not a match — free and continue */
+        free(ev.description);
+        free(ev.source_span);
+        free(ev.payload);
+    }
+
+    fclose(f);
     return NULL;
 }
 

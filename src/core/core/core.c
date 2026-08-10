@@ -132,7 +132,7 @@ bool engine_apply_transition(waste_engine_t *engine,
         const hypothesis_state_t *h = population_get(engine->population, hypothesis_id);
         if (!h) return false;
         double new_score = h->prior_score + (1.0 - h->prior_score) * 0.2;
-        /* TODO: set_score API */
+        population_set_score(engine->population, hypothesis_id, new_score);
         record_transition(engine, type, hypothesis_id, 0, new_score - h->prior_score, reason);
         return true;
     }
@@ -140,6 +140,7 @@ bool engine_apply_transition(waste_engine_t *engine,
         const hypothesis_state_t *h = population_get(engine->population, hypothesis_id);
         if (!h) return false;
         double new_score = h->prior_score * 0.5;
+        population_set_score(engine->population, hypothesis_id, new_score);
         record_transition(engine, type, hypothesis_id, 0, new_score - h->prior_score, reason);
         return true;
     }

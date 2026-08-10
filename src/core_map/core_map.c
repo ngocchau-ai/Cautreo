@@ -8,6 +8,7 @@
 #include "core_map.h"
 #include "../hal/hal.h"
 #include "../telemetry/telemetry.h"
+#include "../engine/engine.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -399,11 +400,38 @@ ct_bootstrap_core_map_t *ct_core_map_create(
 #endif
 
     /* 3. Calibration (nếu có engine) */
-    /* TODO: Chạy 5-10 prompt ngắn để đo TTFT, tok/s, RAM, SSD IO */
     map->calibration.valid = false;
+    map->calibration.n_samples = 0;
     if (engine) {
-        /* Placeholder: sẽ tích hợp với engine sau */
-        map->calibration.n_samples = 0;
+        /* Chạy 5 prompt ngắn để đo TTFT + tok/s */
+        static const char *cal_prompts[] = {"Hello", "1+1=", "What is C?", "Test", "Go"};
+        double total_tps = 0.0;
+        double total_ttft = 0.0;
+        uint32_t valid_samples = 0;
+        for (int ci = 0; ci < 5; ci++) {
+            size_t prompt_tok = 0;
+            int32_t *tokens = ct_engine_tokenize(engine, cal_prompts[ci], &prompt_tok);
+            if (!tokens || prompt_tok == 0) { free(tokens); continue; }
+            ct_generation_t gen = {0};
+            double t0 = ct_wall_time_seconds();
+            if (ct_engine_generate(engine, tokens, prompt_tok, 8, 0.0f, &gen) && gen.n_tokens > 0) {
+                double t1 = ct_wall_time_seconds();
+                double elapsed = t1 - t0;
+                if (elapsed > 0.001) {
+                    total_ttft += elapsed * 1000.0; /* ms */
+                    total_tps += (double)gen.n_tokens / elapsed;
+                    valid_samples++;
+                }
+            }
+            ct_engine_free_generation(&gen);
+            ct_engine_free_tokens(tokens);
+        }
+        if (valid_samples > 0) {
+            map->calibration.ttft_ms = total_ttft / valid_samples;
+            map->calibration.tok_per_sec = total_tps / valid_samples;
+            map->calibration.n_samples = valid_samples;
+            map->calibration.valid = true;
+        }
     }
 
     /* 4. Workspace fingerprint */

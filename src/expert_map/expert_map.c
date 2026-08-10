@@ -176,10 +176,19 @@ int ct_expert_map_predict(
     /* Copy top-K transitions, sorted by probability */
     uint32_t count = node->topk_count < max_predictions ? node->topk_count : max_predictions;
 
-    /* Simple copy (topk already sorted by insertion order, not probability) */
-    /* TODO: Sort by probability for better predictions */
+    /* Copy and sort by probability descending */
     for (uint32_t i = 0; i < count; i++) {
         out_predictions[i] = node->topk[i];
+    }
+    /* Insertion sort (small K, efficient enough) */
+    for (uint32_t i = 1; i < count; i++) {
+        ct_expert_transition_t key = out_predictions[i];
+        int j = (int)i - 1;
+        while (j >= 0 && out_predictions[j].probability < key.probability) {
+            out_predictions[j + 1] = out_predictions[j];
+            j--;
+        }
+        out_predictions[j + 1] = key;
     }
 
     return (int)count;

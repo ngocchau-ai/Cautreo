@@ -5,7 +5,7 @@ set CC=gcc
 set CFLAGS=-O2 -std=c11 -Wall -Wextra -I src -I src/core
 set CORE_LIB=build\libcautreo_core.a
 set ENGINE_LIB=build\libcautreo_engine.a
-set LIBS=-lm -fopenmp -lpsapi -ladvapi32
+set LIBS=-lm -fopenmp -lpsapi -ladvapi32 -lws2_32
 
 set INT_DIR=build\integration
 if not exist %INT_DIR% mkdir %INT_DIR%
