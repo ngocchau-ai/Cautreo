@@ -75,6 +75,7 @@ int ct_wvs_record_access(ct_wvs_t *wvs, const char *key);
 
 /* Tra cứu hotness của một key. Returns CT_HOTNESS_RARE nếu không tìm thấy. */
 ct_hotness_t ct_wvs_get_hotness(const ct_wvs_t *wvs, const char *key);
+bool ct_wvs_get_hotness_score(const ct_wvs_t *wvs, const char *key, float *score);
 
 /* Lấy precision đề xuất cho key. */
 const char *ct_wvs_get_precision(const ct_wvs_t *wvs, const char *key);

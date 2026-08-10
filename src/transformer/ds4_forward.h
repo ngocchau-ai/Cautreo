@@ -25,6 +25,7 @@ extern "C" {
 /* Forward declaration — caller includes wvs/wvs.h and awm/awm.h */
 struct ct_wvs_s;
 struct ct_awm_s;
+struct ct_precision_observer_t;
 
 typedef struct ds4_ctx ds4_ctx_t;
 
@@ -61,6 +62,11 @@ void ds4_set_bit1_path(ds4_ctx_t *c, const char *path);
  * WVS update + proactive expansion happen at window boundaries
  * instead of a fixed token interval. Default: 256. */
 void ds4_set_ctx_window_size(ds4_ctx_t *c, uint32_t window_size);
+
+/* Attach a validated OBSERVE-only event sink. Invalid/DISABLED/ENFORCE sinks
+ * detach fail-closed. Configure only while forward calls are quiesced; the
+ * borrowed observer must remain alive until it is detached and calls quiesce. */
+void ds4_set_precision_observer(ds4_ctx_t *c, struct ct_precision_observer_t *observer);
 
 /* Forward one token, returns logits[n_vocab]. NULL on error.
  * pos: absolute position in sequence (0-indexed).

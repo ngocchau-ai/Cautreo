@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
@@ -49,6 +50,56 @@ int main(void) {
     CHECK(ct_kv_len(c2) == 2, "loaded len 2");
     ct_kv_get(c2, 0, 0, k2, v2);
     CHECK(k2[0] == 0.0f, "loaded value");
+    ct_kv_destroy(c2);
+
+    /* A failed load must neither accept incompatible layouts nor mutate state. */
+    ct_kv_config_t incompatible = cfg;
+    incompatible.head_dim++;
+    c2 = ct_kv_create(&incompatible);
+    CHECK(c2 != NULL && !ct_kv_load(c2, "build/test_kv.bin"), "reject incompatible checkpoint");
+    CHECK(ct_kv_len(c2) == 0, "incompatible load is transactional");
+    ct_kv_destroy(c2);
+
+    /* Header n_tokens is at byte 36 in checkpoint v1. */
+    FILE *bad = fopen("build/test_kv.bin", "r+b");
+    uint32_t oversize = cfg.max_ctx + 1;
+    CHECK(bad != NULL && fseek(bad, 36, SEEK_SET) == 0 &&
+          fwrite(&oversize, sizeof(oversize), 1, bad) == 1 && fclose(bad) == 0,
+          "construct oversize checkpoint");
+    c2 = ct_kv_create(&cfg);
+    CHECK(c2 != NULL && !ct_kv_load(c2, "build/test_kv.bin"), "reject n_tokens above max_ctx");
+    CHECK(ct_kv_len(c2) == 0, "oversize load is transactional");
+    ct_kv_destroy(c2);
+
+    bad = fopen("build/test_kv.bin", "wb");
+    CHECK(bad != NULL && fwrite("CTKV", 1, 4, bad) == 4 && fclose(bad) == 0,
+          "construct truncated checkpoint");
+    c2 = ct_kv_create(&cfg);
+    CHECK(c2 != NULL && !ct_kv_load(c2, "build/test_kv.bin"), "reject truncated checkpoint");
+    ct_kv_destroy(c2);
+
+    /* Checksum and exact-EOF failures must leave an already populated cache intact. */
+    CHECK(ct_kv_save(c, "build/test_kv.bin"), "resave valid checkpoint");
+    c2 = ct_kv_create(&cfg);
+    CHECK(c2 != NULL && ct_kv_append(c2, 0, 5, k, v), "populate transactional load target");
+    bad = fopen("build/test_kv.bin", "r+b");
+    unsigned char byte = 0;
+    CHECK(bad != NULL && fseek(bad, 64, SEEK_SET) == 0 && fread(&byte, 1, 1, bad) == 1 &&
+          (byte ^= 0x5a, fseek(bad, 64, SEEK_SET) == 0) && fwrite(&byte, 1, 1, bad) == 1 && fclose(bad) == 0,
+          "construct checksum mismatch");
+    CHECK(!ct_kv_load(c2, "build/test_kv.bin") && ct_kv_len(c2) == 6,
+          "checksum failure is transactional");
+    CHECK(ct_kv_get(c2, 0, 5, k2, v2) && k2[31] == 31.0f && v2[31] == 62.0f,
+          "checksum failure preserves tensors");
+    ct_kv_destroy(c2);
+
+    CHECK(ct_kv_save(c, "build/test_kv.bin"), "resave before trailing-byte test");
+    bad = fopen("build/test_kv.bin", "ab");
+    CHECK(bad != NULL && fwrite("x", 1, 1, bad) == 1 && fclose(bad) == 0,
+          "construct trailing data");
+    c2 = ct_kv_create(&cfg);
+    CHECK(c2 != NULL && !ct_kv_load(c2, "build/test_kv.bin"), "reject trailing checkpoint data");
+    CHECK(ct_kv_len(c2) == 0, "trailing-data load is transactional");
     ct_kv_destroy(c2);
 
     /* Compress */

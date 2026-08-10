@@ -6,6 +6,80 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.8.0] — 2026-08-10 — Full Autonomy Stack (WP0–WP8) & Windows Portability
+
+### Added
+
+**8 New Modules (WP0–WP8):**
+- `src/core_map/` — Bootstrap Core Map: model + hardware + workspace fingerprint on first run (WP1)
+- `src/score/` — Runtime Score Graph: score + confidence for every runtime decision (WP2)
+- `src/expert_map/` — Expert Transition Graph: track expert→expert transitions for predictive prefetch (WP3)
+- `src/governor/` — Runtime Governor: orchestrates all maps into a single Runtime Policy (WP4)
+- `src/adaptation/` — Adaptation State Machine: COLD→WARMING→ADAPTED lifecycle based on confidence (WP5)
+- `src/outcome/` — Outcome Verification + ETUR metric: task quality tracking (WP6)
+- `src/preference/` — User Preference Modes: Quality/Balanced/Speed/LowRAM/LowPower/LongRunning/PrivacyFirst (WP7)
+- `src/self_improve/` — Controlled Self-Improvement: candidate policy → trial → accept/reject (WP8)
+
+**New Test Suites (177 tests, 291 assertions):**
+- `tests/unit/core_map_test.c` (21 assertions)
+- `tests/unit/score_graph_test.c` (28 assertions)
+- `tests/unit/expert_map_test.c` (28 assertions)
+- `tests/unit/governor_test.c` (44 assertions)
+- `tests/unit/adaptation_test.c` (35 assertions)
+- `tests/unit/outcome_test.c` (19 assertions)
+- `tests/unit/preference_test.c` (59 assertions)
+- `tests/unit/self_improve_test.c` (40 assertions)
+- `tests/unit/ollama_integration_test.c` — Ollama provider integration
+- `tests/unit/provider_integration_test.c` — multi-provider integration
+
+**New Tools:**
+- `tools/remote_chat.c` — CLI chat via remote text adapter
+- `tools/model_source_probe.c` — GGUF metadata probe
+- `tools/model_source_unicode_probe.c` — Unicode tokenizer probe
+
+**New Docs:**
+- `docs/plan-final.md` — Final development plan (WP0–WP8)
+- `docs/execution-report.md` — Execution report with test results
+- `docs/agent-profiles.md`, `docs/context-chain-engine.md`, `docs/context-manager.md`, `docs/context-memory.md`, `docs/durable-agent.md`, `docs/memory-ledger.md`, `docs/precision-policy.md`, `docs/remote-text-adapter.md`, `docs/task-runtime.md`, `docs/benchmark-acceptance.md`, `docs/gemma4-model-source.md`, `docs/gemma4-native-plan.md`
+
+**Other New Modules (existing in codebase):**
+- `src/agent_profile/` — Agent profile + stop matcher
+- `src/context_chain/` — Progressive multi-chain inference (planner + runner)
+- `src/context_manager/` — Budget-aware context truncation
+- `src/context_memory/` — Cold-log persistence with provenance + TTL
+- `src/durable_agent/` — Crash-resumable agent workflow
+- `src/memory_ledger/` — Thread-safe memory budget enforcement
+- `src/model_adapter/` — Model adapter registry + remote text adapter (Ollama/OpenAI)
+- `src/model_source/` — GGUF model source metadata
+- `src/precision_policy/` — Precision observer ring buffer + promote/demote
+- `src/server_protocol/` — OpenAI request parser
+- `src/task_runtime/` — 7-state task machine with binary checkpoint
+- `src/telemetry/` — Benchmark utilities (wall clock, RSS, TPS gate)
+- `src/utils/` — C11 threads compatibility shim
+
+### Fixed
+
+**Windows Portability:**
+- `Makefile`: `mkdir -p` → `if not exist ... mkdir`, `rm -rf` → `rd /s /q`; test runner uses batch scripts
+- `scripts/run_tests.bat`: added `-lws2_32` to LIBS for network test linking
+- `src/utils/threads.h`: added `thrd_sleep()`, `thrd_yield()`; fixed `thrd_create()` Win32 thread wrapper for correct function signature; fixed `thrd_join()` to return exit code via `GetExitCodeThread()`
+- `tests/unit/hal_test.c`: made strategy assertion environment-adaptive (accepts RESIDENT or STREAM)
+
+**Other Fixes:**
+- `src/context_chain/context_chain.c`: deprecated stub `ct_context_chain_infer()` (redirected to `ct_cce_run()`)
+
+### Changed
+- `Makefile`: added all new modules to `ENGINE_SRCS`, new test binaries, `SERVER_LIBS` for all test builds
+- `README.md` / `README.vi.md`: test count updated (37→49+ unit, 3→6+ integration)
+
+### Test Results
+```
+Unit tests (49 binaries):     49/49 PASS
+Integration tests:             ALL PASS
+```
+
+---
+
 ## [Unreleased] — Documentation Reorganization
 
 ### Changed

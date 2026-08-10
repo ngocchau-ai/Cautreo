@@ -25,6 +25,7 @@
 #include "gguf/gguf.h"
 #include "wvs/wvs.h"
 #include "awm/awm.h"
+#include "precision_policy/precision_policy.h"
 
 #include <immintrin.h>
 #include <math.h>
@@ -540,6 +541,7 @@ struct ds4_ctx {
     uint32_t token_count;    /* for periodic WVS decay */
     uint32_t ctx_window_size; /* Phase E: large-context window (default 256) */
     uint32_t tokens_in_window;/* tokens processed in current window */
+    ct_precision_observer_t *precision_observer; /* borrowed, observe-only */
 
     /* Raw MXFP4 bytes for cached routed experts.
      * Each slot = one expert: gate + up + down raw bytes.
@@ -568,6 +570,10 @@ struct ds4_ctx {
     /* ── .bit1 1-bit compressed weights (optional, replaces GGUF expert reads) ── */
     bit1_reader_t *bit1;      /* NULL = use GGUF split for expert weights */
 };
+
+void ds4_set_precision_observer(ds4_ctx_t *c, ct_precision_observer_t *observer) {
+    if (c) c->precision_observer = observer&&ct_precision_observer_attachable(observer)?observer:NULL;
+}
 
 ds4_ctx_t *ds4_create(const gguf_split_t *split, uint32_t ctx_size) {
     if (!split) return NULL;
@@ -1763,6 +1769,22 @@ static void ds4_layer(ds4_ctx_t *c, uint32_t l, uint32_t pos) {
                 snprintf(name, sizeof(name), "blk.%u.ffn_down_exps.weight", l);
                 bool ok_d = read_expert_matrix_f32(s, name, c->wd_e, N_FF, N_EMBD, (uint32_t)eid);
                 if (!ok_g || !ok_u || !ok_d) continue;
+            }
+
+            if (c->precision_observer) {
+                ct_precision_observer_event_t ev={0};
+                ev.layer=l; ev.expert=(uint32_t)eid; ev.topk_rank=k;
+                ev.routing_score=has_router?c->router[eid]:0.0f;
+                ev.cache_hit=from_cache;
+                uint8_t observed_format=from_cache?fused_format:exp_precision(c,l,(uint32_t)eid);
+                ev.current_precision=observed_format==1?CT_PRECISION_Q1_0:CT_PRECISION_MXFP4;
+                ev.resident_bytes=from_cache?c->exp_cache_stride:0;
+                if (c->wvs) {
+                    char exp_key[64];
+                    snprintf(exp_key,sizeof(exp_key),"blk.%u.exp_%d",l,eid);
+                    (void)ct_wvs_get_hotness_score(c->wvs,exp_key,&ev.hotness);
+                }
+                (void)ct_precision_observer_emit(c->precision_observer,&ev);
             }
 
             /* SwiGLU — fused dequant+matvec when from_cache, else f32 matvec */

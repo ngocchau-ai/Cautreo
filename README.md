@@ -334,6 +334,7 @@ bench_streaming:                  95.8% cache hit rate
 | [Architecture](docs/en/architecture.md) | English |
 | [Design Philosophy](docs/en/design-philosophy.md) | English |
 | [Server API](docs/en/server-api.md) | English |
+| [Agent Profiles](docs/agent-profiles.md) | English |
 | [Architecture (VI)](docs/architecture.md) | Vietnamese |
 | [Design Philosophy (VI)](docs/design-philosophy.md) | Vietnamese |
 | [Server API (VI)](docs/server-api.md) | Vietnamese |

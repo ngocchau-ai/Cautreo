@@ -21,6 +21,7 @@
 #include "wvs/wvs.h"
 #include "awm/awm.h"
 #include "hal/hal.h"
+#include "telemetry/telemetry.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -35,6 +36,9 @@ struct ct_engine {
     ct_engine_options_t opts;
     ct_model_info_t     info;
     bool               loaded;
+
+    const ct_model_adapter_ops_t *adapter_ops;
+    void                         *adapter_ctx;
 
     /* Architecture dispatch (model-agnostic) */
     const ct_arch_ops_t *arch_ops;   /* ops vtable (NULL = no backend) */
@@ -123,6 +127,17 @@ ct_engine_t *ct_engine_create(const ct_engine_options_t *opts) {
     /* Ensure built-in architecture backends are registered. */
     ct_arch_register_builtins();
 
+    if (e->opts.adapter_name) {
+        e->adapter_ops = ct_model_adapter_find(e->opts.adapter_name);
+        if (!e->adapter_ops ||
+            !e->adapter_ops->open(&e->opts.adapter_spec,
+                                  e->opts.adapter_user_data, &e->adapter_ctx)) {
+            free(e->kv_tokens);
+            free(e);
+            return NULL;
+        }
+    }
+
     e->wvs = NULL;
     e->awm = NULL;
 
@@ -131,6 +146,8 @@ ct_engine_t *ct_engine_create(const ct_engine_options_t *opts) {
 
 void ct_engine_destroy(ct_engine_t *e) {
     if (!e) return;
+    if (e->adapter_ops && e->adapter_ctx)
+        e->adapter_ops->close(e->adapter_ctx);
     if (e->arch_ops && e->arch_ctx) {
         e->arch_ops->free(e->arch_ctx);
     }
@@ -157,6 +174,31 @@ void ct_engine_destroy(ct_engine_t *e) {
 bool ct_engine_load(ct_engine_t *e) {
     if (!e) return false;
     if (e->loaded) return true;
+
+    if (e->adapter_ops && e->adapter_ctx) {
+        ct_model_adapter_info_t ai;
+        memset(&ai, 0, sizeof(ai));
+        if (!e->adapter_ops->load(e->adapter_ctx, &ai)) return false;
+        e->info.n_params = ai.n_params;
+        e->info.n_active_params = ai.n_active_params;
+        e->info.model_bytes = ai.model_bytes;
+        e->info.n_layers = ai.n_layers;
+        e->info.n_experts = ai.n_experts;
+        e->info.n_active_experts = ai.n_active_experts;
+        e->info.n_vocab = ai.n_vocab;
+        e->info.is_moe = ai.is_moe;
+        if (ai.max_context && ai.max_context != e->kv_cap) {
+            int32_t *new_tokens = (int32_t *)realloc(e->kv_tokens,
+                (size_t)ai.max_context * sizeof(int32_t));
+            if (!new_tokens) return false;
+            e->kv_tokens = new_tokens;
+            e->kv_cap = ai.max_context;
+            e->kv.ctx_size = ai.max_context;
+        }
+        e->loaded = true;
+        e->info.is_loaded = true;
+        return true;
+    }
 
     /* --- Split GGUF path (DeepSeek-V4-Flash multi-part MXFP4) --- */
     if (e->opts.backend == CT_BACKEND_GGUF &&
@@ -342,12 +384,14 @@ bool ct_engine_is_loaded(const ct_engine_t *e) {
 const ct_model_info_t *ct_engine_model_info(const ct_engine_t *e) {
     return e ? &e->info : NULL;
 }
+uint64_t ct_engine_adapter_capabilities(const ct_engine_t *e){return e&&e->adapter_ops&&e->adapter_ops->struct_size>=sizeof(ct_model_adapter_ops_t)?e->adapter_ops->capabilities:0;}
 
 /* ---------------------------------------------------------------------------
  * Tokenization (simple UTF-8 byte fallback; real tokenizers plug in per arch)
  * ------------------------------------------------------------------------- */
 int32_t *ct_engine_tokenize(ct_engine_t *e, const char *text, size_t *n_tokens) {
-    (void)e;
+    if (e && e->adapter_ops && e->adapter_ops->tokenize)
+        return e->adapter_ops->tokenize(e->adapter_ctx, text, n_tokens);
     if (!text) { if (n_tokens) *n_tokens = 0; return NULL; }
     size_t len = strlen(text);
     if (len == 0) { if (n_tokens) *n_tokens = 0; return NULL; }
@@ -360,7 +404,8 @@ int32_t *ct_engine_tokenize(ct_engine_t *e, const char *text, size_t *n_tokens) 
 }
 
 char *ct_engine_detokenize(ct_engine_t *e, const int32_t *tokens, size_t n_tokens) {
-    (void)e;
+    if (e && e->adapter_ops && e->adapter_ops->detokenize)
+        return e->adapter_ops->detokenize(e->adapter_ctx, tokens, n_tokens);
     if (!tokens || n_tokens == 0) {
         char *s = (char *)malloc(1);
         if (s) s[0] = '\0';
@@ -435,6 +480,23 @@ bool ct_engine_generate(ct_engine_t *e,
     memset(out, 0, sizeof(*out));
     out->n_prompt_tokens = n_prompt;
 
+    if (e->adapter_ops && e->adapter_ctx) {
+        if (!e->loaded) return false;
+        if (!e->adapter_ops->generate(e->adapter_ctx, prompt, n_prompt,
+                                      max_tokens, temperature,
+                                      &out->tokens, &out->n_tokens)) return false;
+        out->n_prompt_tokens_processed = n_prompt;
+        out->n_gen_tokens = out->n_tokens;
+        ct_model_adapter_metrics_t metrics;
+        memset(&metrics, 0, sizeof(metrics));
+        if (e->adapter_ops->metrics && e->adapter_ops->metrics(e->adapter_ctx, &metrics)) {
+            out->prefill_tps = metrics.prefill_tps;
+            out->gen_tps = metrics.decode_tps;
+            out->timing_scope = metrics.timing_scope;
+        }
+        return true;
+    }
+
     /* --- Architecture backend path (split GGUF via arch ops) --- */
     if (e->arch_ops && e->arch_ctx) {
         e->arch_ops->reset(e->arch_ctx);
@@ -442,17 +504,24 @@ bool ct_engine_generate(ct_engine_t *e,
         const float *logits = NULL;
 
         /* Prefill */
+        double prefill_start = ct_wall_time_seconds();
         for (size_t i = 0; i < n_prompt; i++) {
             logits = e->arch_ops->forward(e->arch_ctx, prompt[i], (uint32_t)i);
             if (e->kv_len < e->kv_cap) e->kv_tokens[e->kv_len++] = prompt[i];
         }
         out->n_prompt_tokens_processed = n_prompt;
+        double prefill_end = ct_wall_time_seconds();
+        double prefill_elapsed = (prefill_start > 0.0 && prefill_end > prefill_start) ?
+                                 prefill_end - prefill_start : 0.0;
+        out->prefill_seconds = prefill_elapsed;
+        if (prefill_elapsed > 0.0) out->prefill_tps = (double)n_prompt / prefill_elapsed;
 
         uint32_t gen = max_tokens;
         if (e->kv_len + gen > e->kv_cap) { gen = (uint32_t)(e->kv_cap - e->kv_len); out->truncated = true; }
         out->tokens = (int32_t *)malloc((gen ? gen : 1) * sizeof(int32_t));
         if (!out->tokens) return false;
 
+        double decode_start = ct_wall_time_seconds();
         for (uint32_t i = 0; i < gen; i++) {
             int32_t tok = 0;
             if (logits) {
@@ -466,7 +535,11 @@ bool ct_engine_generate(ct_engine_t *e,
         }
         out->n_tokens = gen;
         out->n_gen_tokens = gen;
-        out->gen_tps = 0.0;
+        double decode_end = ct_wall_time_seconds();
+        double decode_elapsed = (decode_start > 0.0 && decode_end > decode_start) ?
+                                decode_end - decode_start : 0.0;
+        out->decode_seconds = decode_elapsed;
+        if (decode_elapsed > 0.0) out->gen_tps = (double)gen / decode_elapsed;
         return true;
     }
 
@@ -476,11 +549,17 @@ bool ct_engine_generate(ct_engine_t *e,
         e->kv_len = 0;
 
         const float *logits = NULL;
+        double prefill_start = ct_wall_time_seconds();
         for (size_t i = 0; i < n_prompt; i++) {
             logits = ct_transformer_forward(e->tf, prompt[i], (uint32_t)i);
             e->kv_tokens[e->kv_len++] = prompt[i];
         }
         out->n_prompt_tokens_processed = n_prompt;
+        double prefill_end = ct_wall_time_seconds();
+        double prefill_elapsed = (prefill_start > 0.0 && prefill_end > prefill_start) ?
+                                 prefill_end - prefill_start : 0.0;
+        out->prefill_seconds = prefill_elapsed;
+        if (prefill_elapsed > 0.0) out->prefill_tps = (double)n_prompt / prefill_elapsed;
 
         uint32_t gen = max_tokens;
         if (e->kv_len + gen > e->kv_cap) {
@@ -490,6 +569,7 @@ bool ct_engine_generate(ct_engine_t *e,
         out->tokens = (int32_t *)malloc((gen ? gen : 1) * sizeof(int32_t));
         if (!out->tokens) return false;
 
+        double decode_start = ct_wall_time_seconds();
         for (uint32_t i = 0; i < gen; i++) {
             int32_t tok = 0;
             if (logits) {
@@ -502,7 +582,11 @@ bool ct_engine_generate(ct_engine_t *e,
         }
         out->n_tokens = gen;
         out->n_gen_tokens = gen;
-        out->gen_tps = 0.0;
+        double decode_end = ct_wall_time_seconds();
+        double decode_elapsed = (decode_start > 0.0 && decode_end > decode_start) ?
+                                decode_end - decode_start : 0.0;
+        out->decode_seconds = decode_elapsed;
+        if (decode_elapsed > 0.0) out->gen_tps = (double)gen / decode_elapsed;
         return true;
     }
 
@@ -546,6 +630,18 @@ bool ct_engine_generate_stream(ct_engine_t *e,
                                uint32_t max_tokens, float temperature,
                                ct_generate_callback_t callback, void *userdata) {
     if (!e || !callback) return false;
+
+    if (e->adapter_ops && e->adapter_ctx) {
+        ct_generation_t gen;
+        if (!ct_engine_generate(e, prompt, n_prompt, max_tokens, temperature, &gen))
+            return false;
+        if (!callback(-1, false, userdata)) { ct_engine_free_generation(&gen); return true; }
+        for (size_t i = 0; i < gen.n_tokens; i++) {
+            if (!callback(gen.tokens[i], i + 1 == gen.n_tokens, userdata)) break;
+        }
+        ct_engine_free_generation(&gen);
+        return true;
+    }
 
     /* --- Architecture backend path --- */
     if (e->arch_ops && e->arch_ctx) {
@@ -627,6 +723,8 @@ bool ct_engine_generate_stream(ct_engine_t *e,
  * ------------------------------------------------------------------------- */
 bool ct_engine_kv_reset(ct_engine_t *e) {
     if (!e) return false;
+    if (e->adapter_ops && e->adapter_ops->kv_reset)
+        if (!e->adapter_ops->kv_reset(e->adapter_ctx)) return false;
     e->kv_len = 0;
     return true;
 }
@@ -636,7 +734,7 @@ bool ct_engine_kv_save(ct_engine_t *e, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return false;
     bool ok = (fwrite(e->kv_tokens, sizeof(int32_t), e->kv_len, f) == e->kv_len);
-    fclose(f);
+    if (fflush(f) != 0 || fclose(f) != 0) ok = false;
     return ok;
 }
 
@@ -644,29 +742,48 @@ bool ct_engine_kv_load(ct_engine_t *e, const char *path) {
     if (!e || !path) return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    size_t n = fread(e->kv_tokens, sizeof(int32_t), e->kv_cap, f);
-    fclose(f);
+    int32_t *tokens = (int32_t *)malloc((e->kv_cap ? e->kv_cap : 1) * sizeof(int32_t));
+    if (!tokens) { fclose(f); return false; }
+    size_t n = fread(tokens, sizeof(int32_t), e->kv_cap, f);
+    int extra = fgetc(f);
+    bool ok = !ferror(f) && extra == EOF && fclose(f) == 0;
+    if (!ok) { free(tokens); return false; }
+    memcpy(e->kv_tokens, tokens, n * sizeof(int32_t));
+    free(tokens);
     e->kv_len = n;
     return true;
 }
 
 bool ct_engine_kv_reuse(ct_engine_t *e) {
+    return e && ct_engine_kv_reuse_capability(e) == CT_ENGINE_KV_REUSE_SESSION_LOCAL;
+}
+
+ct_engine_kv_reuse_capability_t ct_engine_kv_reuse_capability(const ct_engine_t *e) {
     (void)e;
-    /* KV reuse is a no-op by default; real impl re-uses KV cache from
-     * previous generation for multi-turn conversation. */
-    return true;
+    /* No current backend exposes a restore/reuse contract. Returning success
+     * here would silently pretend token history is an attention KV cache. */
+    return CT_ENGINE_KV_REUSE_UNSUPPORTED;
 }
 
 /* ---------------------------------------------------------------------------
  * Memory / streaming
  * ------------------------------------------------------------------------- */
 uint64_t ct_engine_memory_used(const ct_engine_t *e) {
-    (void)e;
+    if (e && e->adapter_ops && e->adapter_ops->metrics) {
+        ct_model_adapter_metrics_t metrics;
+        memset(&metrics, 0, sizeof(metrics));
+        if (e->adapter_ops->metrics(e->adapter_ctx, &metrics)) return metrics.memory_bytes;
+    }
     return 0; /* TODO: query arch backend for actual memory usage */
 }
 
 uint64_t ct_engine_memory_budget(const ct_engine_t *e) {
     return e ? e->kv.ctx_size * 1024 : 0;
+}
+
+bool ct_engine_memory_report(const ct_engine_t *e, ct_memory_ledger_report_t *out) {
+    if (!e || !e->opts.memory_ledger || !out) return false;
+    return ct_memory_ledger_report(e->opts.memory_ledger, ct_process_rss_bytes(), out);
 }
 
 bool ct_engine_is_streaming(const ct_engine_t *e) {

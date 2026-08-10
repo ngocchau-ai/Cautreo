@@ -1,0 +1,8 @@
+#include "memory_ledger/memory_ledger.h"
+#include "engine/engine.h"
+#include "utils/threads.h"
+#include <stdio.h>
+static int f;
+#define C(x) do{if(!(x)){printf("FAIL %d %s\n",__LINE__,#x);f++;}}while(0)
+typedef struct{ct_memory_ledger_t*l;int loops;}arg_t;static int race(void*x){arg_t*a=x;for(int i=0;i<a->loops;i++){uint64_t id;if(ct_memory_ledger_reserve(a->l,CT_MEM_SCRATCH,1,&id)==CT_MEM_OK){C(ct_memory_ledger_commit(a->l,id)==CT_MEM_OK);C(ct_memory_ledger_release(a->l,id)==CT_MEM_OK);}}return 0;}
+int main(void){ct_memory_ledger_t*l=ct_memory_ledger_create(100);uint64_t a,b;C(l);C(ct_memory_ledger_reserve(l,CT_MEM_KV,60,&a)==CT_MEM_OK);C(ct_memory_ledger_reserve(l,CT_MEM_CONTEXT,41,&b)==CT_MEM_BUDGET);C(ct_memory_ledger_commit(l,a)==CT_MEM_OK);C(ct_memory_ledger_commit(l,a)==CT_MEM_STALE);C(ct_memory_ledger_reset(l,100)==CT_MEM_BUSY);C(ct_memory_ledger_release(l,a)==CT_MEM_OK);C(ct_memory_ledger_release(l,a)==CT_MEM_STALE);arg_t x={l,1000};thrd_t t[4];for(int i=0;i<4;i++)thrd_create(&t[i],race,&x);for(int i=0;i<4;i++)thrd_join(t[i],0);ct_memory_ledger_report_t r;C(ct_memory_ledger_report(l,1234,&r));uint64_t sum=0;for(int i=0;i<CT_MEM_REGION_COUNT;i++)sum+=r.region_current[i];C(!r.current&&!r.committed&&!r.live_transactions&&sum==r.current&&r.peak>=60&&r.untracked_rss_bytes==1234);C(ct_memory_ledger_reset(l,UINT64_MAX)==CT_MEM_OK);C(ct_memory_ledger_reserve(l,CT_MEM_SERVER,UINT64_MAX,&a)==CT_MEM_OK);C(ct_memory_ledger_reserve(l,CT_MEM_SERVER,1,&b)==CT_MEM_OVERFLOW);C(ct_memory_ledger_release(l,a)==CT_MEM_OK);ct_memory_ledger_destroy(l);printf("memory ledger: %d failures\n",f);return f?1:0;}

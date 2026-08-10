@@ -1,0 +1,34 @@
+{
+  "schema": "cautreo.real-artifact.v1",
+  "artifact": {
+    "path": "${ABSOLUTE_GGUF_PATH}",
+    "sha256": "${SHA256_HEX}",
+    "size_bytes": 0,
+    "gguf_architecture": "deepseek4",
+    "gguf_file_type": "${GGUF_FILE_TYPE}",
+    "split_parts": []
+  },
+  "runtime": {
+    "backend": "gguf",
+    "device": "cpu",
+    "threads": 12,
+    "context_tokens": 4096,
+    "prompt": "Hello",
+    "generated_tokens": 32,
+    "warmup_runs": 1,
+    "measured_runs": 5,
+    "median_min_tps": 15.0,
+    "p10_min_tps": 0.0,
+    "worst_min_tps": 0.0
+  },
+  "machine": {
+    "total_ram_bytes": 0,
+    "available_ram_bytes_before_load": 0,
+    "cpu": "${CPU_IDENTIFIER}",
+    "cache_state": "cold_or_warm_must_be_recorded"
+  },
+  "commands": {
+    "smoke_non_release": "build\\bench\\bench_real_gate.exe --provider local --model \"${ABSOLUTE_GGUF_PATH}\" --threads 12 --gen-tokens 8 --warmup 1 --runs 1 --smoke --required-tps 15",
+    "release": "build\\bench\\bench_real_gate.exe --provider local --model \"${ABSOLUTE_GGUF_PATH}\" --threads 12 --gen-tokens 32 --warmup 1 --runs 5 --required-tps 15"
+  }
+}

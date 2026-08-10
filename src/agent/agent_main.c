@@ -4,6 +4,7 @@
  * Usage:
  *   cautreo-agent.exe --model <path.gguf> [--system "..."] [--verbose]
  *   cautreo-agent.exe --model-parts p1.gguf --model-parts p2.gguf ...
+ *   cautreo-agent.exe --model <path.gguf> --profile profiles/chatml.json
  */
 
 #include "engine/engine.h"
@@ -21,6 +22,7 @@ int main(int argc, char **argv) {
     const char *parts[MAX_PARTS];
     int         n_parts     = 0;
     const char *system_prompt = "You are a helpful AI assistant powered by CAUTREO.";
+    const char *profile_path = NULL;
     uint32_t    threads     = 4;
     uint32_t    ctx_size    = 4096;
     int         verbose     = 0;
@@ -32,6 +34,8 @@ int main(int argc, char **argv) {
             if (n_parts < MAX_PARTS) parts[n_parts++] = argv[++i];
         } else if (strcmp(argv[i], "--system") == 0 && i+1 < argc) {
             system_prompt = argv[++i];
+        } else if (strcmp(argv[i], "--profile") == 0 && i+1 < argc) {
+            profile_path = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i+1 < argc) {
             threads = (uint32_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ctx-size") == 0 && i+1 < argc) {
@@ -42,7 +46,8 @@ int main(int argc, char **argv) {
     }
 
     if (!model_path && n_parts == 0) {
-        fprintf(stderr, "Usage: cautreo-agent --model <path.gguf> | --model-parts <p1> ...\n");
+        fprintf(stderr, "Usage: cautreo-agent --model <path.gguf> | --model-parts <p1> ... "
+                        "[--profile <profile.json>]\n");
         return 1;
     }
 
@@ -79,6 +84,17 @@ int main(int argc, char **argv) {
     policy.max_iterations    = 16;
 
     ct_agent_options_t agent_opts = {0};
+    ct_agent_profile_t profile;
+    if (profile_path) {
+        char profile_error[160];
+        if (!ct_agent_profile_load_file(&profile, profile_path,
+                                        profile_error, sizeof(profile_error))) {
+            fprintf(stderr, "[agent] invalid profile: %s\n", profile_error);
+            ct_engine_destroy(engine);
+            return 1;
+        }
+        agent_opts.profile = &profile;
+    }
     agent_opts.system_prompt    = system_prompt;
     agent_opts.max_history_turns = 32;
     agent_opts.max_gen_tokens   = 256;

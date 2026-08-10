@@ -19,7 +19,9 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
-DEFAULT_EXCLUDED = frozenset({".git", "build", "__pycache__", ".venv"})
+DEFAULT_EXCLUDED = frozenset(
+    {".git", ".internal", ".tmp", "build", "__pycache__", ".venv"}
+)
 
 _FUNC_RE = re.compile(
     r"^(?P<ret>[A-Za-z_][\w\s\*]*?)\s+"

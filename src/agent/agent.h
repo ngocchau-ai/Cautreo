@@ -15,6 +15,7 @@
 
 #include "engine/engine.h"
 #include "core/core.h"
+#include "agent_profile/agent_profile.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +44,12 @@ typedef struct {
  * ------------------------------------------------------------------------- */
 typedef struct ct_agent ct_agent_t;
 
+typedef enum {
+    CT_AGENT_CONTEXT_LEGACY = 0,
+    CT_AGENT_CONTEXT_MANAGER,
+    CT_AGENT_CONTEXT_CCE
+} ct_agent_context_mode_t;
+
 /* ---------------------------------------------------------------------------
  * Agent options
  * ------------------------------------------------------------------------- */
@@ -53,6 +60,9 @@ typedef struct {
     float       temperature;       /* default: 0.0 (greedy) */
     bool        use_waste_core;    /* enable WASTE reasoning (default: true) */
     bool        verbose;           /* log reasoning steps */
+    const ct_agent_profile_t *profile; /* optional; copied by ct_agent_create */
+    ct_agent_context_mode_t context_mode; /* default legacy; CCE is sync-chat only */
+    uint32_t cce_max_chains; /* 0 = planner default/unlimited */
 } ct_agent_options_t;
 
 /* ---------------------------------------------------------------------------
@@ -77,6 +87,24 @@ bool ct_agent_chat_stream(ct_agent_t *agent,
                           const char *user_msg,
                           ct_generate_callback_t callback,
                           void *userdata);
+
+typedef enum {
+    CT_AGENT_FINISH_COMPLETE = 0,
+    CT_AGENT_FINISH_STOP,
+    CT_AGENT_FINISH_ABORTED,
+    CT_AGENT_FINISH_ERROR
+} ct_agent_finish_reason_t;
+
+/* Decoded text streaming. Data callbacks have done=false. Exactly one terminal
+ * callback has done=true on complete/stop; callback false aborts immediately,
+ * returns false, and does not commit a partial turn to history. */
+typedef bool (*ct_agent_text_callback_t)(const char *text, size_t text_len,
+                                         bool done,
+                                         ct_agent_finish_reason_t reason,
+                                         void *userdata);
+bool ct_agent_chat_stream_text(ct_agent_t *agent, const char *user_msg,
+                               ct_agent_text_callback_t callback,
+                               void *userdata);
 
 /* ---------------------------------------------------------------------------
  * Session management

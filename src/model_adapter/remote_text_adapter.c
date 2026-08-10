@@ -1,0 +1,59 @@
+#define _CRT_SECURE_NO_WARNINGS
+#include "model_adapter/remote_text_adapter.h"
+#include "model_adapter/remote_json.h"
+#include "telemetry/telemetry.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define close_sock closesocket
+typedef SOCKET sock_t;
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#define close_sock close
+typedef int sock_t;
+#define INVALID_SOCKET (-1)
+#endif
+#define MAX_PROMPT (1024u*1024u)
+typedef struct{char host[256],base[256],model[256],key[512];uint16_t port;bool local_only;ct_remote_provider_t provider;uint32_t timeout_ms;size_t max_response;ct_model_adapter_metrics_t metrics;} remote_ctx;
+static bool cp(char*d,size_t z,const char*s){size_t n;if(!d||!s||(n=strlen(s))>=z)return false;memcpy(d,s,n+1);return true;}
+static bool local_host(const char*h){return !strcmp(h,"127.0.0.1")||!strcmp(h,"localhost")||!strcmp(h,"::1");}
+static bool loopback_addr(const struct sockaddr*a){if(a->sa_family==AF_INET)return (ntohl(((const struct sockaddr_in*)a)->sin_addr.s_addr)>>24)==127;
+#ifdef AF_INET6
+if(a->sa_family==AF_INET6){static const unsigned char v6[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};return !memcmp(&((const struct sockaddr_in6*)a)->sin6_addr,v6,16);}
+#endif
+return false;}
+static bool valid_utf8(const unsigned char*s,size_t n){for(size_t i=0;i<n;){unsigned c=s[i++];if(!c)return false;if(c<0x80)continue;unsigned need=c>=0xc2&&c<=0xdf?1:c>=0xe0&&c<=0xef?2:c>=0xf0&&c<=0xf4?3:99;if(need==99||i+need>n)return false;for(unsigned k=0;k<need;k++)if((s[i+k]&0xc0)!=0x80)return false;if(need==2&&c==0xe0&&s[i]<0xa0)return false;if(need==2&&c==0xed&&s[i]>=0xa0)return false;if(need==3&&c==0xf0&&s[i]<0x90)return false;if(need==3&&c==0xf4&&s[i]>=0x90)return false;i+=need;}return true;}
+static bool parse_uri(const char*u,char*h,size_t hz,uint16_t*port,char*b,size_t bz){if(!u||strncmp(u,"http://",7))return false;const char*p=u+7,*slash=strchr(p,'/'),*end=slash?slash:p+strlen(p),*colon=NULL;if(memchr(p,'@',(size_t)(end-p)))return false;for(const char*q=p;q<end;q++){unsigned char c=(unsigned char)*q;if(c<=0x20||c>=0x7f)return false;if(*q==':')colon=q;}size_t hn=(size_t)((colon?colon:end)-p);if(!hn||hn>=hz)return false;memcpy(h,p,hn);h[hn]=0;unsigned long po=80;if(colon){char x[8],*e;size_t n=(size_t)(end-colon-1);if(!n||n>=sizeof(x))return false;memcpy(x,colon+1,n);x[n]=0;po=strtoul(x,&e,10);if(*e||!po||po>65535)return false;}if(slash&&(strchr(slash,'#')||strchr(slash,'\r')||strchr(slash,'\n')))return false;*port=(uint16_t)po;return cp(b,bz,slash?slash:"");}
+static char*escape_json(const char*s){size_t n=strlen(s),cap=n*6+1;char*out=malloc(cap),*p=out;if(!out)return NULL;for(;*s;s++){unsigned char c=(unsigned char)*s;if(c=='"'||c=='\\'){*p++='\\';*p++=(char)c;}else if(c=='\n'){*p++='\\';*p++='n';}else if(c=='\r'){*p++='\\';*p++='r';}else if(c=='\t'){*p++='\\';*p++='t';}else if(c<32){sprintf(p,"\\u%04x",c);p+=6;}else *p++=(char)c;}*p=0;return out;}
+static bool send_all(sock_t s,const char*p,size_t n){while(n){int k=send(s,p,(int)(n>INT_MAX?INT_MAX:n),0);if(k<=0)return false;p+=k;n-=(size_t)k;}return true;}
+static bool decode_chunked(char*b,size_t n,size_t*outn){size_t in=0,out=0;for(;;){size_t line=in;while(in+1<n&&!(b[in]=='\r'&&b[in+1]=='\n'))in++;if(in+1>=n||in==line)return false;char num[32];size_t z=in-line;if(z>=sizeof(num))return false;memcpy(num,b+line,z);num[z]=0;char*semi=strchr(num,';');if(semi)*semi=0;char*end=NULL;unsigned long long chunk=strtoull(num,&end,16);if(!end||end==num||*end||chunk>n)return false;in+=2;if(!chunk){if(n-in!=2||b[in]!='\r'||b[in+1]!='\n')return false;*outn=out;b[out]=0;return true;}if(chunk>n-in||in+(size_t)chunk+2>n)return false;memmove(b+out,b+in,(size_t)chunk);out+=(size_t)chunk;in+=(size_t)chunk;if(b[in]!='\r'||b[in+1]!='\n')return false;in+=2;}}
+static bool ci_name(const char*a,size_t n,const char*b){size_t z=strlen(b);if(n!=z)return false;for(size_t i=0;i<n;i++)if(tolower((unsigned char)a[i])!=tolower((unsigned char)b[i]))return false;return true;}
+static bool response_framing(const char*r,const char*sep,size_t*declared,bool*chunked){const char*p=strstr(r,"\r\n");if(!p||p>=sep)return false;p+=2;unsigned cln=0,ten=0;*declared=0;*chunked=false;while(p<sep){const char*e=strstr(p,"\r\n"),*colon;if(!e||e>sep||(colon=memchr(p,':',(size_t)(e-p)))==NULL)return false;const char*v=colon+1;while(v<e&&(*v==' '||*v=='\t'))v++;if(ci_name(p,(size_t)(colon-p),"Content-Length")){if(++cln>1||v==e)return false;size_t x=0;for(;v<e;v++){if(*v<'0'||*v>'9'||x>(SIZE_MAX-(size_t)(*v-'0'))/10)return false;x=x*10+(size_t)(*v-'0');}*declared=x;}else if(ci_name(p,(size_t)(colon-p),"Transfer-Encoding")){if(++ten>1||(size_t)(e-v)!=7||!ci_name(v,7,"chunked"))return false;*chunked=true;}p=e+2;}return (cln==1)^(ten==1);}
+static char*http_request(remote_ctx*c,const char*method,const char*path,const char*body,size_t*outn){
+#ifdef _WIN32
+ WSADATA w;if(WSAStartup(MAKEWORD(2,2),&w))return NULL;
+#endif
+ char ps[8];snprintf(ps,sizeof(ps),"%u",c->port);struct addrinfo hints={0},*ai=NULL;hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;if(getaddrinfo(c->host,ps,&hints,&ai))return NULL;sock_t s=INVALID_SOCKET;for(struct addrinfo*x=ai;x;x=x->ai_next){if(local_host(c->host)&&!loopback_addr(x->ai_addr))continue;s=socket(x->ai_family,x->ai_socktype,x->ai_protocol);if(s!=INVALID_SOCKET&&connect(s,x->ai_addr,(int)x->ai_addrlen)==0)break;if(s!=INVALID_SOCKET)close_sock(s);s=INVALID_SOCKET;}freeaddrinfo(ai);if(s==INVALID_SOCKET)return NULL;
+#ifdef _WIN32
+ DWORD tv=c->timeout_ms;setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&tv,sizeof(tv));setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&tv,sizeof(tv));
+#else
+ struct timeval tv={(time_t)(c->timeout_ms/1000),(suseconds_t)((c->timeout_ms%1000)*1000)};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+#endif
+ char full[512];snprintf(full,sizeof(full),"%s%s",c->base,path);size_t bn=body?strlen(body):0;size_t hc=strlen(c->key)+strlen(full)+strlen(c->host)+320;char*h=malloc(hc);if(!h){close_sock(s);return NULL;}int hn=snprintf(h,hc,"%s %s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n%s%s%s%s",method,full,c->host,c->key[0]?"Authorization: Bearer ":"",c->key,c->key[0]?"\r\n":"",body?"Content-Type: application/json\r\n":"");if(hn>0&&body)hn+=snprintf(h+(size_t)hn,hc-(size_t)hn,"Content-Length: %zu\r\n",bn);if(hn>0)hn+=snprintf(h+(size_t)hn,hc-(size_t)hn,"\r\n");bool ok=hn>0&&(size_t)hn<hc&&send_all(s,h,(size_t)hn)&&(!body||send_all(s,body,bn));memset(h,0,hc);free(h);char*r=ok?malloc(c->max_response+1):NULL;size_t used=0;if(r)while(used<c->max_response){int k=recv(s,r+used,(int)(c->max_response-used),0);if(k<0){ok=false;break;}if(!k)break;used+=(size_t)k;r[used]=0;char*done=strstr(r,"\r\n\r\n");if(done){size_t want=0;bool ch=false;if(!response_framing(r,done,&want,&ch)){ok=false;break;}size_t have=used-(size_t)(done+4-r);if(!ch&&have>=want)break;}}close_sock(s);if(!r||!ok||used==c->max_response){free(r);return NULL;}r[used]=0;char*sep=strstr(r,"\r\n\r\n");if(!sep||strncmp(r,"HTTP/1.1 200 ",13)){free(r);return NULL;}size_t declared=0;bool chunked=false;if(!response_framing(r,sep,&declared,&chunked)){free(r);return NULL;}size_t header=(size_t)(sep+4-r),actual=used-header;memmove(r,r+header,actual);if(!chunked){if(declared!=actual){free(r);return NULL;}r[actual]=0;}else if(!decode_chunked(r,actual,&actual)){free(r);return NULL;}*outn=actual;return r;}
+static bool ropen(const ct_model_adapter_spec_t*s,void*u,void**out){(void)u;if(!s||!out||s->abi_version!=CT_MODEL_ADAPTER_ABI_VERSION||!s->uri||!s->config||s->config_size<sizeof(ct_remote_text_config_t))return false;const ct_remote_text_config_t*cfg=s->config;if(cfg->provider!=CT_REMOTE_OPENAI&&cfg->provider!=CT_REMOTE_OLLAMA)return false;remote_ctx*c=calloc(1,sizeof(*c));if(!c)return false;if(!parse_uri(s->uri,c->host,sizeof(c->host),&c->port,c->base,sizeof(c->base))||(!local_host(c->host)&&!cfg->allow_insecure_remote_http)||!cp(c->model,sizeof(c->model),cfg->model)){free(c);return false;}const char*k=cfg->api_key;if((!k||!*k)&&cfg->api_key_env)k=getenv(cfg->api_key_env);if(k&&!cp(c->key,sizeof(c->key),k)){free(c);return false;}c->provider=cfg->provider;c->timeout_ms=cfg->timeout_ms?cfg->timeout_ms:30000;c->max_response=cfg->max_response_bytes?cfg->max_response_bytes:4*1024*1024;if(c->max_response>16*1024*1024){free(c);return false;}*out=c;return true;}
+static void rclose(void*x){if(x){remote_ctx*c=x;memset(c->key,0,sizeof(c->key));free(c);}}
+static bool rload(void*x,ct_model_adapter_info_t*i){remote_ctx*c=x;size_t n=0;char*em=escape_json(c->model);if(!em)return false;size_t z=strlen(em)+32;char*b=malloc(z);if(!b){free(em);return false;}snprintf(b,z,"{\"model\":\"%s\"}",em);free(em);char*r=c->provider==CT_REMOTE_OLLAMA?http_request(c,"POST","/api/show",b,&n):http_request(c,"GET","/v1/models",NULL,&n);free(b);if(!r)return false;bool ok=c->provider==CT_REMOTE_OLLAMA||ct_remote_json_openai_models_has_id(r,n,c->model);free(r);if(!ok)return false;memset(i,0,sizeof(*i));i->is_moe=false;i->max_context=MAX_PROMPT;return true;}
+static int32_t*rtok(void*x,const char*s,size_t*n){(void)x;if(!s||!n)return NULL;size_t z=strlen(s);if(!z||z>MAX_PROMPT||!valid_utf8((const unsigned char*)s,z))return NULL;int32_t*t=malloc(z*sizeof(*t));if(!t)return NULL;for(size_t i=0;i<z;i++)t[i]=(unsigned char)s[i];*n=z;return t;}
+static char*rdetok(void*x,const int32_t*t,size_t n){(void)x;if(!t||n>MAX_PROMPT)return NULL;char*s=malloc(n+1);if(!s)return NULL;for(size_t i=0;i<n;i++){if(t[i]<=0||t[i]>255){free(s);return NULL;}s[i]=(char)t[i];}if(!valid_utf8((const unsigned char*)s,n)){free(s);return NULL;}s[n]=0;return s;}
+static bool rgen(void*x,const int32_t*p,size_t np,uint32_t max,float temp,int32_t**out,size_t*n){remote_ctx*c=x;if(!c||!p||!np||np>MAX_PROMPT||!out||!n)return false;char*prompt=rdetok(c,p,np),*ep=prompt?escape_json(prompt):NULL,*em=escape_json(c->model);free(prompt);if(!ep||!em){free(ep);free(em);return false;}size_t cap=strlen(ep)+strlen(em)+512;char*b=malloc(cap);if(!b){free(ep);free(em);return false;}const char*path=c->provider==CT_REMOTE_OLLAMA?"/api/chat":"/v1/chat/completions";int written;if(c->provider==CT_REMOTE_OLLAMA)written=snprintf(b,cap,"{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"stream\":false,\"options\":{\"num_predict\":%u,\"temperature\":%.4f}}",em,ep,max,temp);else written=snprintf(b,cap,"{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"max_tokens\":%u,\"temperature\":%.4f}",em,ep,max,temp);free(ep);free(em);if(written<0||(size_t)written>=cap){free(b);return false;}size_t rn=0;double a=ct_wall_time_seconds();char*r=http_request(c,"POST",path,b,&rn);double z=ct_wall_time_seconds();free(b);if(!r)return false;size_t textn=0;char*text=c->provider==CT_REMOTE_OLLAMA?ct_remote_json_ollama_chat_content(r,rn,&textn):ct_remote_json_openai_chat_content(r,rn,&textn);free(r);if(!text||!textn||textn>MAX_PROMPT||!valid_utf8((const unsigned char*)text,textn)){free(text);return false;}int32_t*t=malloc(textn*sizeof(*t));if(!t){free(text);return false;}for(size_t i=0;i<textn;i++)t[i]=(unsigned char)text[i];free(text);*out=t;*n=textn;c->metrics.prompt_tokens=np;c->metrics.generated_tokens=textn;c->metrics.decode_tps=z>a?(double)textn/(z-a):0;return true;}
+static bool rmetrics(void*x,ct_model_adapter_metrics_t*m){if(!x||!m)return false;*m=((remote_ctx*)x)->metrics;m->timing_scope=CT_MODEL_TIMING_REMOTE_END_TO_END;return true;}
+static const ct_model_adapter_ops_t OPS={CT_MODEL_ADAPTER_ABI_VERSION,sizeof(ct_model_adapter_ops_t),"remote-text",ropen,rclose,rload,rtok,rdetok,rgen,NULL,rmetrics,CT_MODEL_ADAPTER_CAP_REMOTE_TEXT};
+bool ct_remote_text_adapter_register(void){return ct_model_adapter_register(&OPS);}

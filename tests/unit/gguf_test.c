@@ -63,6 +63,7 @@ static void write_synthetic_gguf(const char *path) {
     fwrite(data, 4, 8, f);
     fclose(f);
 }
+static void write_bad(const char*path,uint64_t nt,uint64_t nk,uint64_t name_len,uint32_t dims){FILE*f=fopen(path,"wb");uint32_t m=GGUF_MAGIC,v=3;fwrite(&m,4,1,f);fwrite(&v,4,1,f);fwrite(&nt,8,1,f);fwrite(&nk,8,1,f);if(nk==1)fwrite(&name_len,8,1,f);if(nt==1){fwrite(&name_len,8,1,f);if(name_len==1)fwrite("x",1,1,f);fwrite(&dims,4,1,f);}fclose(f);}
 
 int main(void) {
     printf("gguf_test.c\n");
@@ -88,6 +89,11 @@ int main(void) {
     CHECK(buf[0] == 1.0f && buf[7] == 8.0f, "tensor data");
 
     gguf_close(g);
+    write_bad(path,UINT64_MAX,0,0,0);CHECK(gguf_open(path)==NULL,"reject huge tensor count");
+    write_bad(path,0,1,UINT64_MAX,0);CHECK(gguf_open(path)==NULL,"reject huge metadata length");
+    write_bad(path,1,0,1,5);CHECK(gguf_open(path)==NULL,"reject tensor dimensions above four");
+    write_bad(path,1,0,1,2);CHECK(gguf_open(path)==NULL,"reject truncated tensor descriptor");
+    FILE *bad=fopen(path,"wb");fwrite("GGUF",1,4,bad);fclose(bad);CHECK(gguf_open(path)==NULL,"reject truncated header");
     remove(path);
 
     printf("=== Result: %d failures ===\n", failures);

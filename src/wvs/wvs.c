@@ -176,6 +176,18 @@ ct_hotness_t ct_wvs_get_hotness(const ct_wvs_t *wvs, const char *key) {
     return CT_HOTNESS_RARE;
 }
 
+bool ct_wvs_get_hotness_score(const ct_wvs_t *wvs,const char *key,float *score){
+    if(!wvs||!key||!score)return false;
+    uint32_t idx=wvs_hash(key,wvs->capacity);
+    for(uint32_t probe=0;probe<wvs->capacity;probe++){
+        uint32_t i=(idx+probe)%wvs->capacity;
+        const ct_wvs_entry_t*e=&wvs->slots[i];
+        if(!e->key[0])return false;
+        if(!strcmp(e->key,key)){*score=e->hotness_score;return true;}
+    }
+    return false;
+}
+
 const char *ct_wvs_get_precision(const ct_wvs_t *wvs, const char *key) {
     return ct_hotness_precision(ct_wvs_get_hotness(wvs, key));
 }

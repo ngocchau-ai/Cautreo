@@ -12,6 +12,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "model_adapter/model_adapter.h"
+#include "memory_ledger/memory_ledger.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,6 +76,12 @@ typedef struct {
     uint64_t     ssd_expert_cache_bytes;  /* routed-expert cache budget */
     /* KV compression */
     bool         use_compressed_kv;
+    /* M1 adapter path. NULL keeps the complete legacy GGUF/API behavior. */
+    const char  *adapter_name;
+    ct_model_adapter_spec_t adapter_spec;
+    void        *adapter_user_data;
+    /* Optional explicit ledger. The engine does not intercept malloc or own this handle. */
+    ct_memory_ledger_t *memory_ledger;
 } ct_engine_options_t;
 
 /* ---------------------------------------------------------------------------
@@ -109,6 +117,7 @@ bool ct_engine_load(ct_engine_t *e);
 void ct_engine_unload(ct_engine_t *e);
 bool ct_engine_is_loaded(const ct_engine_t *e);
 const ct_model_info_t *ct_engine_model_info(const ct_engine_t *e);
+uint64_t ct_engine_adapter_capabilities(const ct_engine_t *e);
 
 /* ---------------------------------------------------------------------------
  * Tokenization
@@ -127,6 +136,9 @@ typedef struct {
     size_t     n_prompt_tokens;
     double     prefill_tps;    /* tokens/sec during prefill */
     double     gen_tps;        /* tokens/sec during generation */
+    double     prefill_seconds;/* monotonic wall-clock prefill duration */
+    double     decode_seconds; /* monotonic wall-clock decode duration */
+    uint32_t   timing_scope;   /* CT_MODEL_TIMING_* for adapter generations */
     uint64_t   n_prompt_tokens_processed;
     uint64_t   n_gen_tokens;
     bool       truncated;
@@ -155,15 +167,22 @@ bool ct_engine_generate_stream(ct_engine_t *e,
  * KV cache management
  * ------------------------------------------------------------------------- */
 bool ct_engine_kv_reset(ct_engine_t *e);
-bool ct_engine_kv_save(ct_engine_t *e, const char *path);   /* disk KV checkpoint */
+/* Legacy token-history snapshot only; this does not serialize backend K/V tensors. */
+bool ct_engine_kv_save(ct_engine_t *e, const char *path);
 bool ct_engine_kv_load(ct_engine_t *e, const char *path);
-bool ct_engine_kv_reuse(ct_engine_t *e);                     /* live KV reuse for sessions */
+typedef enum {
+    CT_ENGINE_KV_REUSE_UNSUPPORTED = 0,
+    CT_ENGINE_KV_REUSE_SESSION_LOCAL = 1
+} ct_engine_kv_reuse_capability_t;
+ct_engine_kv_reuse_capability_t ct_engine_kv_reuse_capability(const ct_engine_t *e);
+bool ct_engine_kv_reuse(ct_engine_t *e); /* false unless a backend provides session-local reuse */
 
 /* ---------------------------------------------------------------------------
  * Memory / streaming
  * ------------------------------------------------------------------------- */
 uint64_t ct_engine_memory_used(const ct_engine_t *e);
 uint64_t ct_engine_memory_budget(const ct_engine_t *e);
+bool ct_engine_memory_report(const ct_engine_t *e, ct_memory_ledger_report_t *out);
 bool     ct_engine_is_streaming(const ct_engine_t *e);         /* SSD streaming active */
 uint64_t ct_engine_streaming_cache_hits(const ct_engine_t *e);
 uint64_t ct_engine_streaming_cache_misses(const ct_engine_t *e);

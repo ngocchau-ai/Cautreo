@@ -1,0 +1,11 @@
+{
+  "id": "chatml",
+  "system_prefix": "<|im_start|>system\n",
+  "user_prefix": "<|im_start|>user\n",
+  "assistant_prefix": "<|im_start|>assistant\n",
+  "message_suffix": "<|im_end|>\n",
+  "stop_strings": ["<|im_end|>", "<|endoftext|>"],
+  "max_context": 32768,
+  "reserve_output": 1024,
+  "memory_mode": "session"
+}

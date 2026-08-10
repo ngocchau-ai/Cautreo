@@ -67,7 +67,8 @@ int main(void) {
     CHECK(ct_engine_kv_save(e2, "build/test_kv.bin"), "kv save");
     ct_engine_kv_reset(e2);
     CHECK(ct_engine_kv_load(e2, "build/test_kv.bin"), "kv load");
-    CHECK(ct_engine_kv_reuse(e2), "kv reuse");
+    CHECK(ct_engine_kv_reuse_capability(e2) == CT_ENGINE_KV_REUSE_UNSUPPORTED, "kv reuse capability explicit");
+    CHECK(!ct_engine_kv_reuse(e2), "unsupported kv reuse fails closed");
 
     /* Memory (stub returns 0 until arch backend integration) */
     CHECK(ct_engine_memory_used(e2) == 0, "memory used stub");

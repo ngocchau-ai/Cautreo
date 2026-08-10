@@ -19,9 +19,8 @@
 #include <time.h>
 
 /* --- timing --- */
-static double now_sec(void) {
-    return (double)clock() / (double)CLOCKS_PER_SEC;
-}
+#include "telemetry/telemetry.h"
+static double now_sec(void) { return ct_wall_time_seconds(); }
 
 /* --- streaming counter callback (file scope, C11 compliant) --- */
 typedef struct { int n; } scb_ctx_t;
@@ -133,15 +132,10 @@ int main(void) {
 
         ct_engine_kv_reset(e);
         ct_generation_t gen = {0};
-        double t_gen = now_sec();
         ct_engine_generate(e, prompt, (size_t)n_p, (uint32_t)n_g, 0.0f, &gen);
-        double elapsed = now_sec() - t_gen;
-
-        double prefill_tps = elapsed > 0 ? (double)n_p / elapsed : 0;
-        double gen_tps     = elapsed > 0 ? (double)gen.n_tokens / elapsed : 0;
 
         printf("  P%-3d G%-3d  %10d %10d %10.1f %10.1f\n",
-               n_p, n_g, n_p, (int)gen.n_tokens, prefill_tps, gen_tps);
+               n_p, n_g, n_p, (int)gen.n_tokens, gen.prefill_tps, gen.gen_tps);
 
         ct_engine_free_generation(&gen);
         free(prompt);

@@ -38,6 +38,15 @@
 static uint32_t  rd_u32(const uint8_t **p) { uint32_t v; memcpy(&v, *p, 4); *p += 4; return v; }
 static uint64_t  rd_u64(const uint8_t **p) { uint64_t v; memcpy(&v, *p, 8); *p += 8; return v; }
 
+static bool read_exact(FILE *f, void *p, size_t n, uint64_t *remaining) {
+    if (!remaining || (uint64_t)n > *remaining || (n && fread(p,1,n,f)!=n)) return false;
+    *remaining -= n; return true;
+}
+static bool skip_exact(FILE *f, uint64_t n, uint64_t *remaining) {
+    if (!remaining || n>*remaining || n>INT64_MAX || FSEEK64(f,(int64_t)n,SEEK_CUR)!=0) return false;
+    *remaining-=n; return true;
+}
+
 gguf_file_t *gguf_open(const char *path) {
     if (!path) return NULL;
     FILE *fp = fopen(path, "rb");
@@ -47,9 +56,14 @@ gguf_file_t *gguf_open(const char *path) {
     if (!g) { fclose(fp); return NULL; }
     g->fp = fp;
     LOCK_INIT(g->io_lock);
+    if(!g->io_lock){gguf_close(g);return NULL;}
+
+    if(FSEEK64(fp,0,SEEK_END)!=0){gguf_close(g);return NULL;}
+    int64_t end=FTELL64(fp);if(end<24||FSEEK64(fp,0,SEEK_SET)!=0){gguf_close(g);return NULL;}
+    uint64_t remaining=(uint64_t)end;
 
     uint8_t hdr[24];
-    if (fread(hdr, 1, 24, fp) != 24) { gguf_close(g); return NULL; }
+    if (!read_exact(fp,hdr,24,&remaining)) { gguf_close(g); return NULL; }
     const uint8_t *p = hdr;
     uint32_t magic = rd_u32(&p);
     if (magic != GGUF_MAGIC) { gguf_close(g); return NULL; }
@@ -59,6 +73,8 @@ gguf_file_t *gguf_open(const char *path) {
     }
     g->n_tensors = rd_u64(&p);
     g->n_kv = rd_u64(&p);
+    if(g->n_kv>remaining/13||g->n_kv>SIZE_MAX/sizeof(gguf_kv_t)||
+       g->n_tensors>remaining/24||g->n_tensors>SIZE_MAX/sizeof(gguf_tensor_info_t)){gguf_close(g);return NULL;}
 
     /* Read metadata KV */
     g->kv = (gguf_kv_t *)calloc(g->n_kv ? g->n_kv : 1, sizeof(gguf_kv_t));
@@ -67,55 +83,54 @@ gguf_file_t *gguf_open(const char *path) {
     for (uint64_t i = 0; i < g->n_kv; i++) {
         /* Read key string */
         uint64_t klen;
-        if (fread(&klen, 8, 1, fp) != 1) break;
+        if (!read_exact(fp,&klen,8,&remaining)||klen>=SIZE_MAX||klen>remaining) goto fail;
         g->kv[i].key = (char *)malloc(klen + 1);
-        if (!g->kv[i].key) break;
-        if (fread(g->kv[i].key, 1, klen, fp) != klen) { free(g->kv[i].key); g->kv[i].key = NULL; break; }
+        if (!g->kv[i].key) goto fail;
+        if (!read_exact(fp,g->kv[i].key,(size_t)klen,&remaining)) goto fail;
         g->kv[i].key[klen] = '\0';
         /* Read value type (uint32 per GGUF v3 spec) */
         uint32_t vtype;
-        if (fread(&vtype, 4, 1, fp) != 1) break;
+        if (!read_exact(fp,&vtype,4,&remaining)) goto fail;
         g->kv[i].type = (gguf_value_type_t)vtype;
         /* handle non-array values by reading into a temp */
         switch (vtype) {
-            case GGUF_VALUE_UINT8:  { uint8_t v; if(fread(&v,1,1,fp)!=1) goto kv_done; g->kv[i].v.u8=v; break; }
-            case GGUF_VALUE_INT8:    { int8_t v; if(fread(&v,1,1,fp)!=1) goto kv_done; g->kv[i].v.i8=v; break; }
-            case GGUF_VALUE_UINT16:  { uint16_t v; if(fread(&v,2,1,fp)!=1) goto kv_done; g->kv[i].v.u16=v; break; }
-            case GGUF_VALUE_INT16:    { int16_t v; if(fread(&v,2,1,fp)!=1) goto kv_done; g->kv[i].v.i16=v; break; }
-            case GGUF_VALUE_UINT32:  { uint32_t v; if(fread(&v,4,1,fp)!=1) goto kv_done; g->kv[i].v.u32=v; break; }
-            case GGUF_VALUE_INT32:    { int32_t v; if(fread(&v,4,1,fp)!=1) goto kv_done; g->kv[i].v.i32=v; break; }
-            case GGUF_VALUE_FLOAT32: { float v; if(fread(&v,4,1,fp)!=1) goto kv_done; g->kv[i].v.f32=v; break; }
-            case GGUF_VALUE_BOOL:    { uint8_t v; if(fread(&v,1,1,fp)!=1) goto kv_done; g->kv[i].v.b=v!=0; break; }
-            case GGUF_VALUE_UINT64:  { uint64_t v; if(fread(&v,8,1,fp)!=1) goto kv_done; g->kv[i].v.u64=v; break; }
-            case GGUF_VALUE_INT64:    { int64_t v; if(fread(&v,8,1,fp)!=1) goto kv_done; g->kv[i].v.i64=v; break; }
-            case GGUF_VALUE_FLOAT64: { double v; if(fread(&v,8,1,fp)!=1) goto kv_done; g->kv[i].v.f64=v; break; }
+            case GGUF_VALUE_UINT8:  if(!read_exact(fp,&g->kv[i].v.u8,1,&remaining))goto fail;break;
+            case GGUF_VALUE_INT8:   if(!read_exact(fp,&g->kv[i].v.i8,1,&remaining))goto fail;break;
+            case GGUF_VALUE_UINT16: if(!read_exact(fp,&g->kv[i].v.u16,2,&remaining))goto fail;break;
+            case GGUF_VALUE_INT16:  if(!read_exact(fp,&g->kv[i].v.i16,2,&remaining))goto fail;break;
+            case GGUF_VALUE_UINT32: if(!read_exact(fp,&g->kv[i].v.u32,4,&remaining))goto fail;break;
+            case GGUF_VALUE_INT32:  if(!read_exact(fp,&g->kv[i].v.i32,4,&remaining))goto fail;break;
+            case GGUF_VALUE_FLOAT32:if(!read_exact(fp,&g->kv[i].v.f32,4,&remaining))goto fail;break;
+            case GGUF_VALUE_BOOL:   {uint8_t v;if(!read_exact(fp,&v,1,&remaining))goto fail;g->kv[i].v.b=v!=0;break;}
+            case GGUF_VALUE_UINT64: if(!read_exact(fp,&g->kv[i].v.u64,8,&remaining))goto fail;break;
+            case GGUF_VALUE_INT64:  if(!read_exact(fp,&g->kv[i].v.i64,8,&remaining))goto fail;break;
+            case GGUF_VALUE_FLOAT64:if(!read_exact(fp,&g->kv[i].v.f64,8,&remaining))goto fail;break;
             case GGUF_VALUE_STRING: {
-                uint64_t slen; if(fread(&slen,8,1,fp)!=1) goto kv_done;
+                uint64_t slen; if(!read_exact(fp,&slen,8,&remaining)||slen>=SIZE_MAX||slen>remaining) goto fail;
                 g->kv[i].v.str = (char *)malloc(slen+1);
-                if(!g->kv[i].v.str) goto kv_done;
-                if(fread(g->kv[i].v.str,1,slen,fp)!=slen){free(g->kv[i].v.str);g->kv[i].v.str=NULL;goto kv_done;}
+                if(!g->kv[i].v.str) goto fail;
+                if(!read_exact(fp,g->kv[i].v.str,(size_t)slen,&remaining))goto fail;
                 g->kv[i].v.str[slen]='\0';
                 break;
             }
             case GGUF_VALUE_ARRAY: {
-                uint32_t et; if(fread(&et,4,1,fp)!=1) goto kv_done;  /* array element type: uint32 */
-                uint64_t n;  if(fread(&n,8,1,fp)!=1) goto kv_done;
+                uint32_t et; if(!read_exact(fp,&et,4,&remaining)) goto fail;
+                uint64_t n;  if(!read_exact(fp,&n,8,&remaining)) goto fail;
                 /* skip array elements */
                 for (uint64_t j=0;j<n;j++){
-                    if(et==GGUF_VALUE_STRING){ uint64_t sl; if(fread(&sl,8,1,fp)!=1)goto kv_done; if(fseek(fp,(long)sl,SEEK_CUR))goto kv_done; }
+                    if(et==GGUF_VALUE_STRING){ uint64_t sl; if(!read_exact(fp,&sl,8,&remaining)||!skip_exact(fp,sl,&remaining))goto fail; }
                     else {
                         size_t esz = et==GGUF_VALUE_UINT8||et==GGUF_VALUE_INT8||et==GGUF_VALUE_BOOL?1:
                                      et==GGUF_VALUE_UINT16||et==GGUF_VALUE_INT16?2:
                                      et==GGUF_VALUE_UINT32||et==GGUF_VALUE_INT32||et==GGUF_VALUE_FLOAT32?4:
                                      et==GGUF_VALUE_UINT64||et==GGUF_VALUE_INT64||et==GGUF_VALUE_FLOAT64?8:0;
-                        if(fseek(fp,(long)esz,SEEK_CUR))goto kv_done;
+                        if(!esz||!skip_exact(fp,esz,&remaining))goto fail;
                     }
                 }
                 break;
             }
-            default: goto kv_done;
+            default: goto fail;
         }
-        kv_done:;
     }
 
     /* Read tensor info */
@@ -123,16 +138,14 @@ gguf_file_t *gguf_open(const char *path) {
     if (!g->tensors) { gguf_close(g); return NULL; }
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         gguf_tensor_info_t *t = &g->tensors[i];
-        uint64_t nlen; if (fread(&nlen, 8, 1, fp) != 1) break;
+        uint64_t nlen; if (!read_exact(fp,&nlen,8,&remaining)||nlen>=SIZE_MAX||nlen>remaining) goto fail;
         t->name = (char *)malloc(nlen+1);
-        if (!t->name) break;
-        if (fread(t->name, 1, nlen, fp) != nlen) { free(t->name); t->name=NULL; break; }
+        if (!t->name) goto fail;
+        if (!read_exact(fp,t->name,(size_t)nlen,&remaining)) goto fail;
         t->name[nlen] = '\0';
-        if (fread(&t->n_dims, 4, 1, fp) != 1) break;
-        if (t->n_dims > 4) t->n_dims = 4;
-        for (uint32_t d = 0; d < t->n_dims; d++) if (fread(&t->dims[d], 8, 1, fp) != 1) break;
-        if (fread(&t->type, 4, 1, fp) != 1) break;
-        if (fread(&t->offset, 8, 1, fp) != 1) break;
+        if (!read_exact(fp,&t->n_dims,4,&remaining)||t->n_dims>4) goto fail;
+        for (uint32_t d = 0; d < t->n_dims; d++) if (!read_exact(fp,&t->dims[d],8,&remaining)) goto fail;
+        if (!read_exact(fp,&t->type,4,&remaining)||!read_exact(fp,&t->offset,8,&remaining)) goto fail;
     }
     g->data_offset = (uint64_t)FTELL64(fp);
     /* GGUF spec: tensor data is aligned to 'general.alignment' bytes (default 32).
@@ -151,7 +164,10 @@ gguf_file_t *gguf_open(const char *path) {
         uint64_t rem = g->data_offset % align;
         if (rem != 0) g->data_offset += (align - rem);
     }
+    if(g->data_offset>(uint64_t)end)goto fail;
     return g;
+fail:
+    gguf_close(g);return NULL;
 }
 
 void gguf_close(gguf_file_t *g) {
@@ -228,6 +244,8 @@ bool gguf_read_tensor_at(const gguf_file_t *g, const char *name, void *dst,
                       size_t dst_size, uint64_t byte_offset) {
     const gguf_tensor_info_t *t = gguf_find_tensor(g, name);
     if (!t || !dst) return false;
+    if(t->offset>UINT64_MAX-g->data_offset||byte_offset>UINT64_MAX-g->data_offset-t->offset||
+       g->data_offset+t->offset+byte_offset>INT64_MAX)return false;
     int64_t seek_pos = (int64_t)(g->data_offset + t->offset + byte_offset);
     LOCK_ENTER(((gguf_file_t *)g)->io_lock);
     if (FSEEK64(g->fp, seek_pos, SEEK_SET) != 0) {
@@ -320,6 +338,10 @@ gguf_split_t *gguf_split_open(const char **paths, int n_parts) {
             fprintf(stderr, "[gguf_split] failed to open part %d: %s\n", i, paths[i]);
             /* Continue — let caller decide; parts[i] will be NULL */
         } else {
+            if(s->parts[i]->n_tensors>UINT64_MAX-total||
+               total+s->parts[i]->n_tensors>SIZE_MAX/sizeof(gguf_split_entry_t)){
+                gguf_split_close(s);return NULL;
+            }
             total += s->parts[i]->n_tensors;
         }
     }
@@ -389,6 +411,8 @@ bool gguf_split_read_tensor_at(const gguf_split_t *s, const char *name,
         gguf_file_t *part = s->parts[pi];
         if (!part) return false;
         const gguf_tensor_info_t *t = &s->tensors[i];
+        if(t->offset>UINT64_MAX-part->data_offset||byte_offset>UINT64_MAX-part->data_offset-t->offset||
+           part->data_offset+t->offset+byte_offset>INT64_MAX)return false;
         int64_t seek_pos = (int64_t)(part->data_offset + t->offset + byte_offset);
         LOCK_ENTER(part->io_lock);
         if (FSEEK64(part->fp, seek_pos, SEEK_SET) != 0) {

@@ -1,0 +1,11 @@
+{
+  "id": "legacy",
+  "system_prefix": "[system] ",
+  "user_prefix": "[user] ",
+  "assistant_prefix": "[assistant] ",
+  "message_suffix": "\n",
+  "stop_strings": [],
+  "max_context": 4096,
+  "reserve_output": 256,
+  "memory_mode": "correlative"
+}

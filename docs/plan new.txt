@@ -1,0 +1,2087 @@
+Được. Tôi chốt bản này thành **Cautreo Architecture Plan vNext**. So với bản trước, thay đổi quan trọng nhất là thêm **Bootstrap Core Map**, outcome-based verification và quá trình thích nghi COLD → WARMING → ADAPTED; đồng thời giữ PPR/WASTE là hướng phát triển sau khi runtime đã hiểu model và workload.
+
+# CAUTREO — Adaptive Local AI Reasoning Runtime
+
+### Architecture & Development Plan vNext
+
+## 1. Tầm nhìn
+
+Cautreo không cạnh tranh với cloud bằng việc:
+
+* chạy model lớn nhất;
+* có context dài nhất;
+* đạt tok/s cao nhất;
+* giữ nhiều weights nhất trong RAM.
+
+Cautreo tối ưu cho:
+
+> **Model phù hợp + Context phù hợp + Agent phù hợp + Precision phù hợp + Memory phù hợp + Planning phù hợp với nhiệm vụ hiện tại.**
+
+Mục tiêu cuối cùng:
+
+> **Maximum useful intelligence per unit of local compute.**
+
+Hay ngắn hơn:
+
+> **Local-first không cần nhanh hơn. Local-first cần hiệu quả hơn và phù hợp hơn.**
+
+---
+
+# 2. Cautreo thực sự là gì?
+
+Không nên xem Cautreo chỉ là:
+
+```text
+LLM inference server
+```
+
+Mà là:
+
+```text
+CPU-native Adaptive Reasoning Runtime
+```
+
+Model cung cấp:
+
+```text
+Knowledge
+Language
+Reasoning
+Coding
+Generation
+```
+
+Cautreo cung cấp:
+
+```text
+Planning
+State
+Context
+Memory
+Evidence
+Verification
+Agent adaptation
+Model adaptation
+
++
+
+Weight placement
+Precision
+Streaming
+Prefetch
+Caching
+
++
+
+Measurement
+Scoring
+Adaptation
+```
+
+Ranh giới rất quan trọng:
+
+> **Model là năng lực. Cautreo quyết định cách sử dụng năng lực đó.**
+
+---
+
+# 3. Công thức kiến trúc
+
+Có thể mô tả Cautreo bằng:
+
+```text
+CAUTREO =
+    MAP
+  + SCORE
+  + PLAN
+  + EXECUTE
+  + VERIFY
+  + ADAPT
+```
+
+Chu trình:
+
+```text
+OBSERVE
+   ↓
+MAP
+   ↓
+SCORE
+   ↓
+PLAN
+   ↓
+EXECUTE
+   ↓
+VERIFY
+   ↓
+MEASURE
+   ↓
+LEARN
+   ↓
+UPDATE MAP
+```
+
+Đây là vòng lặp trung tâm của toàn bộ hệ thống.
+
+---
+
+# 4. Hai mặt phẳng kiến trúc
+
+## 4.1 Control Plane
+
+Control Plane quyết định **cách** sử dụng model.
+
+Bao gồm:
+
+```text
+Model Inspector
+Model Calibration
+
+Bootstrap Core Map
+
+Capability Manager
+Agent Registry
+Agent Selector
+Agent Compiler
+
+Task Planner
+Continuity Manager
+
+Context Compiler
+Memory Manager
+Evidence Manager
+
+Runtime Governor
+Score Engine
+Policy Manager
+```
+
+Control Plane trả lời:
+
+```text
+WHAT?
+WHY?
+WHEN?
+HOW MUCH?
+WHICH?
+WHERE?
+```
+
+---
+
+# 5. Execution Plane
+
+Execution Plane thực hiện quyết định.
+
+Giữ nhỏ, nhanh, deterministic nhất có thể.
+
+```text
+Tokenizer
+
+Tensor runtime
+Matmul
+Attention
+MoE routing
+
+KV management
+
+mmap
+load
+prefetch
+stream
+cache
+evict
+
+Quantized blocks
+
+WASTE Scheduler
+```
+
+Phần này ưu tiên C thuần và tối ưu CPU.
+
+---
+
+# 6. Kiến trúc tổng thể
+
+```text
+                         USER
+                           │
+                 Goal / Preferences
+                           │
+                           ▼
+                   WORKSPACE SCAN
+                           │
+                     MODEL INSPECT
+                           │
+                           ▼
+                  BOOTSTRAP CORE MAP
+                           │
+          ┌────────────────┼────────────────┐
+          │                │                │
+      Model Map       Workload Map     Task Map
+          │                │                │
+          └────────────────┼────────────────┘
+                           ▼
+                    RUNTIME GOVERNOR
+                           │
+             ┌─────────────┴─────────────┐
+             │                           │
+       Agent Selector               Task Planner
+             │                           │
+       Agent Compiler                Task Graph
+             │                           │
+             └─────────────┬─────────────┘
+                           ▼
+                    CONTEXT COMPILER
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+   Memory Map         Evidence Map       Context Map
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           ▼
+                          LLM
+                           │
+                        Router
+                           │
+                           ▼
+                     WASTE ENGINE
+                           │
+       ┌───────────────────┼────────────────────┐
+       │                   │                    │
+  Weight Map          Expert Map          Precision Map
+       │                   │                    │
+       └───────────────────┼────────────────────┘
+                           │
+                       Stream Map
+                           │
+                           ▼
+                  CPU / RAM / SSD
+                           │
+                           ▼
+                       OUTCOME
+                           │
+                       VERIFIER
+                           │
+                           ▼
+                       TELEMETRY
+                           │
+                       SCORE ENGINE
+                           │
+                           ▼
+                     UPDATE MAPS
+```
+
+---
+
+# 7. Bootstrap Core Map
+
+Đây là thay đổi quan trọng nhất so với thiết kế cũ.
+
+Cautreo **không bắt đầu bằng self-learning**.
+
+Nó bắt đầu bằng:
+
+> **một mô hình thô nhưng hữu ích về model + workload + task.**
+
+Core Map được tạo từ bốn nguồn:
+
+```text
+Model metadata
+      +
+Small calibration
+      +
+Current workspace
+      +
+Current task
+```
+
+Không cần hiểu toàn bộ người dùng.
+
+Không cần quét lịch sử khổng lồ.
+
+Không cần chạy benchmark dài.
+
+---
+
+# 8. Model Core Map
+
+Model Inspector tạo thông tin ban đầu:
+
+```text
+architecture
+dense / MoE
+
+layers
+
+experts
+active experts
+
+router
+
+attention type
+GQA / MQA
+
+context
+
+tokenizer
+
+quantization
+
+shared weights
+
+chat template
+
+tool format
+```
+
+Sau đó calibration nhỏ bổ sung:
+
+```text
+reasoning reliability
+
+coding reliability
+
+JSON reliability
+
+tool reliability
+
+context fidelity
+
+quant sensitivity
+
+TTFT
+
+tok/s
+
+RAM
+
+SSD IO
+```
+
+Kết quả:
+
+```text
+MODEL CORE MAP
+```
+
+---
+
+# 9. Workload Map thay cho User Profile
+
+Không cố hiểu:
+
+> “Người dùng là ai?”
+
+Cautreo chỉ cần hiểu:
+
+> “Người dùng thường yêu cầu hệ thống làm loại công việc nào?”
+
+Ví dụ:
+
+```text
+WORKLOAD MAP
+
+systems_coding       .72
+research             .14
+general              .09
+web_coding           .05
+
+languages:
+C                    high
+Rust                 high
+
+task_length:
+long                 high
+
+repo_based:
+true
+
+quality_priority:
+high
+```
+
+Đây là **operational profile**, không phải personality profile.
+
+---
+
+# 10. Confidence là bắt buộc
+
+Mọi kết luận học được cần:
+
+```text
+score
++
+confidence
+```
+
+Ví dụ:
+
+```text
+systems_coding
+
+score       .82
+confidence  .31
+```
+
+Cautreo hiểu:
+
+> Có khả năng cao nhưng bằng chứng còn ít.
+
+Do đó không specialization quá mạnh.
+
+Sau nhiều task:
+
+```text
+score       .86
+confidence  .91
+```
+
+mới cho phép aggressive optimization.
+
+---
+
+# 11. Multi-Hypothesis Map
+
+Không ép một profile duy nhất.
+
+Ví dụ:
+
+```text
+WORKLOAD MAP
+│
+├── systems-coding     P=.68
+│
+├── AI-development     P=.21
+│
+└── research           P=.11
+```
+
+Evidence mới cập nhật xác suất.
+
+Nếu workload thay đổi:
+
+```text
+Runtime Map
+│
+├── Systems Coding
+├── Web Development
+├── Research
+└── General
+```
+
+Không phá policy cũ.
+
+---
+
+# 12. Core Map và Learned Map phải tách biệt
+
+Đây là nguyên tắc quan trọng.
+
+```text
+CORE MAP
++
+LEARNED MAP
+      ↓
+RUNTIME POLICY
+```
+
+Core Map chứa prior.
+
+Learned Map chứa evidence thực tế.
+
+Ban đầu:
+
+```text
+80% Core
+20% Learned
+```
+
+Sau nhiều evidence:
+
+```text
+25% Core
+75% Learned
+```
+
+Không hardcode tỷ lệ; đây chỉ là minh họa.
+
+---
+
+# 13. Model Adaptation
+
+Không giả định mọi model giống nhau.
+
+Pipeline:
+
+```text
+MODEL
+  ↓
+Inspector
+  ↓
+Calibration
+  ↓
+Capability Map
+  ↓
+Runtime Fingerprint
+```
+
+Ví dụ:
+
+```text
+reasoning         .91
+coding            .86
+planning          .74
+JSON              .89
+tools             .63
+context fidelity  .58
+```
+
+Cùng model nhưng Q2/Q4/Q8 có thể tạo Runtime Fingerprint khác nhau.
+
+---
+
+# 14. Agent Registry
+
+Agent độc lập với model.
+
+```text
+Agent Registry
+│
+├── General
+├── Systems Coder
+├── Web Coder
+├── Researcher
+├── Planner
+├── Reviewer
+├── Tool Worker
+├── Document Worker
+└── Verifier
+```
+
+Mỗi Agent Specification khai báo:
+
+```text
+required capabilities
+preferred capabilities
+
+context strategy
+memory strategy
+
+planning strategy
+
+tool strategy
+
+verification strategy
+```
+
+---
+
+# 15. Agent Selector
+
+Cautreo tính:
+
+```text
+Compatibility =
+f(
+ Model,
+ Agent,
+ Task,
+ Workload,
+ Hardware
+)
+```
+
+Ví dụ:
+
+```text
+Systems Coder     92%
+General Coder     81%
+Research Agent    62%
+General Agent     74%
+```
+
+Cautreo đề xuất.
+
+Người dùng quyết định.
+
+---
+
+# 16. Agent Compiler
+
+Agent không phải một system prompt cố định.
+
+```text
+Agent Specification
+        +
+Model Capability
+        +
+Task
+        +
+Hardware
+        +
+Runtime Map
+        ↓
+AGENT COMPILER
+        ↓
+Runtime Agent Profile
+```
+
+Model mạnh:
+
+```text
+short prompt
+high autonomy
+complex tools
+```
+
+Model yếu:
+
+```text
+explicit prompt
+smaller steps
+simplified tools
+more verification
+```
+
+Cùng một Agent Specification có thể hoạt động hiệu quả trên nhiều model.
+
+---
+
+# 17. Automatic Planning
+
+Tác vụ dài không chạy trực tiếp.
+
+```text
+USER GOAL
+    ↓
+Intent
+    ↓
+Task decomposition
+    ↓
+Dependency analysis
+    ↓
+TASK GRAPH
+```
+
+Node:
+
+```text
+TaskID
+
+Goal
+Dependencies
+
+Required Context
+Required Evidence
+Required Tool
+
+Expected Outcome
+Verification Method
+
+Status
+Confidence
+Retry
+
+Checkpoint
+```
+
+---
+
+# 18. Continuity Manager
+
+Agent không được dựa vào conversation history để nhớ đang làm gì.
+
+State tồn tại bên ngoài model:
+
+```text
+GOAL
+
+TASK GRAPH
+
+CURRENT TASK
+
+DONE
+PENDING
+BLOCKED
+FAILED
+
+DECISIONS
+
+EVIDENCE
+
+ARTIFACTS
+
+ERRORS
+
+CHECKPOINT
+```
+
+Chu trình:
+
+```text
+PLAN
+ ↓
+EXECUTE
+ ↓
+VERIFY
+ ↓
+COMMIT
+ ↓
+CHECKPOINT
+ ↓
+NEXT
+```
+
+Context reset không làm mất nhiệm vụ.
+
+Model restart không làm mất nhiệm vụ.
+
+Ứng dụng đóng không làm mất nhiệm vụ.
+
+Thậm chí đổi model vẫn có khả năng tiếp tục.
+
+---
+
+# 19. Context Philosophy
+
+Cautreo không theo đuổi:
+
+> maximum context.
+
+Mà:
+
+> **minimum sufficient context.**
+
+Nguyên lý:
+
+> **Bounded Active Context + Effectively Unlimited External State**
+
+Model hỗ trợ 64K không có nghĩa Cautreo phải sử dụng 64K.
+
+Một task có thể chỉ cần:
+
+```text
+System          1K
+Task            1K
+Exact facts     2K
+Evidence        4K
+State           2K
+Working space   4K
+------------------
+14K
+```
+
+14K tốt hơn 64K nếu kết quả bằng hoặc tốt hơn.
+
+---
+
+# 20. Context Compiler
+
+Không summarize mọi thứ.
+
+Phân thành:
+
+### Exact
+
+```text
+symbol
+function
+number
+path
+API
+error
+config
+constraint
+```
+
+Không được paraphrase.
+
+### Semantic
+
+Có thể nén.
+
+### State
+
+```text
+DONE
+TODO
+BLOCKED
+```
+
+### Evidence
+
+Nguồn kiểm chứng.
+
+### Ephemeral
+
+Chỉ dùng cho task hiện tại.
+
+---
+
+# 21. Evidence Map
+
+Thay Thinking Window bằng:
+
+> **Evidence Window**
+
+```text
+Model requires information
+          ↓
+Evidence request
+          ↓
+Evidence Map
+          ↓
+Original source
+          ↓
+Temporary context
+```
+
+Không cần lưu raw chain-of-thought.
+
+Lưu:
+
+```text
+Claim
+Evidence
+Counter Evidence
+Confidence
+Source
+Decision
+```
+
+---
+
+# 22. Memory Map
+
+Memory object:
+
+```text
+content
+
+type
+source
+
+task relation
+
+confidence
+relevance
+
+timestamp
+last verified
+
+usage frequency
+successful usage
+```
+
+Memory không được giữ chỉ vì nó từng xuất hiện.
+
+---
+
+# 23. Memory tiers
+
+```text
+HOT
+├── current context
+├── KV
+└── active task
+
+WARM
+├── facts
+├── task state
+├── decisions
+├── evidence index
+└── semantic memory
+
+COLD
+├── raw sessions
+├── files
+├── documents
+├── old evidence
+└── execution history
+```
+
+---
+
+# 24. WASTE
+
+WASTE tiếp tục là Execution Resource Manager.
+
+Nhưng mục tiêu không đơn giản là:
+
+> stream weights từ SSD.
+
+Mà:
+
+> **đưa đúng weight, đúng precision, đến đúng nơi, đúng thời điểm.**
+
+---
+
+# 25. Weight Map
+
+Theo dõi:
+
+```text
+tensor
+expert
+
+location
+
+representation
+
+frequency
+recency
+
+load cost
+reuse probability
+
+RAM residency
+```
+
+---
+
+# 26. Expert Map
+
+Với MoE:
+
+```text
+E7 → E12  .68
+E7 → E4   .17
+E7 → E31  .07
+```
+
+Tạo:
+
+> **Expert Transition Graph**
+
+Cho phép:
+
+```text
+predict
+prefetch
+retain
+evict
+```
+
+---
+
+# 27. Precision Map
+
+Bổ sung chính thức vào kiến trúc.
+
+```text
+Expert
+│
+├── precision
+├── sensitivity
+├── activation probability
+├── task importance
+├── historical benefit
+└── confidence
+```
+
+Precision Map trả lời:
+
+> Weight này cần chính xác đến mức nào?
+
+Weight Map:
+
+> Weight nằm đâu?
+
+Stream Map:
+
+> Làm thế nào đưa nó tới CPU?
+
+---
+
+# 28. Progressive Precision Residency — PPR
+
+Không dùng 1-bit như representation duy nhất rồi “giải nén” lại.
+
+Cần có:
+
+```text
+Base low-bit
++
+higher precision information
+```
+
+Có thể dưới dạng:
+
+```text
+W1
++
+Residual
+```
+
+hoặc representation precomputed:
+
+```text
+W1
+Q2
+Q4
+Q8
+```
+
+Implementation cụ thể phải benchmark sau.
+
+Kiến trúc không khóa vào một format duy nhất.
+
+---
+
+# 29. Precision Budget
+
+Không hardcode:
+
+```text
+50% high precision
+```
+
+Runtime Governor nhận:
+
+```text
+Available RAM
+Task
+Model
+Sensitivity
+Activation
+Confidence
+```
+
+rồi phân bổ.
+
+Ví dụ:
+
+```text
+Q8     7%
+Q4    24%
+Q2    25%
+W1    44%
+```
+
+Task khác → distribution khác.
+
+---
+
+# 30. Router protection
+
+Trong giai đoạn đầu:
+
+```text
+Router
+Shared critical weights
+Norm
+Sensitive components
+```
+
+ưu tiên precision cao.
+
+Không aggressive quantize những thành phần có thể làm thay đổi toàn bộ routing.
+
+---
+
+# 31. Cold-start Precision Planner
+
+Phiên đầu tiên không được hoàn toàn mù.
+
+Sử dụng:
+
+```text
+Model Prior
++
+Task Graph
++
+Workspace Fingerprint
++
+Agent Profile
++
+Bootstrap Map
+```
+
+để tạo:
+
+```text
+INITIAL PRECISION PLAN
+```
+
+Ngay trước inference.
+
+---
+
+# 32. Ba tầng prediction
+
+### Before inference
+
+```text
+Task
+Agent
+Workspace
+Prior
+```
+
+→ initial plan.
+
+### Prefill
+
+Quan sát activation thực.
+
+→ correction.
+
+### Decode
+
+```text
+router
++
+recent activation
++
+transition graph
+```
+
+→ prefetch/promotion/eviction.
+
+---
+
+# 33. Stream Map
+
+Theo dõi:
+
+```text
+SSD
+ ↓
+page cache
+ ↓
+RAM
+ ↓
+CPU cache
+ ↓
+execution
+```
+
+Score:
+
+```text
+latency
+reuse
+bandwidth
+pressure
+queue
+miss
+```
+
+Mục tiêu:
+
+```text
+page fault ↓
+random IO ↓
+thrashing ↓
+expert miss ↓
+```
+
+---
+
+# 34. Runtime Governor
+
+Đây là bộ điều phối trung tâm.
+
+Nó nhận:
+
+```text
+Model Map
+Workload Map
+Task Map
+Agent Map
+
+Memory Map
+Evidence Map
+Context Map
+
+Weight Map
+Expert Map
+Precision Map
+Stream Map
+
+Hardware Map
+```
+
+và tạo:
+
+```text
+RUNTIME POLICY
+```
+
+Governor không matmul.
+
+Không tokenize.
+
+Không decode.
+
+Nó **ra quyết định**.
+
+---
+
+# 35. Runtime Score Graph
+
+Không để Cautreo trở thành hàng trăm heuristic rời rạc.
+
+Mỗi quyết định quan trọng phải dựa trên score quan sát được.
+
+Có thể có:
+
+```text
+ModelCapabilityScore
+
+AgentScore
+TaskScore
+
+MemoryScore
+EvidenceScore
+ContextScore
+
+ExpertScore
+PrecisionScore
+StreamScore
+
+OutcomeScore
+```
+
+---
+
+# 36. Outcome là ground truth quan trọng nhất
+
+Đây là thay đổi rất quan trọng từ thử nghiệm trước.
+
+Không được kết luận:
+
+```text
+RAM ↓ = better
+```
+
+hay:
+
+```text
+tok/s ↑ = better
+```
+
+Cần hai nhóm metric.
+
+## Resource
+
+```text
+RAM
+CPU
+TTFT
+tok/s
+
+SSD IO
+page fault
+cache hit
+
+energy
+time
+```
+
+## Outcome
+
+```text
+task success
+
+correct result
+
+constraint satisfaction
+
+compile success
+
+test pass
+
+benchmark correctness
+
+regression
+
+retry
+
+verification confidence
+```
+
+---
+
+# 37. Chống benchmark “giả”
+
+Policy không được promote chỉ vì:
+
+```text
+model size ↓
+RAM ↓
+tok/s ↑
+```
+
+Điều kiện cơ bản:
+
+```text
+Resource Efficiency ↑
+
+AND
+
+Outcome Quality >= Baseline
+```
+
+Hoặc:
+
+```text
+Outcome Quality ↑↑
+
+while
+
+Resource Cost ↑ slightly
+```
+
+nếu user chọn Quality mode.
+
+---
+
+# 38. Coding Agent có lợi thế đặc biệt
+
+Coding có ground truth khá tốt.
+
+Ví dụ:
+
+```text
+Task:
+Fix scheduler
+```
+
+Không chấp nhận:
+
+```text
+LLM:
+"Fixed."
+```
+
+Phải kiểm:
+
+```text
+build
+
+tests
+
+expected behavior
+
+benchmark
+
+regression
+
+artifact diff
+```
+
+Task Graph lưu:
+
+```text
+Intended Outcome
+Produced Artifact
+Verification
+Result
+```
+
+Cautreo học từ **Result**, không học từ lời model tự nhận xét.
+
+---
+
+# 39. Self-improvement
+
+Không train LLM.
+
+Cautreo cải thiện:
+
+```text
+Context policy
+
+Memory policy
+
+Planning policy
+
+Agent policy
+
+Precision policy
+
+Weight residency
+
+Prefetch
+
+Verification
+```
+
+Chu trình:
+
+```text
+Policy A
+   ↓
+Execute
+   ↓
+Verify Outcome
+   ↓
+Measure
+   ↓
+Candidate Policy B
+   ↓
+Compare
+   ↓
+Accept / Reject
+```
+
+---
+
+# 40. Ba giai đoạn thích nghi
+
+## COLD
+
+```text
+Bootstrap Core Map
+
+low confidence
+
+conservative optimization
+
+large safety margin
+```
+
+## WARMING
+
+```text
+collect outcomes
+
+update scores
+
+reduce uncertainty
+
+specialize gradually
+```
+
+## ADAPTED
+
+```text
+smaller useful context
+
+smaller high-precision working set
+
+better planning
+
+better agent
+
+better prefetch
+
+less IO
+
+higher task efficiency
+```
+
+Không hardcode “15 sessions”.
+
+Chuyển trạng thái dựa trên confidence/convergence.
+
+---
+
+# 41. KPI quan trọng mới
+
+Một KPI rất đáng theo dõi:
+
+> **High-Precision Working Set giảm trong khi Task Success không giảm.**
+
+Ví dụ:
+
+```text
+COLD
+
+High precision   4.8 GB
+Success          87%
+```
+
+sau thích nghi:
+
+```text
+ADAPTED
+
+High precision   2.9 GB
+Success          91%
+```
+
+Đó mới là self-improvement thực sự.
+
+---
+
+# 42. Hardware Map
+
+Runtime phải hiểu:
+
+```text
+CPU architecture
+cores
+SIMD
+
+RAM
+bandwidth
+
+SSD
+latency
+bandwidth
+
+NUMA
+
+thermal behavior
+```
+
+Policy cuối cùng là:
+
+```text
+RuntimePolicy =
+f(
+ Model,
+ Hardware,
+ Agent,
+ Task,
+ Workload,
+ Evidence,
+ Historical Outcomes
+)
+```
+
+---
+
+# 43. User Preference
+
+User có thể chọn:
+
+```text
+Quality
+
+Balanced
+
+Speed
+
+Low RAM
+
+Low Power
+
+Long-running
+
+Privacy-first
+```
+
+Cautreo tự điều chỉnh:
+
+```text
+context
+
+precision
+
+planning depth
+
+verification
+
+prefetch
+
+resident weights
+```
+
+Không bắt người dùng chỉnh hàng chục tham số kỹ thuật.
+
+---
+
+# 44. API và khả năng tương thích
+
+Cautreo nên cung cấp tối thiểu:
+
+```text
+OpenAI-compatible API
+
+/v1/chat/completions
+
+streaming SSE
+```
+
+Sau đó:
+
+```text
+WebSocket
+
+Agent API
+
+Task API
+
+State API
+
+Runtime telemetry API
+```
+
+Agent framework bên ngoài có thể dùng Cautreo mà không cần biết WASTE hoạt động thế nào.
+
+---
+
+# 45. Storage Architecture
+
+Có thể hình dung local storage:
+
+```text
+.cautreo/
+│
+├── models/
+│
+├── profiles/
+│   ├── model/
+│   ├── agent/
+│   └── workload/
+│
+├── maps/
+│   ├── core/
+│   ├── learned/
+│   ├── expert/
+│   ├── precision/
+│   └── stream/
+│
+├── memory/
+│   ├── warm/
+│   └── cold/
+│
+├── tasks/
+│   ├── graph/
+│   └── checkpoint/
+│
+├── evidence/
+│
+├── telemetry/
+│
+└── policies/
+```
+
+Mọi thứ ưu tiên local.
+
+---
+
+# 46. Privacy Architecture
+
+Một lợi thế local-first thực sự:
+
+```text
+User Workload Map
+Task history
+Repository fingerprint
+Memory
+Evidence
+Learned policies
+```
+
+không cần rời thiết bị.
+
+Không cần tạo một cloud profile để personalization hoạt động.
+
+---
+
+# 47. Những thứ KHÔNG nên làm ở MVP
+
+Không xây ngay:
+
+```text
+full autonomous self-learning
+
+block-level PPR
+
+dozens of agents
+
+dozens of architectures
+
+huge vector DB
+
+multi-model orchestration
+
+complex personality profiling
+
+runtime requantization everywhere
+
+fully autonomous policy replacement
+```
+
+Chúng làm tăng complexity trước khi chứng minh được giá trị cốt lõi.
+
+---
+
+# 48. MVP mới
+
+Tôi sẽ khóa MVP ở:
+
+### Model
+
+```text
+1 Dense
+1 MoE
+```
+
+### Runtime
+
+```text
+CPU inference
+
+mmap
+
+basic WASTE
+
+basic expert residency
+```
+
+### Intelligence layer
+
+```text
+Model Inspector
+
+Bootstrap Core Map
+
+Agent Profile
+
+Task Graph
+
+Continuity Manager
+
+Context Compiler
+
+Exact Fact Store
+
+Evidence retrieval
+```
+
+### Measurement
+
+```text
+Resource telemetry
+
+Outcome verification
+
+Score Engine
+```
+
+### Interface
+
+```text
+OpenAI-compatible API
+```
+
+**Chưa cần self-optimization hoàn chỉnh.**
+
+---
+
+# 49. Development Roadmap
+
+Tôi sẽ điều chỉnh roadmap thành 12 milestone.
+
+### M0 — Truthful Baseline
+
+Benchmark inference và **outcome**.
+
+Đây là milestone số 0 vì nếu measurement sai thì mọi optimization phía sau đều vô nghĩa.
+
+### M1 — Model Inspector
+
+Tạo Model Core Map.
+
+### M2 — Bootstrap Core Map
+
+Kết hợp:
+
+```text
+Model
+Workspace
+Task
+Small calibration
+```
+
+### M3 — Task Graph + Continuity
+
+Agent chạy task dài không phụ thuộc context history.
+
+### M4 — Agent Registry + Compiler
+
+Model-aware agent runtime.
+
+### M5 — Context Compiler
+
+Minimum sufficient context.
+
+### M6 — Evidence + Memory
+
+Evidence Window.
+
+Hot/Warm/Cold.
+
+### M7 — Runtime Score Graph
+
+Score + confidence.
+
+Core Map + Learned Map.
+
+### M8 — WASTE Maps
+
+```text
+Weight Map
+Expert Map
+Stream Map
+```
+
+### M9 — Precision Map + PPR
+
+Bắt đầu expert-level.
+
+Không block-level ngay.
+
+### M10 — Runtime Governor
+
+Kết nối toàn bộ map thành policy.
+
+### M11 — Adaptation
+
+```text
+COLD
+→
+WARMING
+→
+ADAPTED
+```
+
+### M12 — Controlled Self-Improvement
+
+Candidate policies.
+
+Outcome verification.
+
+Accept/reject.
+
+---
+
+# 50. Thứ tự ưu tiên thực tế
+
+Nếu nguồn lực nhỏ, tôi thậm chí không phát triển theo độ “thú vị” của công nghệ.
+
+Thứ tự phải là:
+
+```text
+TRUTH
+ │
+ ▼
+CONTINUITY
+ │
+ ▼
+CONTEXT
+ │
+ ▼
+MODEL ADAPTATION
+ │
+ ▼
+AGENT ADAPTATION
+ │
+ ▼
+RESOURCE MAPS
+ │
+ ▼
+PPR
+ │
+ ▼
+SELF-IMPROVEMENT
+```
+
+Trong đó **TRUTH** nghĩa là:
+
+> Cautreo phải biết một thay đổi có thực sự làm kết quả tốt hơn hay không.
+
+Đây là nền móng quan trọng nhất sau những gì thử nghiệm trước đã cho thấy.
+
+---
+
+# 51. North-star metric
+
+Tok/s vẫn cần đo.
+
+RAM vẫn cần đo.
+
+Nhưng chúng không phải North Star.
+
+Tôi đề xuất:
+
+## Effective Task Utility per Resource — ETUR
+
+Khái niệm:
+
+```text
+                 Verified Task Utility
+ETUR = ─────────────────────────────────────────
+       CPU × RAM × IO × Tokens × Execution Time
+```
+
+Không nhất thiết dùng phép nhân đơn giản này trong implementation.
+
+Quan trọng là triết lý:
+
+> **Cautreo tối ưu kết quả được kiểm chứng trên lượng tài nguyên bỏ ra.**
+
+---
+
+# 52. Điều kiện để một optimization được chấp nhận
+
+Ví dụ Cautreo thử giảm Q4 → Q2:
+
+```text
+RAM        -18%
+SSD IO     -11%
+tok/s       +7%
+
+BUT
+
+Task Success
+92% → 78%
+```
+
+→ **REJECT.**
+
+Ngược lại:
+
+```text
+RAM        -14%
+SSD IO     -17%
+tok/s       +3%
+
+Task Success
+92% → 92%
+
+Retries
+1.7 → 1.4
+```
+
+→ **ACCEPT.**
+
+Đây là cách loại bỏ benchmark “đẹp giả”.
+
+---
+
+# 53. Giá trị dài hạn
+
+Sau một thời gian:
+
+```text
+Same hardware
++
+Same model
++
+Same task family
+```
+
+nhưng:
+
+```text
+less context
+
+less high-precision weight
+
+less SSD IO
+
+better prefetch
+
+better agent
+
+better planning
+
+fewer retries
+
+higher success
+```
+
+Không có model training.
+
+Không cần GPU server.
+
+Không cần gửi profile lên cloud.
+
+Đây chính là:
+
+> **Self-improving inference through runtime intelligence.**
+
+---
+
+# 54. Ranh giới của Cautreo
+
+Cautreo không nên cố trở thành:
+
+```text
+LLM
+Agent framework
+IDE
+Operating system
+Vector database
+Training framework
+```
+
+Nó nằm ở giữa:
+
+```text
+Applications / IDE / Agents
+             │
+             ▼
+┌──────────────────────────────┐
+│           CAUTREO            │
+│                              │
+│ Planning                     │
+│ Context                      │
+│ Memory                       │
+│ Evidence                     │
+│ Adaptation                   │
+│ Runtime Governor             │
+│ WASTE                        │
+└──────────────────────────────┘
+             │
+             ▼
+       LLM / MoE Models
+             │
+             ▼
+       CPU / RAM / SSD
+```
+
+---
+
+# 55. Sáu nguyên tắc bất biến
+
+**1. Context**
+
+> Không dùng context lớn hơn nếu context nhỏ hơn hoàn thành công việc tốt như nhau.
+
+**2. Weights**
+
+> Không giữ weight ở precision cao hơn nếu precision thấp hơn vẫn tạo kết quả đúng.
+
+**3. Memory**
+
+> Không giữ memory vì nó từng xuất hiện; giữ vì nó có khả năng hữu ích trở lại.
+
+**4. Agent**
+
+> Không ép cùng một agent runtime lên mọi model.
+
+**5. Continuity**
+
+> Không để model phải dựa vào conversation history để biết nhiệm vụ đang ở đâu.
+
+**6. Learning**
+
+> Không coi benchmark tài nguyên là cải thiện nếu kết quả thực tế trở nên tệ hơn.
+
+---
+
+# 56. Tuyên ngôn Cautreo
+
+Tôi nghĩ phiên bản hiện tại có thể được cô đọng thành:
+
+> **Model provides intelligence.
+> Cautreo provides continuity, context, evidence, adaptation and efficiency.**
+
+Và về mặt kỹ thuật:
+
+> **Cautreo không cố làm cho model mạnh hơn. Cautreo học cách lãng phí ít năng lực của model hơn.**
+
+Đây là khác biệt rất quan trọng.
+
+Một model local 16B/24B không trở thành model 100B nhờ Cautreo.
+
+Nhưng nếu một runtime thông thường lãng phí năng lực của nó vì context rác, planning kém, agent không phù hợp, retrieval sai, precision phân bổ sai, SSD thrashing và retry liên tục, thì Cautreo có một không gian tối ưu rất lớn **mà không cần thay đổi model**.
+
+Tôi sẽ coi tài liệu trên là **baseline kiến trúc đã chốt của Cautreo**. Các thảo luận tiếp theo nên được xem là hypothesis/extension và chỉ đưa vào baseline khi chúng ta chứng minh được bằng **verified outcome**, thay vì tiếp tục làm kiến trúc lõi phình ra theo mỗi ý tưởng mới.

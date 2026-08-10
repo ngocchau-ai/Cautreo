@@ -23,7 +23,6 @@ static int g_pass = 0, g_fail = 0;
 
 /* --- synthetic GGUF --- */
 static void wr_u32(FILE *f,uint32_t v){fwrite(&v,4,1,f);}
-static void wr_u8(FILE *f,uint8_t v){fwrite(&v,1,1,f);}
 static void wr_u64(FILE *f,uint64_t v){fwrite(&v,8,1,f);}
 static void wr_str(FILE *f,const char *s){wr_u64(f,strlen(s));fwrite(s,1,strlen(s),f);}
 static void wr_f32(FILE *f,float v){fwrite(&v,4,1,f);}
@@ -33,12 +32,12 @@ static void wr_ti(FILE *f,const char *n,uint32_t a,uint32_t b,uint64_t off){
 static int write_synth(const char *p){
     FILE *f=fopen(p,"wb"); if(!f) return 0;
     fwrite("GGUF",1,4,f);wr_u32(f,3);wr_u64(f,12);wr_u64(f,6);
-    wr_str(f,"llama.block_count");wr_u8(f,4);wr_u32(f,1);
-    wr_str(f,"llama.embedding_length");wr_u8(f,4);wr_u32(f,4);
-    wr_str(f,"llama.attention.head_count");wr_u8(f,4);wr_u32(f,2);
-    wr_str(f,"llama.attention.head_count_kv");wr_u8(f,4);wr_u32(f,2);
-    wr_str(f,"llama.vocab_size");wr_u8(f,4);wr_u32(f,8);
-    wr_str(f,"llama.feed_forward_length");wr_u8(f,4);wr_u32(f,8);
+    wr_str(f,"llama.block_count");wr_u32(f,4);wr_u32(f,1);
+    wr_str(f,"llama.embedding_length");wr_u32(f,4);wr_u32(f,4);
+    wr_str(f,"llama.attention.head_count");wr_u32(f,4);wr_u32(f,2);
+    wr_str(f,"llama.attention.head_count_kv");wr_u32(f,4);wr_u32(f,2);
+    wr_str(f,"llama.vocab_size");wr_u32(f,4);wr_u32(f,8);
+    wr_str(f,"llama.feed_forward_length");wr_u32(f,4);wr_u32(f,8);
     struct{const char*n;uint32_t a,b;}T[12]={
         {"token_embd.weight",4,8},{"blk.0.attn_norm.weight",4,1},
         {"blk.0.attn_q.weight",4,4},{"blk.0.attn_k.weight",4,4},

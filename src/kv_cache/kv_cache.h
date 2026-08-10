@@ -49,6 +49,9 @@ uint32_t ct_kv_capacity(const ct_kv_cache_t *c);
 void ct_kv_reset(ct_kv_cache_t *c);
 
 /* Disk checkpoint: lưu/nạp toàn bộ KV cache. */
+/* Save writes a versioned/checksummed IEEE-754 little-endian file via durable temp + atomic replace.
+ * Load validates configuration and exact EOF, then commits transactionally.
+ * Pre-versioned raw-struct checkpoint files are intentionally unsupported. */
 bool ct_kv_save(const ct_kv_cache_t *c, const char *path);
 bool ct_kv_load(ct_kv_cache_t *c, const char *path);
 

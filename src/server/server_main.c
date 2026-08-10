@@ -21,6 +21,7 @@
 
 #include "engine/engine.h"
 #include "server/server.h"
+#include "model_adapter/remote_text_adapter.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +110,9 @@ int main(int argc, char **argv) {
     uint64_t     ssd_cache  = (uint64_t)8 * 1024 * 1024 * 1024;
     int          verbose    = 0;
     int          benchmark  = 0;
+    int          use_remote = 0;
+    const char  *remote_endpoint = NULL;
+    const char  *remote_model    = NULL;
 
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "--model-dir") == 0 && i+1 < argc)
@@ -132,23 +136,74 @@ int main(int argc, char **argv) {
             benchmark = 1;
         else if (strcmp(argv[i], "--verbose") == 0)
             verbose = 1;
+        else if (strcmp(argv[i], "--provider") == 0 && i+1 < argc) {
+            if (strcmp(argv[++i], "remote") == 0) use_remote = 1;
+        }
+        else if (strcmp(argv[i], "--endpoint") == 0 && i+1 < argc)
+            remote_endpoint = argv[++i];
+        else if (strcmp(argv[i], "--model-name") == 0 && i+1 < argc)
+            remote_model = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf(
                 "CAUTREO Server\n\n"
-                "  cautreo-server --model-dir <folder>    # RECOMMENDED\n"
-                "  cautreo-server --model-parts p1 [p2 ...]\n"
+                "Local GGUF mode:\n"
+                "  cautreo-server --model-dir <folder>\n"
                 "  cautreo-server --model <single.gguf>\n\n"
+                "Remote provider mode (Ollama/OpenAI):\n"
+                "  cautreo-server --provider remote --endpoint http://localhost:11434 --model-name vivy-gemma:1beta\n\n"
                 "Options:\n"
                 "  --port <n>          listen port      (default: 8080)\n"
                 "  --threads <n>       CPU threads      (default: 4)\n"
                 "  --ctx-size <n>      context length   (default: 512)\n"
                 "  --ssd-streaming     stream weights from SSD\n"
                 "  --ssd-cache-gb <n>  RAM cache budget (default: 8 GB)\n"
+                "  --provider remote   use remote API (Ollama/OpenAI)\n"
+                "  --endpoint <url>    remote API endpoint\n"
+                "  --model-name <name> remote model name\n"
                 "  --benchmark         show perf info and exit\n"
                 "  --verbose           log every request\n"
             );
             return 0;
         }
+    }
+
+    /* Remote provider mode */
+    if (use_remote) {
+        if (!remote_endpoint) remote_endpoint = "http://127.0.0.1:11434";
+        if (!remote_model) remote_model = "vivy-gemma:1beta";
+        printf("[cautreo] Remote mode: %s (%s)\n", remote_model, remote_endpoint);
+        ct_model_adapter_registry_reset_for_tests();
+        if (!ct_remote_text_adapter_register()) {
+            fprintf(stderr, "[cautreo] adapter register failed\n"); return 1;
+        }
+        ct_remote_text_config_t rc = {0};
+        rc.provider = CT_REMOTE_OLLAMA;
+        rc.model = remote_model;
+        rc.timeout_ms = 120000;
+        rc.max_response_bytes = 16*1024*1024;
+        ct_engine_options_t eo = {0};
+        eo.adapter_name = "remote-text";
+        eo.adapter_spec.abi_version = CT_MODEL_ADAPTER_ABI_VERSION;
+        eo.adapter_spec.struct_size = sizeof(eo.adapter_spec);
+        eo.adapter_spec.uri = remote_endpoint;
+        eo.adapter_spec.config = &rc;
+        eo.adapter_spec.config_size = sizeof(rc);
+        eo.ctx_size = ctx_size;
+        ct_engine_t *engine = ct_engine_create(&eo);
+        if (!engine || !ct_engine_load(engine)) {
+            fprintf(stderr, "[cautreo] remote probe failed\n");
+            if (engine) ct_engine_destroy(engine);
+            return 1;
+        }
+        printf("[cautreo] Connected to %s\n", remote_endpoint);
+        ct_server_options_t so = {0};
+        so.port = port; so.verbose = (bool)verbose; so.timeout_ms = 600000;
+        ct_server_t *srv = ct_server_create(engine, &so);
+        if (!srv) { ct_engine_destroy(engine); return 1; }
+        printf("[cautreo] Server ready on 0.0.0.0:%u\n\n", port);
+        ct_server_start(srv);
+        ct_server_destroy(srv); ct_engine_destroy(engine);
+        return 0;
     }
 
     /* Auto-scan model directory */
@@ -166,8 +221,8 @@ int main(int argc, char **argv) {
 
     if (!model_path && n_parts == 0) {
         fprintf(stderr,
-            "Usage: cautreo-server --model-dir <folder>  (recommended)\n"
-            "       cautreo-server --model-parts p1 [p2 ...]\n"
+            "Usage: cautreo-server --provider remote --endpoint <url> --model-name <name>\n"
+            "       cautreo-server --model-dir <folder>\n"
             "       cautreo-server --model <single.gguf>\n"
             "       cautreo-server --help\n");
         return 1;
