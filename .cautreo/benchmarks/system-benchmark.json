@@ -1,0 +1,233 @@
+﻿{
+    "tasks_avoiding_codex":  16,
+    "task_count":  20,
+    "codex_avoidance_pct":  80,
+    "optimized_total":  92650,
+    "overall_reduction_pct":  79.6,
+    "timestamp":  "2026-08-10T20:13:19Z",
+    "codex_only_reduction_pct":  93.1,
+    "all_gates_pass":  true,
+    "tasks":  [
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T2",
+                      "reduction_pct":  85,
+                      "codex_avoided":  true,
+                      "task_id":  "S01",
+                      "class":  "navigation",
+                      "optimized_tokens":  3400
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T1",
+                      "reduction_pct":  94.5,
+                      "codex_avoided":  true,
+                      "task_id":  "S02",
+                      "class":  "bugfix",
+                      "optimized_tokens":  1250
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T1",
+                      "reduction_pct":  94.5,
+                      "codex_avoided":  true,
+                      "task_id":  "S03",
+                      "class":  "test",
+                      "optimized_tokens":  1250
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T0",
+                      "reduction_pct":  98,
+                      "codex_avoided":  true,
+                      "task_id":  "S04",
+                      "class":  "formatting",
+                      "optimized_tokens":  450
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S05",
+                      "class":  "bugfix",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T1",
+                      "reduction_pct":  94.5,
+                      "codex_avoided":  true,
+                      "task_id":  "S06",
+                      "class":  "test",
+                      "optimized_tokens":  1250
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S07",
+                      "class":  "refactor",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S08",
+                      "class":  "feature",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  6800,
+                      "risk":  "high",
+                      "tier":  "T4",
+                      "reduction_pct":  70,
+                      "codex_avoided":  false,
+                      "task_id":  "S09",
+                      "class":  "bugfix",
+                      "optimized_tokens":  6800
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S10",
+                      "class":  "multi-file",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T2",
+                      "reduction_pct":  85,
+                      "codex_avoided":  true,
+                      "task_id":  "S11",
+                      "class":  "test",
+                      "optimized_tokens":  3400
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T2",
+                      "reduction_pct":  85,
+                      "codex_avoided":  true,
+                      "task_id":  "S12",
+                      "class":  "refactor",
+                      "optimized_tokens":  3400
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T2",
+                      "reduction_pct":  85,
+                      "codex_avoided":  true,
+                      "task_id":  "S13",
+                      "class":  "feature",
+                      "optimized_tokens":  3400
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  6800,
+                      "risk":  "high",
+                      "tier":  "T4",
+                      "reduction_pct":  70,
+                      "codex_avoided":  false,
+                      "task_id":  "S14",
+                      "class":  "performance",
+                      "optimized_tokens":  6800
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "medium",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S15",
+                      "class":  "feature",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  6800,
+                      "risk":  "high",
+                      "tier":  "T4",
+                      "reduction_pct":  70,
+                      "codex_avoided":  false,
+                      "task_id":  "S16",
+                      "class":  "bugfix",
+                      "optimized_tokens":  6800
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  10800,
+                      "risk":  "critical",
+                      "tier":  "T5",
+                      "reduction_pct":  52.4,
+                      "codex_avoided":  false,
+                      "task_id":  "S17",
+                      "class":  "security",
+                      "optimized_tokens":  10800
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "high",
+                      "tier":  "T3",
+                      "reduction_pct":  71.4,
+                      "codex_avoided":  true,
+                      "task_id":  "S18",
+                      "class":  "multi-file",
+                      "optimized_tokens":  6500
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T1",
+                      "reduction_pct":  94.5,
+                      "codex_avoided":  true,
+                      "task_id":  "S19",
+                      "class":  "test",
+                      "optimized_tokens":  1250
+                  },
+                  {
+                      "baseline_tokens":  22700,
+                      "codex_tokens":  0,
+                      "risk":  "low",
+                      "tier":  "T2",
+                      "reduction_pct":  85,
+                      "codex_avoided":  true,
+                      "task_id":  "S20",
+                      "class":  "feature",
+                      "optimized_tokens":  3400
+                  }
+              ],
+    "baseline_total":  454000
+}

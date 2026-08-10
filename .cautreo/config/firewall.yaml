@@ -1,0 +1,123 @@
+# CAUTREO Token Firewall — Hard Context Gates
+
+# Global context budget (tokens)
+global_budget:
+  max_codex_context: 8000        # target for ordinary tasks
+  max_worker_context: 4000       # context sent to T1/T2 workers
+  max_evidence_packet: 1000      # evidence returned to Codex
+  max_symbol_context: 2000       # symbol outlines
+
+# Deny rules — these NEVER enter Codex context
+deny:
+  patterns:
+    - "*.env"
+    - "*.env.*"
+    - "credentials*"
+    - "*.key"
+    - "*.pem"
+    - "*.secret"
+    - ".internal/**"
+    - "server.log"
+    - "server_err.log"
+  content_types:
+    - "raw_build_log"
+    - "raw_test_log"
+    - "full_agent_chat"
+    - "raw_ollama_response"
+    - "full_git_log"
+    - "unfiltered_diff"
+
+# Allow rules — these are the ONLY allowed compact forms
+allow:
+  compact_forms:
+    - type: "project_map"
+      source: ".cautreo/state/project-map.json"
+      max_tokens: 1500
+    - type: "symbol_outline"
+      source: ".cautreo/cache/symbols/*.json"
+      max_tokens: 2000
+    - type: "function_body"
+      source: "src/**/*.c"
+      max_tokens: 3000
+      requires_query: true
+    - type: "test_summary"
+      source: "verify.ps1 output"
+      max_tokens: 500
+    - type: "semantic_diff"
+      source: "git diff --stat + semantic extraction"
+      max_tokens: 800
+    - type: "worker_result"
+      source: "worker output"
+      max_tokens: 1000
+    - type: "error_fragment"
+      source: "build/test error output"
+      max_tokens: 300
+    - type: "escalation_packet"
+      source: "evidence.ps1 output"
+      max_tokens: 1000
+
+# Context expansion levels
+expansion:
+  L0:
+    description: "task + project map summary"
+    max_tokens: 500
+    auto: true
+  L1:
+    description: "relevant symbol outlines"
+    max_tokens: 1000
+    auto: true
+  L2:
+    description: "selected function implementations"
+    max_tokens: 3000
+    trigger: "uncertainty after L1"
+  L3:
+    description: "dependency neighborhood"
+    max_tokens: 5000
+    trigger: "cross-module reasoning needed"
+  L4:
+    description: "selected raw files"
+    max_tokens: 8000
+    trigger: "L3 insufficient"
+  L5:
+    description: "larger repository slice"
+    max_tokens: 15000
+    trigger: "last resort only"
+    requires_approval: true
+
+# Tool virtualization — max 8 meta-tools visible to Codex
+virtual_tools:
+  max_visible: 8
+  tools:
+    - name: "project.map"
+      description: "Get project structure summary"
+      backend: "project-map.json"
+    - name: "project.symbol"
+      description: "Look up function/module symbols"
+      backend: "symbols.ps1 + cache"
+    - name: "context.get"
+      description: "Retrieve context at specified level (L0-L5)"
+      backend: "context.ps1"
+    - name: "task.delegate"
+      description: "Delegate task to appropriate worker tier"
+      backend: "route.ps1 + worker.ps1"
+    - name: "verify.run"
+      description: "Run deterministic verification"
+      backend: "verify.ps1"
+    - name: "evidence.get"
+      description: "Get evidence packet for a task"
+      backend: "evidence.ps1"
+    - name: "patch.inspect"
+      description: "Get semantic diff of changes"
+      backend: "semantic-diff.ps1"
+    - name: "escalate"
+      description: "Escalate task with evidence packet"
+      backend: "manual (Codex handles)"
+
+# Quality gates — context expansion is blocked if these fail
+quality_gates:
+  pre_expansion:
+    - "verify current context is insufficient"
+    - "specify what uncertainty requires more context"
+  post_expansion:
+    - "verify new context resolves the uncertainty"
+    - "check total context budget not exceeded"

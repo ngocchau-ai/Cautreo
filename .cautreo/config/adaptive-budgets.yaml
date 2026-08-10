@@ -1,0 +1,108 @@
+# CAUTREO Phase 6 — Adaptive Context Budgets
+
+# Budgets per task class (tokens) — tuned from benchmark data
+# Simple tasks get smaller budgets, complex tasks get larger ones
+task_class_budgets:
+  navigation:
+    L0: 300
+    L1: 600
+    L2: 1500
+    max_codex: 3000
+    typical_tier: T1
+
+  formatting:
+    L0: 100
+    L1: 200
+    max_codex: 0           # never needs Codex
+    typical_tier: T0
+
+  bugfix:
+    L0: 300
+    L1: 800
+    L2: 2000
+    L3: 4000
+    max_codex: 6000
+    typical_tier: T1        # simple bugs
+
+  test:
+    L0: 300
+    L1: 600
+    L2: 1500
+    max_codex: 4000
+    typical_tier: T1
+
+  refactor:
+    L0: 400
+    L1: 1000
+    L2: 2500
+    L3: 5000
+    max_codex: 8000
+    typical_tier: T2
+
+  feature:
+    L0: 400
+    L1: 1000
+    L2: 2500
+    L3: 5000
+    max_codex: 8000
+    typical_tier: T2
+
+  multi-file:
+    L0: 500
+    L1: 1200
+    L2: 3000
+    L3: 6000
+    L4: 10000
+    max_codex: 12000
+    typical_tier: T3
+
+  security:
+    L0: 500
+    L1: 1500
+    L2: 3000
+    L3: 6000
+    L4: 10000
+    max_codex: 15000
+    typical_tier: T5        # always Codex for security
+
+  performance:
+    L0: 400
+    L1: 1000
+    L2: 2500
+    L3: 5000
+    max_codex: 10000
+    typical_tier: T3
+
+# Model specialization — which model is best for which task class
+# Based on benchmark outcomes (updated by route-optimize.ps1)
+model_specialization:
+  gemma4:e4b:
+    best_for: ["bugfix", "test", "feature", "refactor", "navigation"]
+    avg_pass_rate: 0.95
+    avg_tok_s: 14.8
+
+  vivy:unitary:
+    best_for: ["navigation", "test", "formatting"]
+    avg_pass_rate: null
+    avg_tok_s: null
+
+  vivy:latest:
+    best_for: []
+    avg_pass_rate: null
+    avg_tok_s: null
+
+  vivy-gemma:1beta:
+    best_for: []
+    avg_pass_rate: null
+    avg_tok_s: null
+
+# Parallel execution rules
+parallel:
+  max_concurrent: 3
+  independent_classes:
+    - ["test", "test"]          # two test tasks can run in parallel
+    - ["bugfix", "test"]        # bugfix + unrelated test
+    - ["navigation", "test"]    # exploration + test
+  always_sequential:
+    - ["refactor", "test"]      # test depends on refactor
+    - ["multi-file", "test"]    # test depends on implementation

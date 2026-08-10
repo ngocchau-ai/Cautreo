@@ -33,6 +33,12 @@ kv_cache_*.kv
 bench_kv.bin
 *_synth.gguf
 
+# CAUTREO Control Plane — cache/state are local, configs are committed
+.cautreo/cache/
+.cautreo/state/
+.cautreo/tasks/
+.cautreo/adapters/
+
 # Internal / private — NOT pushed to GitHub
 .internal/
 

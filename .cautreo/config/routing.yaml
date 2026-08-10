@@ -1,0 +1,78 @@
+# CAUTREO Control Plane — Task Routing Configuration
+
+tiers:
+  T0:
+    name: deterministic
+    description: "Formatting, linting, build, test run"
+    cost: negligible
+    tools: ["make", "clang-format", "scripts"]
+
+  T1:
+    name: small_local
+    description: "Small local model for simple isolated edits"
+    cost: free-local
+    endpoint: "ollama/vivy:unitary"
+    max_context: 4096
+    strengths: ["simple_bugs", "boilerplate", "isolated_tests"]
+
+  T2:
+    name: strong_local
+    description: "Strong local model / inexpensive external"
+    cost: free-local
+    endpoint: "ollama/gemma4:e4b"
+    max_context: 8192
+    strengths: ["local_bugs", "small_features", "test_generation"]
+
+  T3:
+    name: external_coding
+    description: "Strong external coding model"
+    cost: low
+    max_context: 32000
+    strengths: ["multi_module", "refactor", "moderate_features"]
+
+  T4:
+    name: codex_low
+    description: "Codex low/medium reasoning"
+    cost: high
+    strengths: ["architecture_reasoning", "complex_bugs"]
+
+  T5:
+    name: codex_high
+    description: "Codex high reasoning"
+    cost: very_high
+    strengths: ["novel_failures", "security", "cross_domain"]
+
+  T6:
+    name: expert
+    description: "Highest justified expert path"
+    cost: extreme
+    strengths: ["critical_migrations", "concurrency_design"]
+
+routing:
+  default_rules:
+    - pattern: "formatting"
+      tier: T0
+    - pattern: "generated_boilerplate"
+      tier: T0
+    - pattern: "simple_isolated_test"
+      tier: T1
+    - pattern: "small_localized_bug"
+      tier: T1
+    - pattern: "ordinary_implementation"
+      tier: T2
+    - pattern: "multi_module_reasoning"
+      tier: T3
+    - pattern: "architecture_sensitive"
+      tier: T4
+    - pattern: "novel_high_risk_failure"
+      tier: T5
+
+  mandatory_codex_review:
+    - authentication_authorization
+    - cryptography
+    - security_boundaries
+    - destructive_migrations
+    - concurrency
+    - public_api_breaking
+    - data_loss_risk
+    - production_deployment

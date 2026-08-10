@@ -1,0 +1,63 @@
+# CAUTREO Control Plane — Policy Configuration
+
+context_budgets:
+  task_acceptance:        300-700   # tokens
+  project_map:            500-1500
+  symbol_context:         500-2000
+  implementation_snippets: 1000-4000
+  worker_evidence:        200-1000
+  durable_instructions:   500-1500
+  max_initial_codex_ctx:  8000     # target for ordinary tasks
+
+quality_gates:
+  hard_gates:
+    - task_success_rate >= baseline
+    - test_pass_rate >= baseline
+    - no_security_regression
+    - no_public_api_break
+  soft_gates:
+    - rework_rate <= baseline
+    - review_defects <= baseline
+
+token_firewall:
+  deny_by_default:
+    - full_repository
+    - raw_subagent_chats
+    - raw_test_logs
+    - raw_build_logs
+    - full_unchanged_files
+    - full_large_diffs
+    - historical_conversation
+  allow_compact_forms:
+    - repository_map
+    - symbol_outline
+    - specific_function_body
+    - failing_stack_fragment
+    - test_summary
+    - semantic_diff
+    - structured_json
+
+context_expansion:
+  levels:
+    L0: "task + project map"
+    L1: "relevant symbols"
+    L2: "selected implementations"
+    L3: "dependency neighborhood"
+    L4: "selected raw files"
+    L5: "larger repository slice"
+  policy: "never jump to L5 unless lower levels cannot resolve"
+
+escalation:
+  auto_rollback_on:
+    - test_regression
+    - task_success_decline
+    - worker_false_positive
+    - context_retrieval_miss
+    - security_boundary_weakened
+
+benchmarking:
+  min_tasks: 10
+  preferred_tasks: 20-30
+  required_reduction: 0.67    # 67% minimum
+  preferred_reduction: 0.75   # 75-85% target
+  stretch_reduction: 0.90     # 90%+ on simple tasks

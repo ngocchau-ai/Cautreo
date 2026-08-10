@@ -1,0 +1,17 @@
+{
+  "protocol": "worker-result-v1",
+  "task_id": null,
+  "status": null,
+  "changed": [],
+  "semantic_changes": [],
+  "verification": {
+    "build": null,
+    "tests_passed": 0,
+    "tests_failed": 0,
+    "lint": null
+  },
+  "risk": null,
+  "confidence": 0.0,
+  "needs_escalation": false,
+  "evidence_refs": []
+}

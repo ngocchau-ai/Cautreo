@@ -1,0 +1,66 @@
+# CAUTREO Tool Virtualization — Meta-Tool Surface
+
+# Only these 8 tools are visible to Codex by default.
+# The control plane maps them to underlying implementations.
+
+tools:
+  - name: project.map
+    description: "Get compact project structure: modules, entrypoints, risk zones, interfaces"
+    usage: "project.map(query?: string)"
+    backend:
+      - ".cautreo/state/project-map.json"
+      - "context.ps1 -Level 0"
+    token_budget: 1500
+
+  - name: project.symbol
+    description: "Look up function declarations, types, and references by name"
+    usage: "project.symbol(name: string, depth?: 'declaration'|'body'|'references')"
+    backend:
+      - ".cautreo/cache/symbols/"
+      - "context.ps1 -Level 1 -Query <name>"
+    token_budget: 2000
+
+  - name: context.get
+    description: "Retrieve progressive context (L0-L5) for a module, file, or symbol"
+    usage: "context.get(ref: string, level?: 0-5)"
+    backend:
+      - "context.ps1"
+    token_budget: 8000
+
+  - name: task.delegate
+    description: "Route and delegate a task to the appropriate worker tier"
+    usage: "task.delegate(objective: string, risk?: string)"
+    backend:
+      - "route.ps1"
+      - "worker.ps1"
+      - "task-dag.ps1"
+    token_budget: 0  # no context needed for routing
+
+  - name: verify.run
+    description: "Run deterministic build+test verification"
+    usage: "verify.run(profile?: 'quick'|'standard'|'full')"
+    backend:
+      - "verify.ps1"
+    token_budget: 500  # summary only
+
+  - name: evidence.get
+    description: "Get compact evidence packet for a completed task"
+    usage: "evidence.get(taskId: string)"
+    backend:
+      - "evidence.ps1"
+    token_budget: 1000
+
+  - name: patch.inspect
+    description: "Get semantic diff of current changes (compact, not raw git diff)"
+    usage: "patch.inspect(mode?: 'summary'|'files'|'full')"
+    backend:
+      - "git diff --stat"
+      - "semantic-diff.ps1"
+    token_budget: 800
+
+  - name: escalate
+    description: "Escalate task with evidence packet to higher tier"
+    usage: "escalate(reason: string, evidence?: object)"
+    backend:
+      - "manual (Codex decides)"
+    token_budget: 1000

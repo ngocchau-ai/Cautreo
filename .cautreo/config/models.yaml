@@ -1,0 +1,58 @@
+# CAUTREO Control Plane — Available Worker Models
+
+models:
+  - id: ollama-vivy-unitary
+    provider: local
+    endpoint: "http://localhost:11434"
+    model: "vivy:unitary"
+    size_gb: 9.6
+    context_window: null
+    strengths: []
+    weaknesses: []
+    median_latency: null
+    task_pass_rate: null
+    cost_class: "free-local"
+    enabled: true
+    benchmark_status: "pending"
+
+  - id: ollama-gemma4-e4b
+    provider: local
+    endpoint: "http://localhost:11434"
+    model: "gemma4:e4b"
+    size_gb: 9.6
+    context_window: null
+    strengths: []
+    weaknesses: []
+    median_latency: null
+    task_pass_rate: null
+    cost_class: "free-local"
+    enabled: true
+    benchmark_status: "pending"
+
+  - id: ollama-vivy-latest
+    provider: local
+    endpoint: "http://localhost:11434"
+    model: "vivy:latest"
+    size_gb: 9.6
+    context_window: null
+    strengths: []
+    weaknesses: []
+    median_latency: null
+    task_pass_rate: null
+    cost_class: "free-local"
+    enabled: true
+    benchmark_status: "pending"
+
+  - id: ollama-vivy-gemma-1beta
+    provider: local
+    endpoint: "http://localhost:11434"
+    model: "vivy-gemma:1beta"
+    size_gb: 9.6
+    context_window: null
+    strengths: []
+    weaknesses: []
+    median_latency: null
+    task_pass_rate: null
+    cost_class: "free-local"
+    enabled: true
+    benchmark_status: "pending"
