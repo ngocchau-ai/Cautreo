@@ -146,7 +146,19 @@ static bool json_escape(char *dst, size_t cap, const char *src) {
 /* ---------------------------------------------------------------------------
  * HTTP response builders
  * ------------------------------------------------------------------------- */
-static bool send_all(ct_sock_t fd,const void *data,size_t len){const char*p=data;while(len){int chunk=len>(size_t)INT_MAX?INT_MAX:(int)len;int n=send(fd,p,chunk,0);if(n<=0)return false;p+=n;len-=(size_t)n;}return true;}
+static bool send_all(ct_sock_t fd,const void *data,size_t len){
+    const char*p=(const char*)data;
+    while(len){
+        int chunk=(int)(len>(size_t)INT_MAX?INT_MAX:len);
+        int n=send(fd,p,chunk,0);
+        if(n<=0){
+            /* Client disconnected or socket error — not a crash */
+            return false;
+        }
+        p+=n;len-=(size_t)n;
+    }
+    return true;
+}
 static void send_response(ct_sock_t fd, int code, const char *ctype,
                            const char *body, size_t body_len) {
     const char *status = (code == 200) ? "OK"
@@ -162,7 +174,7 @@ static void send_response(ct_sock_t fd, int code, const char *ctype,
         "Content-Length: %zu\r\n"
         "Connection: close\r\n"
         "\r\n", code, status, ctype, body_len);
-    if(hlen>0)send_all(fd,hdr,(size_t)hlen);
+    if(hlen>0&&!send_all(fd,hdr,(size_t)hlen))return;
     if (body && body_len > 0) send_all(fd, body, body_len);
 }
 
@@ -487,25 +499,51 @@ static void handle_completions(ct_sock_t fd, ct_server_t *srv, const char *body,
         free(ctx.tokens);free(ctx.decoded);
         if(!streamed)srv->stats.n_errors++;
     } else {
-        /* Synchronous generation */
-        ct_generation_t gen = {0};
-        ct_engine_generate(srv->engine, tokens, n_toks,
-                           (uint32_t)max_tokens, 0.0f, &gen);
+        /* Non-streaming: use streaming generation internally to detect
+         * client disconnect early. Collect tokens, send response at end. */
+        stream_ctx_t ctx = {0};
+        ctx.fd = fd;
+        ctx.model_id = "cautreo-local";
+        ctx.engine = srv->engine;
+        ctx.prompt_tokens = n_toks;
+        ctx.chat = chat;
+        ctx.idx = 0;
 
-        /* Detect if tokens are BPE vocab IDs (large values) or raw bytes.
-         * Output [tokens: id1,id2,...] so Python connector's _bpe_decode handles it. */
-        char *text = NULL;bool invalid_output=false;
-        if (gen.n_tokens > 0 && gen.tokens) {
-            text = ct_engine_detokenize(srv->engine, gen.tokens, gen.n_tokens);
-            size_t bytes=text?strlen(text):0,stable=0;if(text&&(!utf8_prefix(text,bytes,&stable)||stable!=bytes)){ct_engine_free_string(text);text=NULL;invalid_output=true;}
+        /* Use streaming generation so callback can detect disconnect */
+        bool gen_ok = ct_engine_generate_stream(srv->engine, tokens, n_toks,
+                                    (uint32_t)max_tokens, 0.0f,
+                                    stream_callback, &ctx);
+
+        if (!gen_ok || !client_alive) {
+            srv->stats.n_errors++;
+            free(ctx.tokens); free(ctx.decoded);
+            ct_engine_free_tokens(tokens);
+            return;
         }
-        if(invalid_output){send_error(fd,500,"Model produced invalid UTF-8");srv->stats.n_errors++;ct_engine_free_generation(&gen);ct_engine_free_tokens(tokens);return;}
+
+        /* Detokenize collected tokens */
+        char *text = NULL;
+        bool invalid_output = false;
+        if (ctx.count > 0 && ctx.tokens) {
+            text = ct_engine_detokenize(srv->engine, ctx.tokens, ctx.count);
+            size_t bytes = text ? strlen(text) : 0, stable = 0;
+            if (text && (!utf8_prefix(text, bytes, &stable) || stable != bytes)) {
+                ct_engine_free_string(text); text = NULL; invalid_output = true;
+            }
+        }
+        if (invalid_output) {
+            send_error(fd, 500, "Model produced invalid UTF-8");
+            srv->stats.n_errors++;
+            free(ctx.tokens); free(ctx.decoded);
+            ct_engine_free_tokens(tokens);
+            return;
+        }
         if (!text) {
             text = (char *)malloc(64);
-            if (text) snprintf(text, 64, "[generated %zu tokens]", gen.n_tokens);
+            if (text) snprintf(text, 64, "[generated %zu tokens]", ctx.count);
         }
 
-        /* Build OpenAI-compatible chat/completions JSON */
+        /* Build OpenAI-compatible JSON response */
         size_t text_len = text ? strlen(text) : 0;
         char *out_buf = (char *)malloc(text_len + 512);
         if (out_buf && text) {
@@ -531,7 +569,7 @@ static void handle_completions(ct_sock_t fd, ct_server_t *srv, const char *body,
                     "\"finish_reason\":\"stop\"}],"
                     "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,"
                     "\"total_tokens\":%zu}}",
-                    esc, n_toks, gen.n_tokens, n_toks + gen.n_tokens);
+                    esc, n_toks, ctx.count, n_toks + ctx.count);
                 free(esc);
             } else {
                 snprintf(out_buf, 256, "{\"error\":{\"message\":\"OOM escaping\",\"code\":500}}");
@@ -546,9 +584,7 @@ static void handle_completions(ct_sock_t fd, ct_server_t *srv, const char *body,
             free(out_buf);
         }
         if (text) ct_engine_free_string(text);
-        srv->stats.avg_tps = gen.gen_tps;
-        ct_engine_free_generation(&gen);
-
+        free(ctx.tokens); free(ctx.decoded);
     }
     ct_engine_free_tokens(tokens);
 }

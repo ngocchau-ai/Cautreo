@@ -46,10 +46,10 @@ int main(void) {
           s1 == CT_STRATEGY_STREAM_NEN || s1 == CT_STRATEGY_OFFLOAD,
           "7B model → valid strategy");
 
-    /* Large model → stream or stream+nén */
+    /* Large model → stream, stream+nén, or offload (if GPU/NPU available) */
     ct_strategy_t s2 = ct_hal_set_model(70ULL * 1024 * 1024 * 1024, 70e9, true);
-    CHECK(s2 == CT_STRATEGY_STREAM || s2 == CT_STRATEGY_STREAM_NEN,
-          "70B model → STREAM or STREAM+NÉN");
+    CHECK(s2 == CT_STRATEGY_STREAM || s2 == CT_STRATEGY_STREAM_NEN || s2 == CT_STRATEGY_OFFLOAD,
+          "70B model → STREAM, STREAM+NÉN, or OFFLOAD");
 
     /* Very large model with slow SSD → stream+nén */
     ct_strategy_t s3 = ct_hal_set_model(200ULL * 1024 * 1024 * 1024, 671e9, true);

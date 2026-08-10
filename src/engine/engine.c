@@ -18,6 +18,7 @@
 #include "transformer/transformer.h"
 #include "transformer/ds4_forward.h"
 #include "gguf/gguf.h"
+#include "tokenizer/tokenizer.h"
 #include "wvs/wvs.h"
 #include "awm/awm.h"
 #include "hal/hal.h"
@@ -65,6 +66,9 @@ struct ct_engine {
     void               *wvs;
     void               *awm;
     char                wvs_path[1024]; /* persist path for WVS heat map */
+
+    /* BPE tokenizer (loaded from GGUF vocab) */
+    ct_tokenizer_t     *tokenizer;
 };
 
 static const char *BACKEND_NAMES[CT_BACKEND_COUNT] = {
@@ -164,6 +168,7 @@ void ct_engine_destroy(ct_engine_t *e) {
     }
     if (e->wvs) ct_wvs_destroy((ct_wvs_t *)e->wvs);
     if (e->awm) ct_awm_destroy((ct_awm_t *)e->awm);
+    if (e->tokenizer) ct_tokenizer_free(e->tokenizer);
     free(e->kv_tokens);
     free(e);
 }
@@ -225,10 +230,17 @@ bool ct_engine_load(ct_engine_t *e) {
 
                     /* Create WVS + AWM for adaptive expert caching */
                     e->wvs = ct_wvs_create(16384, CT_WVS_GRAN_EXPERT);
-                    uint64_t ram_budget = 6ULL * 1024 * 1024 * 1024; /* 6 GB default */
+
+                    /* RAM budget: use up to 9 GB, capped at85% of available RAM */
+                    uint64_t ram_budget = 9ULL * 1024 * 1024 * 1024; /* 9 GB target */
                     const ct_hardware_scorecard_t *sc = ct_hal_detect();
                     if (sc && sc->ram_avail_bytes > 0) {
-                        ram_budget = sc->ram_avail_bytes;
+                        /* Cap at85% of available RAM to prevent system overload */
+                        uint64_t cap85 = (uint64_t)(sc->ram_avail_bytes * 0.85);
+                        if (cap85 < ram_budget) ram_budget = cap85;
+                        /* Also ensure minimum2 GB for system */
+                        if (ram_budget < 2ULL * 1024 * 1024 * 1024)
+                            ram_budget = 2ULL * 1024 * 1024 * 1024;
                     }
                     e->awm = ct_awm_create(512, ram_budget);
 
@@ -276,6 +288,16 @@ bool ct_engine_load(ct_engine_t *e) {
             }
         } else {
             fprintf(stderr, "[engine] no general.architecture in GGUF metadata\n");
+        }
+
+        /* Load BPE tokenizer from GGUF vocabulary (from primary part) */
+        e->tokenizer = ct_tokenizer_from_gguf(primary);
+        if (e->tokenizer) {
+            fprintf(stderr, "[engine] BPE tokenizer loaded (%u vocab)\n",
+                    ct_tokenizer_vocab_size(e->tokenizer));
+        } else {
+            fprintf(stderr, "[engine] No BPE tokenizer found in GGUF — "
+                            "using byte fallback\n");
         }
 
         /* Sync model info from primary part metadata */
@@ -387,7 +409,7 @@ const ct_model_info_t *ct_engine_model_info(const ct_engine_t *e) {
 uint64_t ct_engine_adapter_capabilities(const ct_engine_t *e){return e&&e->adapter_ops&&e->adapter_ops->struct_size>=sizeof(ct_model_adapter_ops_t)?e->adapter_ops->capabilities:0;}
 
 /* ---------------------------------------------------------------------------
- * Tokenization (simple UTF-8 byte fallback; real tokenizers plug in per arch)
+ * Tokenization — BPE tokenizer with byte fallback
  * ------------------------------------------------------------------------- */
 int32_t *ct_engine_tokenize(ct_engine_t *e, const char *text, size_t *n_tokens) {
     if (e && e->adapter_ops && e->adapter_ops->tokenize)
@@ -395,7 +417,13 @@ int32_t *ct_engine_tokenize(ct_engine_t *e, const char *text, size_t *n_tokens) 
     if (!text) { if (n_tokens) *n_tokens = 0; return NULL; }
     size_t len = strlen(text);
     if (len == 0) { if (n_tokens) *n_tokens = 0; return NULL; }
-    /* Byte fallback: one token per byte (BPE tokenizer plugs in later). */
+
+    /* Use BPE tokenizer if available */
+    if (e && e->tokenizer) {
+        return ct_tokenizer_encode(e->tokenizer, text, n_tokens);
+    }
+
+    /* Byte fallback: one token per byte */
     int32_t *toks = (int32_t *)malloc(len * sizeof(int32_t));
     if (!toks) { if (n_tokens) *n_tokens = 0; return NULL; }
     for (size_t i = 0; i < len; i++) toks[i] = (int32_t)(unsigned char)text[i];
@@ -411,6 +439,13 @@ char *ct_engine_detokenize(ct_engine_t *e, const int32_t *tokens, size_t n_token
         if (s) s[0] = '\0';
         return s;
     }
+
+    /* Use BPE tokenizer if available */
+    if (e && e->tokenizer) {
+        return ct_tokenizer_decode(e->tokenizer, tokens, n_tokens);
+    }
+
+    /* Byte fallback */
     char *out = (char *)malloc(n_tokens + 1);
     if (!out) return NULL;
     for (size_t i = 0; i < n_tokens; i++) out[i] = (char)(tokens[i] & 0xFF);

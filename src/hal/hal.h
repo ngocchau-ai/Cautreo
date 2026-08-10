@@ -52,16 +52,39 @@ typedef enum {
     CT_GPU_ROCM,            /* AMD ROCm */
     CT_GPU_VULKAN,          /* Vulkan (generic) */
     CT_GPU_INTEL,           /* Intel Arc / Xe */
+    CT_GPU_DIRECTML,        /* DirectML (generic GPU/NPU) */
 } ct_gpu_type_t;
 
 static inline const char *ct_gpu_type_name(ct_gpu_type_t t) {
     switch (t) {
-        case CT_GPU_CUDA:   return "CUDA";
-        case CT_GPU_METAL:  return "Metal";
-        case CT_GPU_ROCM:   return "ROCm";
-        case CT_GPU_VULKAN: return "Vulkan";
-        case CT_GPU_INTEL:  return "Intel";
-        default:            return "None";
+        case CT_GPU_CUDA:      return "CUDA";
+        case CT_GPU_METAL:     return "Metal";
+        case CT_GPU_ROCM:      return "ROCm";
+        case CT_GPU_VULKAN:    return "Vulkan";
+        case CT_GPU_INTEL:     return "Intel";
+        case CT_GPU_DIRECTML:  return "DirectML";
+        default:               return "None";
+    }
+}
+
+/* =========================================================================
+ * NPU type detection
+ * ========================================================================= */
+typedef enum {
+    CT_NPU_NONE = 0,
+    CT_NPU_INTEL,           /* Intel NPU (Meteor Lake, Lunar Lake) */
+    CT_NPU_QUALCOMM,        /* Qualcomm Hexagon NPU */
+    CT_NPU_AMD_XDNA,        /* AMD XDNA NPU */
+    CT_NPU_APPLE_NEURAL,    /* Apple Neural Engine */
+} ct_npu_type_t;
+
+static inline const char *ct_npu_type_name(ct_npu_type_t t) {
+    switch (t) {
+        case CT_NPU_INTEL:        return "Intel NPU";
+        case CT_NPU_QUALCOMM:     return "Qualcomm NPU";
+        case CT_NPU_AMD_XDNA:     return "AMD XDNA";
+        case CT_NPU_APPLE_NEURAL: return "Apple Neural Engine";
+        default:                  return "None";
     }
 }
 
@@ -129,6 +152,11 @@ typedef struct {
     bool     gpu_present;
     ct_gpu_type_t gpu_type;
     uint64_t gpu_vram_bytes;        /* VRAM (0 nếu không GPU) */
+
+    /* --- NPU --- */
+    bool     npu_present;
+    ct_npu_type_t npu_type;
+    uint64_t npu_tops;              /* NPU performance (TOPS) */
 
     /* --- SSD --- */
     ct_ssd_type_t ssd_type;

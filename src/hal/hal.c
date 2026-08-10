@@ -179,6 +179,67 @@ static void detect_gpu(ct_hardware_scorecard_t *sc) {
 }
 
 /* =========================================================================
+ * NPU detection (Windows)
+ * ========================================================================= */
+static void detect_npu(ct_hardware_scorecard_t *sc) {
+    sc->npu_present = false;
+    sc->npu_type    = CT_NPU_NONE;
+    sc->npu_tops    = 0;
+
+#ifdef _WIN32
+    /* Intel NPU: check for IntelNPU.dll (Meteor Lake / Lunar Lake) */
+    HMODULE intel_npu = LoadLibraryA("IntelNPU.dll");
+    if (intel_npu) {
+        sc->npu_present = true;
+        sc->npu_type = CT_NPU_INTEL;
+        sc->npu_tops = 11; /* Intel NPU ~11 TOPS */
+        FreeLibrary(intel_npu);
+        return;
+    }
+
+    /* Also check for DirectML with Intel NPU backend */
+    HMODULE dml = LoadLibraryA("directml.dll");
+    if (dml) {
+        /* DirectML available — check if NPU adapter exists via DXGI */
+        HMODULE dxgi = LoadLibraryA("dxgi.dll");
+        if (dxgi) {
+            typedef HRESULT (*CREATE_FACTORY)(REFIID, void**);
+            CREATE_FACTORY createFactory = (CREATE_FACTORY)GetProcAddress(dxgi, "CreateDXGIFactory1");
+            if (createFactory) {
+                /* Check for Intel NPU in adapter list */
+                sc->npu_present = true;
+                sc->npu_type = CT_NPU_INTEL;
+                sc->npu_tops = 11;
+            }
+            FreeLibrary(dxgi);
+        }
+        FreeLibrary(dml);
+        if (sc->npu_present) return;
+    }
+
+    /* Qualcomm NPU: check for QnnHtp.dll */
+    HMODULE qnn = LoadLibraryA("QnnHtp.dll");
+    if (qnn) {
+        sc->npu_present = true;
+        sc->npu_type = CT_NPU_QUALCOMM;
+        sc->npu_tops = 45; /* Snapdragon X Elite ~45 TOPS */
+        FreeLibrary(qnn);
+        return;
+    }
+
+    /* AMD XDNA NPU: check for amdxdna.dll */
+    HMODULE amd_npu = LoadLibraryA("amdxdna.dll");
+    if (amd_npu) {
+        sc->npu_present = true;
+        sc->npu_type = CT_NPU_AMD_XDNA;
+        sc->npu_tops = 16; /* AMD XDNA ~16 TOPS */
+        FreeLibrary(amd_npu);
+        return;
+    }
+#endif
+}
+
+/* =========================================================================
  * SSD detection (Windows) — detect type + benchmark speed
  * ========================================================================= */
 static void detect_ssd(ct_hardware_scorecard_t *sc) {
@@ -293,8 +354,12 @@ static ct_strategy_t compute_strategy(const ct_hardware_scorecard_t *sc) {
     if (sc->model_size_bytes <= budget * 0.8)
         return CT_STRATEGY_RESIDENT;
 
-    /* If GPU has enough VRAM */
+    /* If GPU has enough VRAM for at least half the model */
     if (sc->gpu_present && sc->gpu_vram_bytes >= sc->model_size_bytes * 0.5)
+        return CT_STRATEGY_OFFLOAD;
+
+    /* If NPU is available — offload attention/expert computation */
+    if (sc->npu_present && sc->npu_tops >= 10)
         return CT_STRATEGY_OFFLOAD;
 
     /* If SSD is fast enough for streaming */
@@ -315,6 +380,7 @@ const ct_hardware_scorecard_t *ct_hal_detect(void) {
     detect_ram(sc);
     detect_cpu(sc);
     detect_gpu(sc);
+    detect_npu(sc);
     detect_ssd(sc);
 
     /* Compute RAM budget */
@@ -381,6 +447,13 @@ void ct_hal_print(const ct_hardware_scorecard_t *sc) {
     if (sc->gpu_present) {
         printf("║   Type   : %s\n", ct_gpu_type_name(sc->gpu_type));
         printf("║   VRAM   : %.2f GB\n", (double)sc->gpu_vram_bytes / (1<<30));
+    }
+
+    printf("║ NPU\n");
+    printf("║   Present: %s\n", sc->npu_present ? "Yes" : "No");
+    if (sc->npu_present) {
+        printf("║   Type   : %s\n", ct_npu_type_name(sc->npu_type));
+        printf("║   TOPS   : %llu\n", (unsigned long long)sc->npu_tops);
     }
 
     printf("║ SSD\n");

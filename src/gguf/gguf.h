@@ -187,6 +187,18 @@ uint32_t gguf_split_n_embd(const gguf_split_t *s);
 uint32_t gguf_split_n_experts(const gguf_split_t *s);
 uint32_t gguf_split_n_ctx(const gguf_split_t *s);
 
+/* ---------------------------------------------------------------------------
+ * Tokenizer vocabulary extraction
+ * Reads tokenizer.ggml.tokens (string array) from GGUF metadata.
+ * Caller must free(*tokens) and each tokens[i] string.
+ * Returns number of tokens read, 0 on failure.
+ * ------------------------------------------------------------------------- */
+uint32_t gguf_read_tokenizer_vocab(const gguf_file_t *g,
+                                   char ***tokens,
+                                   float **scores,
+                                   char ***merges,
+                                   uint32_t *n_merges);
+
 #ifdef __cplusplus
 }
 #endif

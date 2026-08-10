@@ -42,6 +42,7 @@ ENGINE_SRCS  := $(wildcard src/engine/*.c src/streaming/*.c src/distributed/*.c 
                            src/profiler/*.c src/model/*.c src/transformer/*.c \
                            src/arch/*.c src/attention/*.c src/backend/*.c \
                            src/kv_cache/*.c src/model_adapter/*.c src/model_source/*.c src/precision_policy/*.c src/telemetry/*.c \
+                           src/tokenizer/*.c \
                            src/agent_profile/*.c src/context_manager/*.c src/context_chain/*.c src/context_memory/*.c src/durable_agent/*.c src/server_protocol/*.c \
                            src/task_runtime/*.c src/memory_ledger/*.c src/core_map/*.c src/score/*.c src/expert_map/*.c src/outcome/*.c src/preference/*.c src/self_improve/*.c src/adaptation/*.c \
                            src/governor/*.c) \

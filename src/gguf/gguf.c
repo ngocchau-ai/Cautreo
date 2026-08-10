@@ -228,6 +228,137 @@ uint32_t gguf_get_array_len(const gguf_file_t *g, const char *key) {
     return 0; /* array length not stored in our simplified KV */
 }
 
+/* ---------------------------------------------------------------------------
+ * Tokenizer vocabulary extraction
+ *
+ * Re-reads the GGUF file to extract tokenizer.ggml.tokens (string array)
+ * and optionally tokenizer.ggml.scores (float array) and
+ * tokenizer.ggml.merges (string array for BPE merge rules).
+ * ------------------------------------------------------------------------- */
+uint32_t gguf_read_tokenizer_vocab(const gguf_file_t *g,
+                                   char ***out_tokens,
+                                   float **out_scores,
+                                   char ***out_merges,
+                                   uint32_t *out_n_merges) {
+    if (!g || !g->fp || !out_tokens) return 0;
+    *out_tokens = NULL;
+    if (out_scores) *out_scores = NULL;
+    if (out_merges) *out_merges = NULL;
+    if (out_n_merges) *out_n_merges = 0;
+
+    /* Re-open the file and scan for tokenizer arrays */
+    /* We need to re-read because the initial load skips array data */
+    FILE *fp = g->fp;
+
+    /* We need to re-parse the GGUF header to find the tokenizer arrays.
+     * Strategy: seek to start, re-read header, and this time parse the arrays. */
+    long saved_pos = ftell(fp);
+    rewind(fp);
+
+    /* Read GGUF magic + version + n_tensors + n_kv */
+    uint8_t hdr[24];
+    if (fread(hdr, 1, 24, fp) != 24) { fseek(fp, saved_pos, SEEK_SET); return 0; }
+    uint32_t magic = *(uint32_t *)hdr;
+    (void)magic;
+    uint64_t n_kv = *(uint64_t *)(hdr + 12);
+
+    char **tokens = NULL;
+    float *scores = NULL;
+    char **merges = NULL;
+    uint32_t n_tokens = 0, n_merges_found = 0;
+
+    for (uint64_t i = 0; i < n_kv; i++) {
+        /* Read key */
+        uint64_t klen;
+        if (fread(&klen, 8, 1, fp) != 1 || klen > 256) break;
+        char key[257];
+        if (fread(key, 1, (size_t)klen, fp) != klen) break;
+        key[klen] = '\0';
+
+        /* Read value type */
+        uint32_t vtype;
+        if (fread(&vtype, 4, 1, fp) != 1) break;
+
+        if (vtype == GGUF_VALUE_ARRAY) {
+            uint32_t elem_type;
+            uint64_t n_elem;
+            if (fread(&elem_type, 4, 1, fp) != 1) break;
+            if (fread(&n_elem, 8, 1, fp) != 1) break;
+
+            int is_tokens = (strcmp(key, "tokenizer.ggml.tokens") == 0);
+            int is_scores = (strcmp(key, "tokenizer.ggml.scores") == 0);
+            int is_merges = (strcmp(key, "tokenizer.ggml.merges") == 0);
+
+            if (is_tokens && elem_type == GGUF_VALUE_STRING && n_elem > 0) {
+                tokens = (char **)calloc(n_elem, sizeof(char *));
+                if (tokens) {
+                    n_tokens = (uint32_t)n_elem;
+                    for (uint32_t j = 0; j < n_tokens; j++) {
+                        uint64_t sl;
+                        if (fread(&sl, 8, 1, fp) != 1) { n_tokens = j; break; }
+                        tokens[j] = (char *)malloc(sl + 1);
+                        if (!tokens[j]) { n_tokens = j; break; }
+                        if (fread(tokens[j], 1, (size_t)sl, fp) != sl) { free(tokens[j]); tokens[j] = NULL; n_tokens = j; break; }
+                        tokens[j][sl] = '\0';
+                    }
+                } else {
+                    /* skip string array */
+                    for (uint64_t j = 0; j < n_elem; j++) { uint64_t sl; if (fread(&sl,8,1,fp)!=1) break; fseek(fp, (long)sl, SEEK_CUR); }
+                }
+            } else if (is_scores && elem_type == GGUF_VALUE_FLOAT32 && n_elem > 0) {
+                scores = (float *)calloc(n_elem, sizeof(float));
+                if (scores) {
+                    for (uint64_t j = 0; j < n_elem; j++) {
+                        if (fread(&scores[j], 4, 1, fp) != 1) break;
+                    }
+                } else {
+                    fseek(fp, (long)(n_elem * 4), SEEK_CUR);
+                }
+            } else if (is_merges && elem_type == GGUF_VALUE_STRING && n_elem > 0) {
+                merges = (char **)calloc(n_elem, sizeof(char *));
+                if (merges) {
+                    n_merges_found = (uint32_t)n_elem;
+                    for (uint32_t j = 0; j < n_merges_found; j++) {
+                        uint64_t sl;
+                        if (fread(&sl, 8, 1, fp) != 1) { n_merges_found = j; break; }
+                        merges[j] = (char *)malloc(sl + 1);
+                        if (!merges[j]) { n_merges_found = j; break; }
+                        if (fread(merges[j], 1, (size_t)sl, fp) != sl) { free(merges[j]); merges[j] = NULL; n_merges_found = j; break; }
+                        merges[j][sl] = '\0';
+                    }
+                } else {
+                    for (uint64_t j = 0; j < n_elem; j++) { uint64_t sl; if (fread(&sl,8,1,fp)!=1) break; fseek(fp, (long)sl, SEEK_CUR); }
+                }
+            } else {
+                /* skip unknown array */
+                for (uint64_t j = 0; j < n_elem; j++) {
+                    if (elem_type == GGUF_VALUE_STRING) {
+                        uint64_t sl; if (fread(&sl,8,1,fp)!=1) break; fseek(fp, (long)sl, SEEK_CUR);
+                    } else {
+                        size_t esz = (elem_type<=1||elem_type==7)?1:(elem_type<=3)?2:(elem_type<=6||elem_type==9)?4:8;
+                        fseek(fp, (long)(n_elem * esz), SEEK_CUR); break;
+                    }
+                }
+            }
+        } else {
+            /* skip non-array value */
+            size_t esz = (vtype==0||vtype==1||vtype==7)?1:(vtype==2||vtype==3)?2:
+                         (vtype==4||vtype==5||vtype==6)?4:(vtype==10||vtype==11||vtype==12)?8:0;
+            if (vtype == 8) { uint64_t sl; if(fread(&sl,8,1,fp)!=1)break; fseek(fp,(long)sl,SEEK_CUR); }
+            else if (esz) fseek(fp, (long)esz, SEEK_CUR);
+            else break;
+        }
+    }
+
+    fseek(fp, saved_pos, SEEK_SET);
+
+    *out_tokens = tokens;
+    if (out_scores) *out_scores = scores;
+    if (out_merges) *out_merges = merges;
+    if (out_n_merges) *out_n_merges = n_merges_found;
+    return n_tokens;
+}
+
 const gguf_tensor_info_t *gguf_find_tensor(const gguf_file_t *g, const char *name) {
     if (!g || !name) return NULL;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
