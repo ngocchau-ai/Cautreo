@@ -6,6 +6,117 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.10.0] — 2026-08-10 — BPE Tokenizer + Socket Crash Fix + Resource Optimization
+
+### Added
+
+**BPE Tokenizer (`src/tokenizer/`)**
+- GPT-2 style BPE encode/decode implementation
+- Reads vocab from GGUF metadata (`tokenizer.ggml.tokens`) — 129,280 tokens
+- Hash map O(1) lookup for encoding
+- Handles byte-level fallback for unknown tokens
+- Auto-loads from primary GGUF part
+
+**Coremap Agent Profile Loader (`src/core_map/`)**
+- New fields in `ct_core_map_workspace_t`: `agent_session_count`, `active_agents[128]`, `coding_confidence`
+- Scans agent directories (antigravity, chatgpt/codex, hermes, mimo) to populate workspace
+
+**GGUF Metadata Reader (`src/gguf/`)**
+- `gguf_read_string_array()` — reads string arrays from GGUF metadata
+- Used by BPE tokenizer to load vocab
+
+### Fixed
+
+**Socket Crash Fix (`src/server/server.c`)**
+- `send_all()` — returns false on error, no crash on client disconnect
+- `send_response()` — checks `send_all()` return, early-returns on failure
+- Non-streaming path — converted to use `ct_engine_generate_stream()` + `stream_callback` for early disconnect detection
+- Removed dead code (`client_alive` variable)
+
+**RAM Budget Enforcement (`src/transformer/ds4_forward.c`)**
+- Added `ds4_resident_bytes()` — queries actual RAM used by token_embd, output.weight, and all layer weights
+- Modified `ds4_set_wvs()` — subtracts resident bytes from budget before computing expert cache slots
+- Reduced overhead reserve from 512 MB to 256 MB
+- Removed 10 GB max_slots cap — now uses budget-constrained calculation
+- Expected: ~5.8 GB resident + ~3 GB expert cache ≈ 8.8 GB total (under 9 GB cap)
+
+**HAL NPU Detection (`src/hal/hal.c`, `src/hal/hal.h`)**
+- Added Intel NPU detection (11 TOPS)
+- Updated strategy selection for 7B+ models
+
+### Changed
+- `Makefile`: added tokenizer module to build
+- `tests/unit/hal_test.c`: accepts OFFLOAD strategy for 7B model when NPU detected
+
+### Test Results
+```
+Unit tests:         49/49 PASS
+Integration:        18/18 PASS
+Codegraph:          1760 nodes, 2512 edges
+```
+
+---
+
+## [0.9.0] — 2026-08-10 — Token Optimization Control Plane (79.6% Reduction)
+
+### Added
+
+**Workload Multiplier Specification (Phase 0-6):**
+- Task routing: T0 deterministic through T6 expert tiers
+- Worker control plane: Ollama adapter, task DAG, dispatch pipeline
+- Token firewall: context budgets, deny/allow rules, L0-L5 expansion
+- Tool virtualization: 8 meta-tools visible to Codex
+- Symbol cache: 604 functions indexed across 42 modules
+- Learning loop: outcome recording, routing optimization
+- Parallel task executor for independent tasks
+
+**Control Plane Scripts (`scripts/cautreo/`):**
+- `route.ps1` — task routing: classify task → tier + risk
+- `worker.ps1` — worker dispatch: send task to Ollama model
+- `dispatch.ps1` — full dispatch: route → context → worker → verify → evidence
+- `verify.ps1` — deterministic verification
+- `semantic-diff.ps1` — compact semantic diff
+- `symbols.ps1` — symbol cache rebuild
+- `context.ps1` — context retrieval (L0-L5)
+- `learn.ps1` — learning loop (record task outcomes)
+- `cache-invalidate.ps1` — cache invalidation
+- `route-optimize.ps1` — routing optimization
+- `task-dag.ps1` — task DAG decomposition
+- `bench-models.ps1` — model benchmark
+- `benchmark.ps1` — system benchmark
+- `parallel-dispatch.ps1` — parallel task executor
+- `evidence.ps1` — evidence collection
+- `system-benchmark.ps1` — system benchmark runner
+
+**Configuration (`.cautreo/config/`):**
+- `policy.yaml` — quality gates, delegation policy, verification policy
+- `routing.yaml` — task classification, tier routing rules
+- `models.yaml` — model registry (Ollama models)
+- `firewall.yaml` — token firewall rules
+- `tools.yaml` — tool virtualization config
+- `adaptive-budgets.yaml` — adaptive context budgets
+- `worker-result-schema.json` — worker result schema
+
+**Benchmarks (`.cautreo/benchmarks/`):**
+- `system-benchmark.json` — 20 tasks, 79.6% token reduction
+- `final-report.md` — comprehensive benchmark report
+- `acceptance-checklist.md` — acceptance criteria
+
+**Agent Instructions (`AGENTS.md`)**
+- Role definition, quality gates, retrieval-first policy
+- Token firewall rules, delegation policy, verification policy
+- Control plane scripts reference
+
+### Test Results
+```
+System benchmark:   20 tasks, 79.6% token reduction (target: 67%)
+Codex avoidance:    80% (16/20 tasks routable without Codex)
+Unit tests:         49/49 PASS
+Build:              PASS
+```
+
+---
+
 ## [0.8.0] — 2026-08-10 — Full Autonomy Stack (WP0–WP8) & Windows Portability
 
 ### Added
