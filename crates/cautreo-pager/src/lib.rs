@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 
+pub mod coact;
+pub mod replay;
+
 pub type UnitId = u32;
 
 pub trait ResidencyPolicy {
@@ -51,6 +54,35 @@ impl ResidencyPolicy for Ema {
     }
 }
 
+/// Least-recently-used baseline: evicts the unit whose last access is oldest (never-seen
+/// units first), ties broken by lower id.
+#[derive(Default)]
+pub struct Lru {
+    last: HashMap<UnitId, u64>,
+}
+
+impl Lru {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl ResidencyPolicy for Lru {
+    fn on_access(&mut self, id: UnitId, tick: u64) {
+        self.last.insert(id, tick);
+    }
+
+    fn victims(&self, resident: &[UnitId], need: usize, protect: &[UnitId]) -> Vec<UnitId> {
+        let mut c: Vec<(Option<u64>, UnitId)> = resident
+            .iter()
+            .filter(|id| !protect.contains(id))
+            .map(|id| (self.last.get(id).copied(), *id))
+            .collect();
+        c.sort();
+        c.into_iter().take(need).map(|(_, id)| id).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +99,21 @@ mod tests {
         }
         assert_eq!(p.victims(&[1, 2, 3], 1, &[]), vec![3]);
         assert_eq!(p.victims(&[1, 2, 3], 1, &[3]), vec![2]);
+    }
+
+    #[test]
+    fn lru_evicts_oldest_then_lowest_id_and_respects_protect() {
+        let mut p = Lru::new();
+        p.on_access(5, 1);
+        p.on_access(7, 2);
+        p.on_access(5, 3);
+        assert_eq!(p.victims(&[5, 7], 1, &[]), vec![7]);
+        assert_eq!(p.victims(&[5, 7], 2, &[]), vec![7, 5]);
+        assert_eq!(p.victims(&[5, 7], 1, &[7]), vec![5]);
+        // never-seen units go first; equal ticks fall back to id
+        assert_eq!(p.victims(&[5, 9, 8], 2, &[]), vec![8, 9]);
+        p.on_access(1, 9);
+        p.on_access(0, 9);
+        assert_eq!(p.victims(&[1, 0], 1, &[]), vec![0]);
     }
 }
