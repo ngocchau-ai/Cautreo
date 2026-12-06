@@ -1,6 +1,12 @@
 //! Mixed-precision quantisation: per-group sensitivity -> bit allocation with an average
 //! target (3.5 bpw). Owner: WS4. Contract: `allocate_bits` is pure and deterministic.
 
+mod mixed;
+mod pack;
+
+pub use mixed::{pack_mixed, MixedPack, Segment, TensorIn};
+pub use pack::{pack_row, pack_row_minmax};
+
 /// Greedy allocation: start every group at `lo` bits, then upgrade the most sensitive
 /// groups one bit at a time while the size-weighted average stays <= `target_avg`.
 pub fn allocate_bits(
