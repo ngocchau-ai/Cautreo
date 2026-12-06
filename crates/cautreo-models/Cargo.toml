@@ -19,3 +19,4 @@ testutil = []
 cautreo-tensor = { path = "../cautreo-tensor" }
 cautreo-kernels = { path = "../cautreo-kernels" }
 cautreo-formats = { path = "../cautreo-formats" }
+cautreo-pager = { path = "../cautreo-pager" }

@@ -55,6 +55,7 @@ pub mod attention;
 pub mod config;
 pub mod decoder;
 pub mod layers;
+pub mod moe;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 

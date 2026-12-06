@@ -1,5 +1,5 @@
 //! `ModelConfig` from GGUF-style metadata (llama, qwen2, qwen3 key layouts).
-use crate::{Arch, ModelConfig};
+use crate::{Arch, ModelConfig, MoeConfig};
 use cautreo_formats::{MetaValue, ModelSource};
 
 /// How q/k head dimensions are paired for rotary embedding.
@@ -15,8 +15,8 @@ pub enum RopeStyle {
 pub fn arch_from_name(name: &str) -> Arch {
     match name {
         "llama" => Arch::Llama,
-        "qwen2" => Arch::Qwen2,
-        "qwen3" => Arch::Qwen3,
+        "qwen2" | "qwen2moe" => Arch::Qwen2,
+        "qwen3" | "qwen3moe" => Arch::Qwen3,
         "mistral" | "mistral3" => Arch::Mistral,
         n if n.starts_with("gemma") => Arch::Gemma,
         "phi3" => Arch::Phi3,
@@ -118,6 +118,42 @@ fn has_tensor(src: &dyn ModelSource, name: &str) -> bool {
     src.tensors().iter().any(|t| t.name == name)
 }
 
+/// MoE metadata (`<arch>.expert_count`, `expert_used_count`, `expert_feed_forward_length`,
+/// `expert_shared_count`, `expert_weights_norm`). `None` for dense models.
+/// `expert_weights_norm` defaults to true (Mixtral, Qwen3-MoE) except for `qwen2moe`.
+fn moe_from_source(src: &dyn ModelSource, arch_name: &str) -> Result<Option<MoeConfig>, String> {
+    let k = |s: &str| format!("{arch_name}.{s}");
+    let n_experts = get_usize(src, &k("expert_count"))?.unwrap_or(0);
+    if n_experts == 0 {
+        return Ok(None);
+    }
+    let need = |s: &str| {
+        get_usize(src, &k(s))?.ok_or_else(|| format!("MoE model: missing metadata `{}`", k(s)))
+    };
+    let top_k = need("expert_used_count")?;
+    let expert_ffn_dim = need("expert_feed_forward_length")?;
+    let n_shared_experts = get_usize(src, &k("expert_shared_count"))?.unwrap_or(0);
+    let norm_topk_prob = match src.meta(&k("expert_weights_norm")) {
+        None => arch_name != "qwen2moe",
+        Some(MetaValue::Bool(b)) => *b,
+        Some(MetaValue::Int(v)) => *v != 0,
+        Some(o) => return Err(format!("MoE model: bad `expert_weights_norm`: {o:?}")),
+    };
+    if top_k == 0 || top_k > n_experts || expert_ffn_dim == 0 {
+        return Err(format!(
+            "MoE model: invalid expert_used_count {top_k} / expert_count {n_experts} / \
+             expert_feed_forward_length {expert_ffn_dim}"
+        ));
+    }
+    Ok(Some(MoeConfig {
+        n_experts,
+        top_k,
+        expert_ffn_dim,
+        n_shared_experts,
+        norm_topk_prob,
+    }))
+}
+
 /// Builds the contract `ModelConfig` from a model source (GGUF metadata + tensor list).
 pub fn arch_name(src: &dyn ModelSource) -> Result<String, String> {
     match src.meta("general.architecture") {
@@ -132,16 +168,17 @@ pub fn config_from_source(src: &dyn ModelSource) -> Result<ModelConfig, String> 
     let arch = arch_from_name(&arch_name);
     let k = |s: &str| format!("{arch_name}.{s}");
 
-    if get_usize(src, &k("expert_count"))?.unwrap_or(0) > 0 {
-        return Err(format!(
-            "`{arch_name}` MoE models are not supported by the dense decoder"
-        ));
-    }
+    let moe = moe_from_source(src, &arch_name)?;
     let n_layers = need_usize(src, &k("block_count"))?;
     let d_model = need_usize(src, &k("embedding_length"))?;
     let n_heads = need_usize(src, &k("attention.head_count"))?;
     let n_kv_heads = get_usize(src, &k("attention.head_count_kv"))?.unwrap_or(n_heads);
-    let ffn_dim = need_usize(src, &k("feed_forward_length"))?;
+    // MoE models may omit the dense FFN width (every layer is sparse).
+    let ffn_dim = match (&moe, get_usize(src, &k("feed_forward_length"))?) {
+        (_, Some(f)) => f,
+        (Some(m), None) => m.expert_ffn_dim,
+        (None, None) => return Err(format!("missing metadata `{}`", k("feed_forward_length"))),
+    };
     let max_ctx = need_usize(src, &k("context_length"))?;
     if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
         return Err(format!(
@@ -207,7 +244,7 @@ pub fn config_from_source(src: &dyn ModelSource) -> Result<ModelConfig, String> 
         norm_eps,
         tie_embeddings,
         qk_norm,
-        moe: None,
+        moe,
     })
 }
 
