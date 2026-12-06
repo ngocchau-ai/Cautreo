@@ -19,8 +19,10 @@ pub struct TraceStep {
 }
 
 mod format;
+mod verify;
 
 pub use format::{
     accept, crc32, read_trace, size_per_token, write_trace, TraceError, TraceReader, TraceWriter,
     ALLOWED_LICENSES, MAGIC,
 };
+pub use verify::{passes, verify_sample, VerifyReport};
