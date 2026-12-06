@@ -7,3 +7,8 @@
 2026-12-06 | W6-2 | DONE | sonnet | crates/nps-core/src/hash.rs
 2026-12-06 | W6-1 | DONE | sonnet | crates/nps-core/src/ledger.rs (tamper tests; truncation needs verify_head)
 2026-12-06 | W6-3 | DONE | sonnet | crates/nps-core/src/stats.rs, gate.rs
+2026-12-06 | W4-2 | DONE | sonnet | crates/cautreo-quant (LS fit <= min/max MSE)
+2026-12-06 | W4-3 | DONE | sonnet | crates/cautreo-quant pack_mixed, true bpw incl. scales
+2026-12-06 | W4-1 | DONE | sonnet | notebooks/quant/qg_reference.py, bench/vectors/quant/qg_ref.json
+2026-12-06 | W5-1 | DONE | sonnet | crates/cautreo-pager replay (EMA beats LRU on hot+scan synthetic)
+2026-12-06 | W5-2 | DONE | sonnet | crates/cautreo-pager coact link keys
