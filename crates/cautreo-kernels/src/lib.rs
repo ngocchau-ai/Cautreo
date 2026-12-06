@@ -30,9 +30,27 @@ pub trait Backend: Send + Sync {
 }
 
 /// Picks the fastest backend this CPU supports (runtime feature detection).
+///
+/// `CAUTREO_BACKEND=scalar|avx2|avx512` forces a backend when the CPU supports it (otherwise the
+/// automatic choice is used). On CPUs that execute 512-bit ops as two 256-bit halves the AVX2
+/// backend can be faster, so this lets users A/B them.
 pub fn detect() -> Box<dyn Backend> {
     #[cfg(target_arch = "x86_64")]
     {
+        match std::env::var("CAUTREO_BACKEND").as_deref() {
+            Ok("scalar") => return Box::new(scalar::Scalar),
+            Ok("avx2") => {
+                if let Some(b) = avx2::Avx2::new() {
+                    return Box::new(b);
+                }
+            }
+            Ok("avx512") => {
+                if let Some(b) = avx512::Avx512::new() {
+                    return Box::new(b);
+                }
+            }
+            _ => {}
+        }
         if let Some(b) = avx512::Avx512::new() {
             return Box::new(b);
         }
