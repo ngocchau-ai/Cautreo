@@ -1,0 +1,233 @@
+//! `ModelConfig` from GGUF-style metadata (llama, qwen2, qwen3 key layouts).
+use crate::{Arch, ModelConfig};
+use cautreo_formats::{MetaValue, ModelSource};
+
+/// How q/k head dimensions are paired for rotary embedding.
+/// `Backend::rope` is NeoX half-split; `Interleaved` is realised by a permutation around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RopeStyle {
+    /// Pairs (i, i + d/2). Qwen, most HF-native layouts.
+    NeoX,
+    /// Pairs (2i, 2i+1). Llama-family GGUF files (q/k are permuted by the converter).
+    Interleaved,
+}
+
+pub fn arch_from_name(name: &str) -> Arch {
+    match name {
+        "llama" => Arch::Llama,
+        "qwen2" => Arch::Qwen2,
+        "qwen3" => Arch::Qwen3,
+        "mistral" | "mistral3" => Arch::Mistral,
+        n if n.starts_with("gemma") => Arch::Gemma,
+        "phi3" => Arch::Phi3,
+        "granite" => Arch::Granite,
+        "olmo2" => Arch::Olmo2,
+        other => Arch::Other(other.to_string()),
+    }
+}
+
+pub fn rope_style_for(arch: &Arch) -> RopeStyle {
+    match arch {
+        Arch::Llama | Arch::Mistral => RopeStyle::Interleaved,
+        _ => RopeStyle::NeoX,
+    }
+}
+
+fn get_usize(src: &dyn ModelSource, key: &str) -> Result<Option<usize>, String> {
+    match src.meta(key) {
+        None => Ok(None),
+        Some(MetaValue::Int(v)) if *v >= 0 => Ok(Some(*v as usize)),
+        Some(other) => Err(format!(
+            "metadata `{key}` must be a non-negative integer, got {other:?}"
+        )),
+    }
+}
+
+fn need_usize(src: &dyn ModelSource, key: &str) -> Result<usize, String> {
+    get_usize(src, key)?.ok_or_else(|| format!("missing metadata `{key}`"))
+}
+
+fn get_f32(src: &dyn ModelSource, key: &str) -> Result<Option<f32>, String> {
+    match src.meta(key) {
+        None => Ok(None),
+        Some(MetaValue::Float(v)) => Ok(Some(*v as f32)),
+        Some(MetaValue::Int(v)) => Ok(Some(*v as f32)),
+        Some(other) => Err(format!("metadata `{key}` must be a number, got {other:?}")),
+    }
+}
+
+fn has_tensor(src: &dyn ModelSource, name: &str) -> bool {
+    src.tensors().iter().any(|t| t.name == name)
+}
+
+/// Builds the contract `ModelConfig` from a model source (GGUF metadata + tensor list).
+pub fn config_from_source(src: &dyn ModelSource) -> Result<ModelConfig, String> {
+    let arch_name = match src.meta("general.architecture") {
+        Some(MetaValue::Str(s)) => s.clone(),
+        Some(other) => return Err(format!("`general.architecture` is not a string: {other:?}")),
+        None => return Err("missing metadata `general.architecture`".into()),
+    };
+    let arch = arch_from_name(&arch_name);
+    let k = |s: &str| format!("{arch_name}.{s}");
+
+    if get_usize(src, &k("expert_count"))?.unwrap_or(0) > 0 {
+        return Err(format!(
+            "`{arch_name}` MoE models are not supported by the dense decoder"
+        ));
+    }
+    let n_layers = need_usize(src, &k("block_count"))?;
+    let d_model = need_usize(src, &k("embedding_length"))?;
+    let n_heads = need_usize(src, &k("attention.head_count"))?;
+    let n_kv_heads = get_usize(src, &k("attention.head_count_kv"))?.unwrap_or(n_heads);
+    let ffn_dim = need_usize(src, &k("feed_forward_length"))?;
+    let max_ctx = need_usize(src, &k("context_length"))?;
+    if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+        return Err(format!(
+            "invalid head counts: {n_heads} q heads, {n_kv_heads} kv heads"
+        ));
+    }
+    let head_dim = match get_usize(src, &k("attention.key_length"))? {
+        Some(h) => h,
+        None if d_model % n_heads == 0 => d_model / n_heads,
+        None => {
+            return Err(format!(
+                "d_model {d_model} not divisible by {n_heads} heads"
+            ))
+        }
+    };
+    if head_dim == 0 || head_dim % 2 != 0 {
+        return Err(format!("head_dim {head_dim} must be even and non-zero"));
+    }
+    let rope_theta = get_f32(src, &k("rope.freq_base"))?.unwrap_or(10000.0);
+    let norm_eps = get_f32(src, &k("attention.layer_norm_rms_epsilon"))?.ok_or_else(|| {
+        format!(
+            "missing metadata `{}`",
+            k("attention.layer_norm_rms_epsilon")
+        )
+    })?;
+
+    let vocab = match get_usize(src, &k("vocab_size"))? {
+        Some(v) => v,
+        None => {
+            let t = src
+                .tensors()
+                .iter()
+                .find(|t| t.name == "token_embd.weight")
+                .ok_or("no `<arch>.vocab_size` and no `token_embd.weight` to infer vocab")?;
+            match t.shape.as_slice() {
+                [a, b] if *b == d_model => *a,
+                [a, b] if *a == d_model => *b,
+                s => {
+                    return Err(format!(
+                        "token_embd.weight shape {s:?} does not match d_model"
+                    ))
+                }
+            }
+        }
+    };
+    let qk_norm = has_tensor(src, "blk.0.attn_q_norm.weight");
+    let tie_embeddings = !has_tensor(src, "output.weight");
+    Ok(ModelConfig {
+        arch,
+        n_layers,
+        d_model,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        ffn_dim,
+        vocab,
+        max_ctx,
+        rope_theta,
+        norm_eps,
+        tie_embeddings,
+        qk_norm,
+        moe: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{SynthModel, SynthSpec};
+
+    #[test]
+    fn llama_config() {
+        let spec = SynthSpec::tiny("llama");
+        let c = config_from_source(&SynthModel::build(&spec)).unwrap();
+        assert_eq!(c.arch, Arch::Llama);
+        assert_eq!(
+            (c.n_layers, c.d_model, c.n_heads, c.n_kv_heads, c.head_dim),
+            (2, 32, 4, 2, 8)
+        );
+        assert_eq!((c.ffn_dim, c.vocab, c.max_ctx), (64, 48, 64));
+        assert_eq!(c.rope_theta, 10000.0);
+        assert!(!c.qk_norm && !c.tie_embeddings && c.moe.is_none());
+        assert_eq!(rope_style_for(&c.arch), RopeStyle::Interleaved);
+    }
+
+    #[test]
+    fn qwen2_and_qwen3() {
+        let c2 = config_from_source(&SynthModel::build(&SynthSpec::tiny("qwen2"))).unwrap();
+        assert_eq!(c2.arch, Arch::Qwen2);
+        assert!(!c2.qk_norm);
+        assert_eq!(rope_style_for(&c2.arch), RopeStyle::NeoX);
+        let c3 = config_from_source(&SynthModel::build(&SynthSpec::tiny("qwen3"))).unwrap();
+        assert_eq!(c3.arch, Arch::Qwen3);
+        assert!(c3.qk_norm);
+    }
+
+    #[test]
+    fn tied_embeddings_and_vocab_from_tensor() {
+        let mut spec = SynthSpec::tiny("llama");
+        spec.tie_embeddings = true;
+        let mut m = SynthModel::build(&spec);
+        m.set_meta("llama.vocab_size", cautreo_formats::MetaValue::Int(48));
+        assert_eq!(config_from_source(&m).unwrap().vocab, 48);
+        m.remove_meta("llama.vocab_size");
+        let c = config_from_source(&m).unwrap();
+        assert!(c.tie_embeddings);
+        assert_eq!(c.vocab, 48);
+    }
+
+    #[test]
+    fn defaults_and_head_dim_fallback() {
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.remove_meta("llama.attention.key_length");
+        m.remove_meta("llama.attention.head_count_kv");
+        m.remove_meta("llama.rope.freq_base");
+        let c = config_from_source(&m).unwrap();
+        assert_eq!(c.head_dim, 8); // 32 / 4
+        assert_eq!(c.n_kv_heads, 4);
+        assert_eq!(c.rope_theta, 10000.0);
+    }
+
+    #[test]
+    fn errors_are_explicit() {
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.remove_meta("llama.block_count");
+        let e = config_from_source(&m).unwrap_err();
+        assert!(e.contains("llama.block_count"), "{e}");
+
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.remove_meta("general.architecture");
+        assert!(config_from_source(&m).is_err());
+
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.set_meta("llama.attention.head_count_kv", MetaValue::Int(3));
+        assert!(config_from_source(&m).unwrap_err().contains("head counts"));
+
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.set_meta("llama.expert_count", MetaValue::Int(8));
+        assert!(config_from_source(&m).unwrap_err().contains("MoE"));
+
+        let mut m = SynthModel::build(&SynthSpec::tiny("llama"));
+        m.set_meta("llama.embedding_length", MetaValue::Str("x".into()));
+        assert!(config_from_source(&m).is_err());
+    }
+
+    #[test]
+    fn unknown_arch_is_other() {
+        assert_eq!(arch_from_name("foo"), Arch::Other("foo".into()));
+        assert_eq!(arch_from_name("gemma2"), Arch::Gemma);
+    }
+}

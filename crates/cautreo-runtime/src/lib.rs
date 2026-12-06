@@ -1,5 +1,11 @@
 //! Session, sampler, context guard. Owner: WS3 (sampler) + WS6 (context guard).
 
+pub mod generate;
+pub mod sampler;
+
+pub use generate::generate;
+pub use sampler::{Sampler, SamplerConfig};
+
 /// What to do when a request would exceed the context window. Never silently truncate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowPolicy {

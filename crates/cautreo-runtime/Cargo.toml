@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 cautreo-models = { path = "../cautreo-models" }
+
+[dev-dependencies]
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }

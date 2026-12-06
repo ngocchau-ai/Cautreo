@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 cautreo-runtime = { path = "../cautreo-runtime" }
 cautreo-kernels = { path = "../cautreo-kernels" }
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }

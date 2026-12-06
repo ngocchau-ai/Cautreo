@@ -50,3 +50,12 @@ pub trait Model: Send + Sync {
     /// Runs `tokens` at positions continuing `state`; returns logits for the last token.
     fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String>;
 }
+
+pub mod attention;
+pub mod config;
+pub mod decoder;
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
+
+pub use config::{config_from_source, RopeStyle};
+pub use decoder::DecoderModel;
