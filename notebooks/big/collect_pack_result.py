@@ -12,11 +12,9 @@ def main(d, model, commit, kernel, dst):
     for f in sorted(glob.glob(os.path.join(d, "model-*.report.json"))):
         r = json.load(open(f))
         w = sum(v["weights"] for v in r["bits_histogram"].values())
-        lin = w > 0
-        if lin:
-            lin_b += r["file_bytes"]; lin_w += w
-        else:
-            fixed_b += r["file_bytes"]
+        fixed_b += r["bytes_kept_fixed"]
+        lin_b += r["file_bytes"] - r["bytes_kept_fixed"]
+        lin_w += w
         shards.append({"shard": os.path.basename(f).split(".")[0], "file_bytes": r["file_bytes"],
                        "linear_weights": w, "linear_bpw": r["linear_bpw"], "target_bpw": r["target_bpw"]})
     out = {
@@ -26,7 +24,7 @@ def main(d, model, commit, kernel, dst):
         "target_bpw": shards[0]["target_bpw"],
         "aggregate": agg,
         "linear_only": {"weights": lin_w, "bytes": lin_b, "true_bpw": lin_b * 8 / lin_w},
-        "fixed_only_shards": {"bytes": fixed_b, "note": "embedding / lm_head stored Q8_0 (8.5 bpw)"},
+        "fixed_tensors": {"bytes": fixed_b, "note": "tensors kept at source precision class (embedding, lm_head, norms; Q8_0/F16)"},
         "shard_sha256": {k: v["sha256"] for k, v in man["done"].items()},
         "shards": shards,
         "quality": "NOT MEASURED",

@@ -14,12 +14,12 @@
  },
  "linear_only": {
   "weights": 24350556160,
-  "bytes": 10672625696,
-  "true_bpw": 3.506326714141054
+  "bytes": 10665980640,
+  "true_bpw": 3.5041435833882817
  },
- "fixed_only_shards": {
-  "bytes": 2701726400,
-  "note": "embedding / lm_head stored Q8_0 (8.5 bpw)"
+ "fixed_tensors": {
+  "bytes": 2708371456,
+  "note": "tensors kept at source precision class (embedding, lm_head, norms; Q8_0/F16)"
  },
  "shard_sha256": {
   "model-00001-of-00018.safetensors": "d17304f7df7cc32e799c7e69470ae1407b91ed32e13d87871b6c1a2b78e813f7",
