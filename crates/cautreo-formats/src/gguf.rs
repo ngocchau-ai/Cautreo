@@ -514,7 +514,7 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     let (be, bb) = ty
         .block()
         .ok_or_else(|| FormatError::Unsupported(format!("ggml type {}", ty.id())))?;
-    if n % be != 0 || bytes.len() != n / be * bb {
+    if !n.is_multiple_of(be) || bytes.len() != n / be * bb {
         return Err(FormatError::Invalid(format!(
             "dequantize {ty:?}: {} bytes for {n} elements",
             bytes.len()
@@ -525,13 +525,17 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     match ty {
         GgmlType::F32 => out.extend(
             bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
         ),
-        GgmlType::F16 => out.extend(bytes.chunks_exact(2).map(h)),
+        GgmlType::F16 => out.extend(bytes.as_chunks::<2>().0.iter().map(|b| h(b))),
         GgmlType::BF16 => out.extend(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
         ),
         GgmlType::Q8_0 => {

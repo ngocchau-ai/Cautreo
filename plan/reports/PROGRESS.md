@@ -17,3 +17,6 @@
 2026-12-06 | W3-1..W3-5, W3-0 | DONE (W3-0 on synthetic model, real GGUF pending WS1) | sonnet | crates/cautreo-models, cautreo-runtime, cautreo-cli
 2026-12-06 | W9-1..W9-4 | DONE | sonnet | crates/cautreo-memory, bench/results/2026-12-06_longctx_1M.json [MEASURED local: recall 200/200, overflow 0; RSS is store proxy]
 2026-12-06 | W8-2 | DONE (granite-4.2-3b, Kaggle CPU, transformers 5.26.0) | opus | bench/vectors/granite-4.2-3b/
+2026-12-06 | W2-1,W2-2,W2-6,W2-3,W2-5,W2-4 | DONE | sonnet | crates/cautreo-kernels (AVX2+AVX-512 parity vs scalar; local matvec far below ceiling, tuning open)
+2026-12-06 | W1-1..W1-8 | DONE | sonnet | crates/cautreo-formats (43 tests; sharded safetensors not yet)
+2026-12-06 | WS0 | MSRV 1.89 + newer clippy lints | opus | Cargo.toml
