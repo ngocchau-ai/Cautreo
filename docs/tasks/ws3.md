@@ -5,3 +5,5 @@
 - [ ] W3-4: sampler top-k/top-p/temperature with deterministic seed
 - [ ] W3-0: WALKING SKELETON first: load synthetic GGUF -> forward -> greedy text through cautreo-cli using only scalar F32
 - [ ] W3-5: prompt processing in batches (matmul over positions) so long prompts are not one matvec per token
+- [ ] W3-6: per-layer attention type from config: full / sliding-window (Gemma 4, OLMo 3) / linear Gated DeltaNet (Qwen3.5+ hybrid); naive-reference tests per type
+- [ ] W3-7: real-file wiring: load GGUF/safetensors through cautreo-formats in CLI (`cautreo run <file>`), HF-name -> GGUF-name tensor map for safetensors

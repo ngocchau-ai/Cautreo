@@ -1,0 +1,51 @@
+# Candidate models, checked against the Hugging Face API on 2026-12-06 (created date, licence, gated, config.json).
+# weights_sha256 is filled at download time by the cloud notebook; until then status = "candidate".
+# Rule: ungated, Apache-2.0/MIT, recent. All entries below are ungated.
+
+# ---- <= 8B, week 1 (three families) ----
+[[model]]
+id = "ibm-granite/granite-4.2-3b"      # created 2026-08-07, apache-2.0, GraniteForCausalLM (dense, llama-like + multipliers)
+family = "granite"
+role = "w1-first"                       # plain decoder: first parity target
+layer_types = ["full"]
+status = "candidate"
+
+[[model]]
+id = "allenai/Olmo-3-7B-Instruct"      # created 2025-11-19, apache-2.0, Olmo3ForCausalLM (qk-norm, full+sliding)
+family = "olmo"
+role = "w1"
+layer_types = ["full", "sliding"]
+status = "candidate"
+
+[[model]]
+id = "google/gemma-4-E2B-it"           # created 2026-03-02, apache-2.0, gemma4_text (full+sliding, per-layer embeddings)
+family = "gemma"
+role = "w1"
+layer_types = ["full", "sliding"]
+status = "candidate"
+
+[[model]]
+id = "Qwen/Qwen3.5-0.8B"               # created 2026-02-28, apache-2.0, qwen3_5_text: HYBRID full + linear (Gated DeltaNet)
+family = "qwen"
+role = "w1-needs-linear-attention"     # needs task W3-6 (linear attention layer type)
+layer_types = ["full", "linear"]
+status = "candidate"
+
+# ---- ~3xB, week 2 (two families, each with a <= 8B sibling above) ----
+[[model]]
+id = "ibm-granite/granite-4.2-30b"     # created 2026-08-07, apache-2.0, same architecture as granite-4.2-3b
+family = "granite"
+role = "w2-3xB"
+status = "candidate"
+
+[[model]]
+id = "Qwen/Qwen3.8-27B"                # created 2026-08-05, apache-2.0, same qwen3_5_text hybrid as Qwen3.5-0.8B
+family = "qwen"
+role = "w2-3xB"
+status = "candidate"
+
+[[model]]
+id = "google/gemma-4-31B-it"           # created 2026-03-11, apache-2.0, fallback second family
+family = "gemma"
+role = "w2-3xB-fallback"
+status = "candidate"
