@@ -8,6 +8,9 @@
 //! No `unsafe`, no contract change. A foreign or forged state is rejected with an error.
 use crate::attention::{attend, rope_heads, AttnShape};
 use crate::config::{config_from_source, rope_style_for};
+use crate::layers::{
+    attend_window, linear_step, AttnKind, LayerPlan, LinearParams, LinearShape, LinearState,
+};
 use crate::{Model, ModelConfig, State};
 use cautreo_formats::{ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
@@ -17,8 +20,7 @@ use std::sync::{Arc, Mutex};
 
 const DEFAULT_PREFILL_BATCH: usize = 64;
 
-struct Layer {
-    attn_norm: Vec<f32>,
+struct FullAttn {
     wq: TensorInfo,
     wk: TensorInfo,
     wv: TensorInfo,
@@ -28,6 +30,27 @@ struct Layer {
     bv: Option<Vec<f32>>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
+}
+
+/// Gated DeltaNet weights (tensor names: see `layers` module docs).
+struct LinAttn {
+    qkv: TensorInfo,
+    gate: TensorInfo,
+    alpha: TensorInfo,
+    beta: TensorInfo,
+    out: TensorInfo,
+    params: LinearParams,
+}
+
+enum Attn {
+    Full(FullAttn),
+    Linear(LinAttn),
+}
+
+struct Layer {
+    attn_norm: Vec<f32>,
+    kind: AttnKind,
+    attn: Attn,
     ffn_norm: Vec<f32>,
     gate: TensorInfo,
     up: TensorInfo,
@@ -38,6 +61,8 @@ struct Layer {
 struct KvCache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// Recurrent state of linear-attention layers (`None` for KV layers).
+    lin: Vec<Option<LinearState>>,
     len: usize,
 }
 
@@ -63,6 +88,7 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
     src: S,
     cfg: ModelConfig,
     shape: AttnShape,
+    plan: LayerPlan,
     be: Box<dyn Backend>,
     embd: TensorInfo,
     out_norm: Vec<f32>,
@@ -136,28 +162,52 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 Ok(None)
             }
         };
+        let plan = LayerPlan::from_source(s, cfg.n_layers)?;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let p = |x: &str| format!("blk.{l}.{x}");
+            let kind = plan.kinds[l];
+            let attn = if kind == AttnKind::Linear {
+                let sh = plan.linear.ok_or("linear layer without ssm metadata")?;
+                let (nv, vd, cd) = (sh.n_v_heads, sh.value_dim(), sh.conv_dim());
+                Attn::Linear(LinAttn {
+                    qkv: load_mat(s, &p("attn_qkv.weight"), cd, d)?,
+                    gate: load_mat(s, &p("attn_gate.weight"), vd, d)?,
+                    alpha: load_mat(s, &p("ssm_alpha.weight"), nv, d)?,
+                    beta: load_mat(s, &p("ssm_beta.weight"), nv, d)?,
+                    out: load_mat(s, &p("ssm_out.weight"), d, vd)?,
+                    params: LinearParams {
+                        conv: load_vec(s, &p("ssm_conv1d.weight"), cd * sh.conv_kernel)?,
+                        ssm_a: load_vec(s, &p("ssm_a"), nv)?,
+                        dt_bias: load_vec(s, &p("ssm_dt.bias"), nv)?,
+                        norm: load_vec(s, &p("ssm_norm.weight"), sh.d_v)?,
+                    },
+                })
+            } else {
+                Attn::Full(FullAttn {
+                    wq: load_mat(s, &p("attn_q.weight"), q_dim, d)?,
+                    wk: load_mat(s, &p("attn_k.weight"), kv_dim, d)?,
+                    wv: load_mat(s, &p("attn_v.weight"), kv_dim, d)?,
+                    wo: load_mat(s, &p("attn_output.weight"), d, q_dim)?,
+                    bq: opt(&p("attn_q.bias"), q_dim)?,
+                    bk: opt(&p("attn_k.bias"), kv_dim)?,
+                    bv: opt(&p("attn_v.bias"), kv_dim)?,
+                    q_norm: if cfg.qk_norm {
+                        Some(load_vec(s, &p("attn_q_norm.weight"), hd)?)
+                    } else {
+                        None
+                    },
+                    k_norm: if cfg.qk_norm {
+                        Some(load_vec(s, &p("attn_k_norm.weight"), hd)?)
+                    } else {
+                        None
+                    },
+                })
+            };
             layers.push(Layer {
                 attn_norm: load_vec(s, &p("attn_norm.weight"), d)?,
-                wq: load_mat(s, &p("attn_q.weight"), q_dim, d)?,
-                wk: load_mat(s, &p("attn_k.weight"), kv_dim, d)?,
-                wv: load_mat(s, &p("attn_v.weight"), kv_dim, d)?,
-                wo: load_mat(s, &p("attn_output.weight"), d, q_dim)?,
-                bq: opt(&p("attn_q.bias"), q_dim)?,
-                bk: opt(&p("attn_k.bias"), kv_dim)?,
-                bv: opt(&p("attn_v.bias"), kv_dim)?,
-                q_norm: if cfg.qk_norm {
-                    Some(load_vec(s, &p("attn_q_norm.weight"), hd)?)
-                } else {
-                    None
-                },
-                k_norm: if cfg.qk_norm {
-                    Some(load_vec(s, &p("attn_k_norm.weight"), hd)?)
-                } else {
-                    None
-                },
+                kind,
+                attn,
                 ffn_norm: load_vec(s, &p("ffn_norm.weight"), d)?,
                 gate: load_mat(s, &p("ffn_gate.weight"), cfg.ffn_dim, d)?,
                 up: load_mat(s, &p("ffn_up.weight"), cfg.ffn_dim, d)?,
@@ -175,6 +225,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             src,
             cfg,
             shape,
+            plan,
             be,
             embd,
             out_norm,
@@ -246,39 +297,87 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             vec![0f32; kv_dim],
             vec![0f32; kv_dim],
         );
-        let (mut ctx, mut o) = (vec![0f32; q_dim], vec![0f32; d]);
+        let lin_sh = self.plan.linear.unwrap_or(LinearShape {
+            n_k_heads: 0,
+            n_v_heads: 0,
+            d_k: 0,
+            d_v: 0,
+            conv_kernel: 1,
+        });
+        let (mut lqkv, mut lz) = (
+            vec![0f32; lin_sh.conv_dim()],
+            vec![0f32; lin_sh.value_dim()],
+        );
+        let (mut la_, mut lb) = (vec![0f32; lin_sh.n_v_heads], vec![0f32; lin_sh.n_v_heads]);
+        let (mut ctx, mut o) = (vec![0f32; q_dim.max(lin_sh.value_dim())], vec![0f32; d]);
         let (mut g, mut u, mut f) = (vec![0f32; c.ffn_dim], vec![0f32; c.ffn_dim], vec![0f32; d]);
         for (li, l) in self.layers.iter().enumerate() {
             for t in 0..n {
                 let pos = p0 + t;
                 let xt = &mut x[t * d..(t + 1) * d];
                 self.be.rmsnorm(xt, &l.attn_norm, c.norm_eps, &mut h);
-                self.mv(&l.wq, &h, &mut q)?;
-                self.mv(&l.wk, &h, &mut k)?;
-                self.mv(&l.wv, &h, &mut v)?;
-                for (buf, bias) in [(&mut q, &l.bq), (&mut k, &l.bk), (&mut v, &l.bv)] {
-                    if let Some(b) = bias {
-                        buf.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                match &l.attn {
+                    Attn::Full(fa) => {
+                        self.mv(&fa.wq, &h, &mut q)?;
+                        self.mv(&fa.wk, &h, &mut k)?;
+                        self.mv(&fa.wv, &h, &mut v)?;
+                        for (buf, bias) in [(&mut q, &fa.bq), (&mut k, &fa.bk), (&mut v, &fa.bv)] {
+                            if let Some(b) = bias {
+                                buf.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                            }
+                        }
+                        if let (Some(qn), Some(kn)) = (&fa.q_norm, &fa.k_norm) {
+                            self.head_norm(&mut q, qn);
+                            self.head_norm(&mut k, kn);
+                        }
+                        rope_heads(self.be.as_ref(), &self.shape, &mut q, c.n_heads, pos);
+                        rope_heads(self.be.as_ref(), &self.shape, &mut k, c.n_kv_heads, pos);
+                        cache.k[li].extend_from_slice(&k);
+                        cache.v[li].extend_from_slice(&v);
+                        match l.kind {
+                            AttnKind::Sliding(w) => attend_window(
+                                self.be.as_ref(),
+                                &self.shape,
+                                &q,
+                                &cache.k[li],
+                                &cache.v[li],
+                                pos + 1,
+                                w,
+                                &mut ctx[..q_dim],
+                            ),
+                            _ => attend(
+                                self.be.as_ref(),
+                                &self.shape,
+                                &q,
+                                &cache.k[li],
+                                &cache.v[li],
+                                pos + 1,
+                                &mut ctx[..q_dim],
+                            ),
+                        }
+                        self.mv(&fa.wo, &ctx[..q_dim], &mut o)?;
+                    }
+                    Attn::Linear(la) => {
+                        let sh = self.plan.linear.as_ref().ok_or("missing linear shape")?;
+                        let st = cache.lin[li].as_mut().ok_or("missing linear state")?;
+                        self.mv(&la.qkv, &h, &mut lqkv)?;
+                        self.mv(&la.gate, &h, &mut lz)?;
+                        self.mv(&la.alpha, &h, &mut la_)?;
+                        self.mv(&la.beta, &h, &mut lb)?;
+                        linear_step(
+                            sh,
+                            &la.params,
+                            c.norm_eps,
+                            st,
+                            &lqkv,
+                            &lz,
+                            &la_,
+                            &lb,
+                            &mut ctx[..sh.value_dim()],
+                        );
+                        self.mv(&la.out, &ctx[..sh.value_dim()], &mut o)?;
                     }
                 }
-                if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
-                    self.head_norm(&mut q, qn);
-                    self.head_norm(&mut k, kn);
-                }
-                rope_heads(self.be.as_ref(), &self.shape, &mut q, c.n_heads, pos);
-                rope_heads(self.be.as_ref(), &self.shape, &mut k, c.n_kv_heads, pos);
-                cache.k[li].extend_from_slice(&k);
-                cache.v[li].extend_from_slice(&v);
-                attend(
-                    self.be.as_ref(),
-                    &self.shape,
-                    &q,
-                    &cache.k[li],
-                    &cache.v[li],
-                    pos + 1,
-                    &mut ctx,
-                );
-                self.mv(&l.wo, &ctx, &mut o)?;
                 xt.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
 
                 self.be.rmsnorm(xt, &l.ffn_norm, c.norm_eps, &mut h);
@@ -325,6 +424,15 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
         let cache = KvCache {
             k: vec![Vec::new(); self.cfg.n_layers],
             v: vec![Vec::new(); self.cfg.n_layers],
+            lin: self
+                .plan
+                .kinds
+                .iter()
+                .map(|k| match (k, &self.plan.linear) {
+                    (AttnKind::Linear, Some(sh)) => Some(LinearState::new(sh)),
+                    _ => None,
+                })
+                .collect(),
             len: 0,
         };
         if let Ok(mut m) = self.reg.lock() {
@@ -344,6 +452,7 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
                 .ok_or("state does not belong to this model (use Model::new_state)")?
         };
         let old_len = cache.len;
+        let lin_snapshot = cache.lin.clone();
         let res = if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.cfg.vocab) {
             Err(format!("token {bad} out of vocab {}", self.cfg.vocab))
         } else if old_len + tokens.len() > self.cfg.max_ctx {
@@ -359,6 +468,7 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
         if res.is_err() {
             // Roll the cache back to the last consistent position.
             cache.len = old_len;
+            cache.lin = lin_snapshot;
             let kvd = self.shape.kv_dim();
             for l in 0..self.cfg.n_layers {
                 cache.k[l].truncate(old_len * kvd);
@@ -544,5 +654,233 @@ mod tests {
                 assert!(rel_err(&split, &want) <= 1e-5);
             }
         }
+    }
+
+    fn spec_with(arch: &str, types: &[&str], window: Option<usize>) -> SynthSpec {
+        let mut spec = SynthSpec::tiny(arch);
+        spec.n_layers = types.len();
+        spec.layer_types = Some(types.iter().map(|t| t.to_string()).collect());
+        spec.sliding_window = window;
+        spec
+    }
+
+    fn load(spec: &SynthSpec) -> DecoderModel<SynthModel> {
+        DecoderModel::load(SynthModel::build(spec)).unwrap()
+    }
+
+    #[test]
+    fn sliding_window_decoder() {
+        let types = ["sliding_attention", "full_attention"];
+        let m = load(&spec_with("llama", &types, Some(3)));
+        assert_eq!(m.plan.kinds, [AttnKind::Sliding(3), AttnKind::Full]);
+        incremental_matches_recompute(&m);
+        // Window larger than the context == plain full attention (same weights).
+        let wide = load(&spec_with("llama", &["sliding_attention"; 2], Some(64)));
+        let full = load(&SynthSpec::tiny("llama"));
+        let a = wide.forward(&PROMPT, wide.new_state().as_mut()).unwrap();
+        let b = full.forward(&PROMPT, full.new_state().as_mut()).unwrap();
+        assert!(rel_err(&a, &b) <= 1e-6);
+        // Window smaller than the 9-token prompt must change the result.
+        let narrow = load(&spec_with("llama", &["sliding_attention"; 2], Some(3)));
+        let c = narrow
+            .forward(&PROMPT, narrow.new_state().as_mut())
+            .unwrap();
+        assert!(rel_err(&c, &b) > 1e-3);
+        // Tokens beyond the window do not influence the last logits of an all-sliding stack
+        // only through one hop; with 2 layers the receptive field is 2*(W-1)+1 = 5 positions.
+        let mut other = PROMPT;
+        other[0] = 47;
+        other[1] = 46;
+        let d = narrow.forward(&other, narrow.new_state().as_mut()).unwrap();
+        assert!(rel_err(&c, &d) <= 1e-6);
+    }
+
+    const HYBRID: [&str; 3] = ["linear_attention", "linear_attention", "full_attention"];
+
+    #[test]
+    fn hybrid_linear_state_carries_across_calls() {
+        let m = load(&spec_with("qwen3next", &HYBRID, None));
+        assert_eq!(
+            m.plan
+                .kinds
+                .iter()
+                .filter(|k| **k == AttnKind::Linear)
+                .count(),
+            2
+        );
+        incremental_matches_recompute(&m);
+        let want = m.forward(&PROMPT, m.new_state().as_mut()).unwrap();
+        for cut in [1, 4, 8] {
+            let mut st = m.new_state();
+            m.forward(&PROMPT[..cut], st.as_mut()).unwrap();
+            let got = m.forward(&PROMPT[cut..], st.as_mut()).unwrap();
+            assert!(rel_err(&got, &want) <= 1e-5, "cut {cut}");
+        }
+        for b in [1, 2, 5] {
+            let mb = load(&spec_with("qwen3next", &HYBRID, None)).with_prefill_batch(b);
+            let got = mb.forward(&PROMPT, mb.new_state().as_mut()).unwrap();
+            assert!(rel_err(&got, &want) <= 1e-5, "batch {b}");
+        }
+    }
+
+    #[test]
+    fn hybrid_rollback_restores_linear_state() {
+        let mut spec = spec_with("qwen3next", &HYBRID, None);
+        spec.max_ctx = 6;
+        let m = load(&spec);
+        let mut st = m.new_state();
+        m.forward(&[1, 2, 3], st.as_mut()).unwrap();
+        assert!(m.forward(&[4, 5, 6, 7], st.as_mut()).is_err());
+        let after = m.forward(&[4], st.as_mut()).unwrap();
+        let want = m.forward(&[1, 2, 3, 4], m.new_state().as_mut()).unwrap();
+        assert!(rel_err(&after, &want) <= 1e-5);
+    }
+
+    /// Whole-model f64 reference for a single linear-attention layer (checks tensor wiring,
+    /// q/k/v split order, gate, residual and FFN independently of `decoder.rs`).
+    #[test]
+    fn single_linear_layer_model_matches_naive_reference() {
+        use crate::layers::tests::{naive, Seq};
+        use crate::layers::{LinearParams, LinearShape};
+        use crate::testutil::SYNTH_LINEAR;
+        let spec = spec_with("qwen3next", &["linear_attention"], None);
+        let src = SynthModel::build(&spec);
+        let (nk, nv, dk, dv, ks) = SYNTH_LINEAR;
+        let sh = LinearShape {
+            n_k_heads: nk,
+            n_v_heads: nv,
+            d_k: dk,
+            d_v: dv,
+            conv_kernel: ks,
+        };
+        let t = |n: &str| src.tensor_f32(n);
+        let d = spec.d_model;
+        let mv = |w: &[f32], rows: usize, x: &[f64]| -> Vec<f64> {
+            (0..rows)
+                .map(|r| (0..x.len()).map(|c| w[r * x.len() + c] as f64 * x[c]).sum())
+                .collect()
+        };
+        let rms = |x: &[f64], w: &[f32]| -> Vec<f64> {
+            let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-5).sqrt();
+            x.iter().zip(w).map(|(v, w)| v * r * *w as f64).collect()
+        };
+        let (emb, an, fnorm) = (
+            t("token_embd.weight"),
+            t("blk.0.attn_norm.weight"),
+            t("blk.0.ffn_norm.weight"),
+        );
+        let (mut qkv, mut z, mut a, mut b): (Seq, Seq, Seq, Seq) = Default::default();
+        let mut xs: Vec<Vec<f64>> = Vec::new();
+        for tok in PROMPT {
+            let x: Vec<f64> = emb[tok as usize * d..(tok as usize + 1) * d]
+                .iter()
+                .map(|v| *v as f64)
+                .collect();
+            let h = rms(&x, &an);
+            let f = |n: &str, rows: usize| -> Vec<f32> {
+                mv(&t(n), rows, &h).iter().map(|v| *v as f32).collect()
+            };
+            qkv.push(f("blk.0.attn_qkv.weight", sh.conv_dim()));
+            z.push(f("blk.0.attn_gate.weight", sh.value_dim()));
+            a.push(f("blk.0.ssm_alpha.weight", nv));
+            b.push(f("blk.0.ssm_beta.weight", nv));
+            xs.push(x);
+        }
+        let params = LinearParams {
+            conv: t("blk.0.ssm_conv1d.weight"),
+            ssm_a: t("blk.0.ssm_a"),
+            dt_bias: t("blk.0.ssm_dt.bias"),
+            norm: t("blk.0.ssm_norm.weight"),
+        };
+        let outs = naive(&sh, &params, 1e-5, (&qkv, &z, &a, &b));
+        let last = PROMPT.len() - 1;
+        let o = mv(&t("blk.0.ssm_out.weight"), d, &outs[last]);
+        let mut x: Vec<f64> = xs[last].iter().zip(&o).map(|(a, b)| a + b).collect();
+        let h = rms(&x, &fnorm);
+        let g = mv(&t("blk.0.ffn_gate.weight"), spec.ffn_dim, &h);
+        let u = mv(&t("blk.0.ffn_up.weight"), spec.ffn_dim, &h);
+        let act: Vec<f64> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        let f = mv(&t("blk.0.ffn_down.weight"), d, &act);
+        x.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+        let want: Vec<f32> = mv(
+            &t("output.weight"),
+            spec.vocab,
+            &rms(&x, &t("output_norm.weight")),
+        )
+        .iter()
+        .map(|v| *v as f32)
+        .collect();
+        let m = DecoderModel::load(src).unwrap();
+        let got = m.forward(&PROMPT, m.new_state().as_mut()).unwrap();
+        assert!(
+            rel_err(&got, &want) <= 1e-4,
+            "rel err {}",
+            rel_err(&got, &want)
+        );
+    }
+
+    #[test]
+    fn layer_plan_sources() {
+        use cautreo_formats::MetaValue as M;
+        let plan = |f: &dyn Fn(&mut SynthModel)| {
+            let mut m = SynthModel::build(&SynthSpec::tiny("gemma3"));
+            m.set_meta("gemma3.block_count", M::Int(6));
+            f(&mut m);
+            LayerPlan::from_source(&m, 6)
+        };
+        let slide = AttnKind::Sliding(4);
+        let p = plan(&|m| m.set_meta("gemma3.attention.sliding_window", M::Int(4))).unwrap();
+        assert_eq!(p.kinds, vec![slide; 6]);
+        let p = plan(&|m| {
+            m.set_meta("gemma3.attention.sliding_window", M::Int(4));
+            m.set_meta("gemma3.attention.sliding_window_pattern", M::Int(3));
+        })
+        .unwrap();
+        assert_eq!(
+            p.kinds,
+            [slide, slide, AttnKind::Full, slide, slide, AttnKind::Full]
+        );
+        let p = plan(&|m| {
+            m.set_meta("gemma3.attention.sliding_window", M::Int(4));
+            let v = [true, false, true, true, false, true].map(M::Bool);
+            m.set_meta(
+                "gemma3.attention.sliding_window_pattern",
+                M::Array(v.to_vec()),
+            );
+        })
+        .unwrap();
+        assert_eq!(p.kinds[1], AttnKind::Full);
+        assert_eq!(p.kinds[0], slide);
+        // No ssm keys but linear requested -> explicit error.
+        let e = plan(&|m| m.set_meta("gemma3.full_attention_interval", M::Int(4))).unwrap_err();
+        assert!(e.contains("ssm"), "{e}");
+        let p = plan(&|m| {
+            m.set_meta("gemma3.full_attention_interval", M::Int(4));
+            for (k, v) in [
+                ("conv_kernel", 4),
+                ("state_size", 8),
+                ("group_count", 2),
+                ("time_step_rank", 4),
+                ("inner_size", 32),
+            ] {
+                m.set_meta(&format!("gemma3.ssm.{k}"), M::Int(v));
+            }
+        })
+        .unwrap();
+        assert_eq!(p.kinds.iter().filter(|k| **k == AttnKind::Full).count(), 1);
+        assert_eq!(p.kinds[3], AttnKind::Full);
+        assert_eq!(p.linear.unwrap().d_v, 8);
+        let e = plan(&|m| {
+            m.set_meta(
+                "gemma3.attention.layer_types",
+                M::Array(vec![M::Str("sliding_attention".into()); 6]),
+            );
+        })
+        .unwrap_err();
+        assert!(e.contains("sliding_window"), "{e}");
     }
 }

@@ -54,8 +54,10 @@ pub trait Model: Send + Sync {
 pub mod attention;
 pub mod config;
 pub mod decoder;
+pub mod layers;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 
 pub use config::{config_from_source, RopeStyle};
 pub use decoder::DecoderModel;
+pub use layers::{AttnKind, LayerPlan, LinearShape};

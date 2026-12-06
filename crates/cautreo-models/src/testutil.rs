@@ -46,7 +46,15 @@ pub struct SynthSpec {
     /// Storage type of the 2-D weights (norms and biases stay F32).
     pub dtype: DType,
     pub seed: u64,
+    /// `<arch>.attention.sliding_window`.
+    pub sliding_window: Option<usize>,
+    /// HF-style `layer_types` ("full_attention" | "sliding_attention" | "linear_attention"),
+    /// one per layer. Linear layers get Gated DeltaNet tensors ([`SYNTH_LINEAR`] dims).
+    pub layer_types: Option<Vec<String>>,
 }
+
+/// Linear-attention dims of synthetic hybrid models: (k heads, v heads, d_k, d_v, conv kernel).
+pub const SYNTH_LINEAR: (usize, usize, usize, usize, usize) = (2, 4, 4, 6, 4);
 
 impl SynthSpec {
     /// Tiny model: 2 layers, GQA with 4 q heads / 2 kv heads.
@@ -66,6 +74,8 @@ impl SynthSpec {
             qkv_bias: arch == "qwen2",
             dtype: DType::F32,
             seed: 7,
+            sliding_window: None,
+            layer_types: None,
         }
     }
 }
@@ -140,16 +150,43 @@ impl SynthModel {
         for l in 0..spec.n_layers {
             let p = |s: &str| format!("blk.{l}.{s}");
             raws.push(vec1(p("attn_norm.weight"), spec.d_model, 1.0, &mut rng));
-            raws.push(mat(p("attn_q.weight"), q_dim, spec.d_model, &mut rng));
-            raws.push(mat(p("attn_k.weight"), kv_dim, spec.d_model, &mut rng));
-            raws.push(mat(p("attn_v.weight"), kv_dim, spec.d_model, &mut rng));
-            raws.push(mat(p("attn_output.weight"), spec.d_model, q_dim, &mut rng));
-            if spec.qkv_bias {
+            let linear = spec
+                .layer_types
+                .as_ref()
+                .is_some_and(|t| t[l] == "linear_attention");
+            if linear {
+                let (nk, nv, dk, dv, ks) = SYNTH_LINEAR;
+                let (kd, vd) = (nk * dk, nv * dv);
+                raws.push(mat(
+                    p("attn_qkv.weight"),
+                    2 * kd + vd,
+                    spec.d_model,
+                    &mut rng,
+                ));
+                raws.push(mat(p("attn_gate.weight"), vd, spec.d_model, &mut rng));
+                raws.push(mat(p("ssm_alpha.weight"), nv, spec.d_model, &mut rng));
+                raws.push(mat(p("ssm_beta.weight"), nv, spec.d_model, &mut rng));
+                let mut conv = mat(p("ssm_conv1d.weight"), 2 * kd + vd, ks, &mut rng);
+                conv.quant = false;
+                raws.push(conv);
+                let mut a = vec1(p("ssm_a"), nv, 0.0, &mut rng);
+                a.vals.iter_mut().for_each(|v| *v = -(0.3 + v.abs() * 4.0));
+                raws.push(a);
+                raws.push(vec1(p("ssm_dt.bias"), nv, 0.0, &mut rng));
+                raws.push(vec1(p("ssm_norm.weight"), dv, 1.0, &mut rng));
+                raws.push(mat(p("ssm_out.weight"), spec.d_model, vd, &mut rng));
+            } else {
+                raws.push(mat(p("attn_q.weight"), q_dim, spec.d_model, &mut rng));
+                raws.push(mat(p("attn_k.weight"), kv_dim, spec.d_model, &mut rng));
+                raws.push(mat(p("attn_v.weight"), kv_dim, spec.d_model, &mut rng));
+                raws.push(mat(p("attn_output.weight"), spec.d_model, q_dim, &mut rng));
+            }
+            if spec.qkv_bias && !linear {
                 raws.push(vec1(p("attn_q.bias"), q_dim, 0.0, &mut rng));
                 raws.push(vec1(p("attn_k.bias"), kv_dim, 0.0, &mut rng));
                 raws.push(vec1(p("attn_v.bias"), kv_dim, 0.0, &mut rng));
             }
-            if spec.qk_norm {
+            if spec.qk_norm && !linear {
                 raws.push(vec1(p("attn_q_norm.weight"), spec.head_dim, 1.0, &mut rng));
                 raws.push(vec1(p("attn_k_norm.weight"), spec.head_dim, 1.0, &mut rng));
             }
@@ -203,6 +240,21 @@ impl SynthModel {
             format!("{a}.attention.layer_norm_rms_epsilon"),
             MetaValue::Float(1e-5),
         );
+        if let Some(w) = spec.sliding_window {
+            meta.insert(format!("{a}.attention.sliding_window"), i(w));
+        }
+        if let Some(types) = &spec.layer_types {
+            meta.insert(
+                format!("{a}.attention.layer_types"),
+                MetaValue::Array(types.iter().map(|t| MetaValue::Str(t.clone())).collect()),
+            );
+            let (nk, nv, dk, dv, ks) = SYNTH_LINEAR;
+            meta.insert(format!("{a}.ssm.conv_kernel"), i(ks));
+            meta.insert(format!("{a}.ssm.state_size"), i(dk));
+            meta.insert(format!("{a}.ssm.group_count"), i(nk));
+            meta.insert(format!("{a}.ssm.time_step_rank"), i(nv));
+            meta.insert(format!("{a}.ssm.inner_size"), i(nv * dv));
+        }
         Self::from_raws(raws, spec.dtype, meta)
     }
 

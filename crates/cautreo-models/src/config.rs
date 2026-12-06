@@ -125,7 +125,11 @@ pub fn config_from_source(src: &dyn ModelSource) -> Result<ModelConfig, String> 
             }
         }
     };
-    let qk_norm = has_tensor(src, "blk.0.attn_q_norm.weight");
+    // Any layer: hybrid models may start with a linear-attention layer.
+    let qk_norm = src
+        .tensors()
+        .iter()
+        .any(|t| t.name.ends_with(".attn_q_norm.weight"));
     let tie_embeddings = !has_tensor(src, "output.weight");
     Ok(ModelConfig {
         arch,
