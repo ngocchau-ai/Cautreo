@@ -39,6 +39,13 @@ name = "cautreo-learn"
 version = "0.0.1"
 
 [[package]]
+name = "cautreo-memory"
+version = "0.0.1"
+dependencies = [
+ "nps-core",
+]
+
+[[package]]
 name = "cautreo-models"
 version = "0.0.1"
 dependencies = [

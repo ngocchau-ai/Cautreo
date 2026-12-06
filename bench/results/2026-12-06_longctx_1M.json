@@ -1,0 +1,5 @@
+{"schema":1,"name":"longctx_1000000","date":"2026-12-06","commit":"baa7ab638b039791d96d7f10f50cc8d2a4302d05",
+ "runner":{"os":"windows","cpu":"AMD64 Family 26 Model 96 Stepping 0, AuthenticAMD","features":[],"threads":12,"ram_gb":0},
+ "model":{"id":"none","weights_sha256":"","dtype":"","true_bpw":0.0},
+ "metrics":{"peak_rss_gb":0.014166,"rss_source":"store_proxy","memory_proxy_bytes":14166188,"recall":1.000000,"overflow_count":0,"tokens":1000000,"facts":200,"questions":200,"recalled":200,"chunks":8929,"max_ctx":1024,"compose_calls":300,"eviction_events":698,"elapsed_s":0.463},
+ "command":"cargo run --release -p cautreo-memory --example longctx -- --tokens 1000000 --seed 1 --out bench/results/2026-12-06_longctx_1M.json","label":"MEASURED"}
