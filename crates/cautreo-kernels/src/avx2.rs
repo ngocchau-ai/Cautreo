@@ -168,6 +168,91 @@ float_dot!(dot_f16c, "avx2,fma,f16c", 2, load8_f16c, tail_f16);
 float_dot!(dot_f16_soft, "avx2,fma", 2, load8_f16_soft, tail_f16);
 float_dot!(dot_bf16, "avx2,fma", 2, load8_bf16, tail_bf16);
 
+// ------------------------------------------------------------ quantised kernels
+
+/// Q8_0 row dot: blocks of f16 scale + 32 i8. `x.len()` must be a multiple of 32.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
+    let n = x.len();
+    assert!(n % 32 == 0 && row.len() >= n / 32 * 34, "bad Q8_0 row");
+    let (rp, xp) = (row.as_ptr(), x.as_ptr());
+    let mut acc = _mm256_setzero_ps();
+    // SAFETY: block b spans bytes [34b, 34b+34) < row.len() and x[32b..32b+32) < n (asserted);
+    // x86 is little-endian so the unaligned u16 read is the f16 scale.
+    unsafe {
+        for b in 0..n / 32 {
+            let blk = rp.add(b * 34);
+            let d = f16_to_f32((blk as *const u16).read_unaligned());
+            let (q, xb) = (blk.add(2), xp.add(b * 32));
+            let mut s = [_mm256_setzero_ps(); 2];
+            for k in 0..4 {
+                let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                    q.add(8 * k) as *const __m128i
+                )));
+                s[k & 1] = _mm256_fmadd_ps(v, _mm256_loadu_ps(xb.add(8 * k)), s[k & 1]);
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(s[0], s[1]), acc);
+        }
+    }
+    hsum(acc)
+}
+
+/// QG row dot for `BITS` in {2,3,4}: blocks of `group` weights = f16 scale, f16 zero, then
+/// little-endian bit-packed codes (code i at bit i*BITS). w = s*q + z, so
+/// dot = s * sum(q*x) + z * sum(x) per block. `group` is a multiple of 32.
+///
+/// 8 codes occupy exactly BITS bytes: broadcast them as one u32, variable-shift each lane to its
+/// code and mask.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_qg<const BITS: usize>(row: &[u8], x: &[f32], group: usize) -> f32 {
+    let n = x.len();
+    let bb = 4 + group * BITS / 8;
+    assert!(
+        group % 32 == 0 && n % group == 0 && row.len() >= n / group * bb,
+        "bad QG row"
+    );
+    let b = BITS as i32;
+    let shifts = _mm256_setr_epi32(0, b, 2 * b, 3 * b, 4 * b, 5 * b, 6 * b, 7 * b);
+    let mask = _mm256_set1_epi32((1 << BITS) - 1);
+    let (rp, xp) = (row.as_ptr(), x.as_ptr());
+    let (mut acc_q, mut acc_z) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    // SAFETY: block k spans [bb*k, bb*k+bb) <= row.len() (asserted). Code reads touch bytes
+    // [4 + BITS*j, 4 + BITS*(j+1)) with j < group/8, i.e. inside the block; x reads touch
+    // [k*group, (k+1)*group) <= n. x86 is little-endian.
+    unsafe {
+        for k in 0..n / group {
+            let blk = rp.add(k * bb);
+            let s = f16_to_f32((blk as *const u16).read_unaligned());
+            let z = f16_to_f32((blk.add(2) as *const u16).read_unaligned());
+            let (codes, xb) = (blk.add(4), xp.add(k * group));
+            let mut qa = [_mm256_setzero_ps(); 4];
+            let mut xa = [_mm256_setzero_ps(); 4];
+            for j in 0..group / 8 {
+                let word: u32 = match BITS {
+                    4 => (codes.add(4 * j) as *const u32).read_unaligned(),
+                    2 => (codes.add(2 * j) as *const u16).read_unaligned() as u32,
+                    _ => {
+                        let c = codes.add(3 * j);
+                        (c as *const u16).read_unaligned() as u32 | (*c.add(2) as u32) << 16
+                    }
+                };
+                let q = _mm256_and_si256(
+                    _mm256_srlv_epi32(_mm256_set1_epi32(word as i32), shifts),
+                    mask,
+                );
+                let xv = _mm256_loadu_ps(xb.add(8 * j));
+                qa[j & 3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), xv, qa[j & 3]);
+                xa[j & 3] = _mm256_add_ps(xa[j & 3], xv);
+            }
+            let qs = _mm256_add_ps(_mm256_add_ps(qa[0], qa[1]), _mm256_add_ps(qa[2], qa[3]));
+            let xs = _mm256_add_ps(_mm256_add_ps(xa[0], xa[1]), _mm256_add_ps(xa[2], xa[3]));
+            acc_q = _mm256_fmadd_ps(_mm256_set1_ps(s), qs, acc_q);
+            acc_z = _mm256_fmadd_ps(_mm256_set1_ps(z), xs, acc_z);
+        }
+    }
+    hsum(acc_q) + hsum(acc_z)
+}
+
 // ------------------------------------------------------------ element-wise kernels
 
 #[target_feature(enable = "avx2,fma")]
@@ -306,19 +391,22 @@ impl Backend for Avx2 {
         assert_eq!(x.len(), w.cols);
         assert_eq!(y.len(), w.rows);
         macro_rules! rows {
-            ($kernel:ident) => {
+            ($row:ident => $e:expr) => {
                 for (r, out) in y.iter_mut().enumerate() {
+                    let $row = w.row(r);
                     // SAFETY: `Avx2` exists only if avx2+fma (and f16c for `dot_f16c`, checked
-                    // via `self.f16c`) were detected at construction.
-                    *out = unsafe { $kernel(w.row(r), x) };
+                    // via `self.f16c`) were detected at construction; kernels assert shapes.
+                    *out = unsafe { $e };
                 }
             };
         }
         match w.dtype {
-            DType::F32 => rows!(dot_f32),
-            DType::F16 if self.f16c => rows!(dot_f16c),
-            DType::F16 => rows!(dot_f16_soft),
-            DType::BF16 => rows!(dot_bf16),
+            DType::F32 => rows!(row => dot_f32(row, x)),
+            DType::F16 if self.f16c => rows!(row => dot_f16c(row, x)),
+            DType::F16 => rows!(row => dot_f16_soft(row, x)),
+            DType::BF16 => rows!(row => dot_bf16(row, x)),
+            DType::Q8_0 => rows!(row => dot_q8_0(row, x)),
+            DType::QG { bits: 4, group } => rows!(row => dot_qg::<4>(row, x, group as usize)),
             _ => Scalar.matvec(w, x, y),
         }
     }
@@ -363,6 +451,27 @@ mod tests {
     fn float_matvec_matches_scalar() {
         if let Some(b) = backend() {
             check_matvec_dtypes(&b, &FLOATS, 21, 200).unwrap();
+        }
+    }
+
+    fn qg(bits: u8) -> Vec<DType> {
+        [32u8, 64, 128]
+            .iter()
+            .map(|&group| DType::QG { bits, group })
+            .collect()
+    }
+
+    #[test]
+    fn q8_0_matches_scalar() {
+        if let Some(b) = backend() {
+            check_matvec_dtypes(&b, &[DType::Q8_0], 24, 300).unwrap();
+        }
+    }
+
+    #[test]
+    fn qg4_matches_scalar() {
+        if let Some(b) = backend() {
+            check_matvec_dtypes(&b, &qg(4), 25, 200).unwrap();
         }
     }
 
