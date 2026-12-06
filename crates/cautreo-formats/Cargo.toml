@@ -13,3 +13,5 @@ workspace = true
 
 [dependencies]
 cautreo-tensor = { path = "../cautreo-tensor" }
+serde_json = "1"
+sha2 = "0.10"
