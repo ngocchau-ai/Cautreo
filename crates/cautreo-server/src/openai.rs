@@ -1,0 +1,661 @@
+//! Request routing, OpenAI request parsing, generation and response shapes.
+use crate::http::{self, ReadError, Request};
+use crate::json::Json;
+use crate::Inner;
+use cautreo_runtime::{plan_context, ContextDecision, OverflowPolicy, Sampler, SamplerConfig};
+use nps_core::{Event, Verdict};
+use std::io::{self, Write};
+use std::net::TcpStream;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Text <-> token ids. WS1 supplies real tokenizers; tests use `ByteTokenizer`.
+pub trait Tokenizer: Send + Sync {
+    fn encode(&self, text: &str) -> Vec<u32>;
+    fn decode(&self, tokens: &[u32]) -> String;
+    /// Token that ends generation (not included in the output text).
+    fn eos(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Trivial tokenizer for synthetic models: byte `b` -> id `b % vocab`; ids decode to printable
+/// ASCII (`32 + id % 95`). Lossy by design; only for tests and `--synth`.
+pub struct ByteTokenizer {
+    pub vocab: usize,
+}
+
+impl Tokenizer for ByteTokenizer {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let v = self.vocab.max(1);
+        text.bytes().map(|b| (b as usize % v) as u32).collect()
+    }
+
+    fn decode(&self, tokens: &[u32]) -> String {
+        tokens
+            .iter()
+            .map(|t| char::from(32 + (*t % 95) as u8))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Messages -> prompt text. WS1 provides model-specific templates later.
+pub type ChatTemplate = Arc<dyn Fn(&[ChatMessage]) -> String + Send + Sync>;
+
+/// Default template: ChatML, ending with an open assistant turn.
+pub fn chatml(messages: &[ChatMessage]) -> String {
+    let mut s = String::new();
+    for m in messages {
+        s.push_str(&format!(
+            "<|im_start|>{}\n{}<|im_end|>\n",
+            m.role, m.content
+        ));
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s
+}
+
+pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Result<()> {
+    let req = match http::read_request(
+        &mut stream,
+        inner.cfg.max_header_bytes,
+        inner.cfg.max_body_bytes,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some((status, msg)) = e.status() {
+                inner.metrics.requests.fetch_add(1, Ordering::Relaxed);
+                inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                return error(&mut stream, status, "invalid_request_error", msg);
+            }
+            debug_assert_eq!(e, ReadError::Closed);
+            return Ok(());
+        }
+    };
+    inner.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => {
+            let cfg = inner.model.config();
+            json_response(
+                &mut stream,
+                200,
+                &Json::obj(vec![
+                    ("status", Json::str("ok")),
+                    ("model", Json::str(&inner.cfg.model_name)),
+                    ("max_ctx", Json::num(cfg.max_ctx)),
+                    ("vocab", Json::num(cfg.vocab)),
+                ]),
+            )
+        }
+        ("GET", "/metrics") => {
+            let body = metrics_text(inner);
+            http::write_response(
+                &mut stream,
+                200,
+                "text/plain; version=0.0.4",
+                &[],
+                body.as_bytes(),
+            )
+        }
+        ("POST", "/v1/completions") => inference(inner, &req, &mut stream, false),
+        ("POST", "/v1/chat/completions") => inference(inner, &req, &mut stream, true),
+        (_, "/health" | "/metrics") => method_not_allowed(inner, &mut stream, "GET"),
+        (_, "/v1/completions" | "/v1/chat/completions") => {
+            method_not_allowed(inner, &mut stream, "POST")
+        }
+        _ => {
+            inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            error(&mut stream, 404, "not_found", "unknown route")
+        }
+    }
+}
+
+fn method_not_allowed(inner: &Inner, s: &mut TcpStream, allow: &str) -> io::Result<()> {
+    inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+    let body = error_body("invalid_request_error", "method not allowed").encode();
+    http::write_response(
+        s,
+        405,
+        "application/json",
+        &[("Allow", allow)],
+        body.as_bytes(),
+    )
+}
+
+fn json_response(w: &mut impl Write, status: u16, v: &Json) -> io::Result<()> {
+    http::write_response(w, status, "application/json", &[], v.encode().as_bytes())
+}
+
+fn error_body(kind: &str, msg: &str) -> Json {
+    Json::obj(vec![(
+        "error",
+        Json::obj(vec![("message", Json::str(msg)), ("type", Json::str(kind))]),
+    )])
+}
+
+fn error(w: &mut impl Write, status: u16, kind: &str, msg: &str) -> io::Result<()> {
+    json_response(w, status, &error_body(kind, msg))
+}
+
+fn rss_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn metrics_text(inner: &Inner) -> String {
+    let m = &inner.metrics;
+    let tps = f64::from_bits(m.last_tps.load(Ordering::Relaxed));
+    let mut s = String::new();
+    let mut put = |name: &str, kind: &str, help: &str, val: String| {
+        s.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}\n"
+        ));
+    };
+    put(
+        "cautreo_requests_total",
+        "counter",
+        "HTTP requests received",
+        m.requests.load(Ordering::Relaxed).to_string(),
+    );
+    put(
+        "cautreo_request_errors_total",
+        "counter",
+        "Requests answered with an error status",
+        m.errors.load(Ordering::Relaxed).to_string(),
+    );
+    put(
+        "cautreo_prompt_tokens_total",
+        "counter",
+        "Prompt tokens processed",
+        m.prompt_tokens.load(Ordering::Relaxed).to_string(),
+    );
+    put(
+        "cautreo_tokens_generated_total",
+        "counter",
+        "Tokens generated",
+        m.tokens.load(Ordering::Relaxed).to_string(),
+    );
+    put(
+        "cautreo_last_tokens_per_second",
+        "gauge",
+        "Tokens per second of the last finished request",
+        format!("{tps}"),
+    );
+    if let Some(rss) = rss_bytes() {
+        put(
+            "cautreo_process_resident_memory_bytes",
+            "gauge",
+            "Resident set size",
+            rss.to_string(),
+        );
+    }
+    s
+}
+
+struct Params {
+    prompt: Vec<u32>,
+    max_tokens: usize,
+    sampler: SamplerConfig,
+    stream: bool,
+}
+
+fn opt_f64(body: &Json, key: &str) -> Result<Option<f64>, String> {
+    match body.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Num(n)) => Ok(Some(*n)),
+        Some(_) => Err(format!("`{key}` must be a number")),
+    }
+}
+
+fn opt_uint(body: &Json, key: &str) -> Result<Option<u64>, String> {
+    match opt_f64(body, key)? {
+        None => Ok(None),
+        Some(n) if n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(&n) => {
+            Ok(Some(n as u64))
+        }
+        Some(_) => Err(format!("`{key}` must be a non-negative integer")),
+    }
+}
+
+fn parse_common(inner: &Inner, body: &Json) -> Result<(usize, SamplerConfig, bool), String> {
+    let max_tokens = opt_uint(body, "max_tokens")?
+        .map(|n| n as usize)
+        .unwrap_or(inner.cfg.default_max_tokens);
+    if max_tokens == 0 {
+        return Err("`max_tokens` must be at least 1".into());
+    }
+    let temperature = opt_f64(body, "temperature")?.unwrap_or(1.0);
+    if !(0.0..=100.0).contains(&temperature) {
+        return Err("`temperature` must be in [0, 100]".into());
+    }
+    let top_p = opt_f64(body, "top_p")?.unwrap_or(1.0);
+    if !(top_p > 0.0 && top_p <= 1.0) {
+        return Err("`top_p` must be in (0, 1]".into());
+    }
+    let top_k = opt_uint(body, "top_k")?.unwrap_or(0) as usize;
+    let seed = opt_uint(body, "seed")?.unwrap_or(0);
+    if let Some(n) = opt_uint(body, "n")? {
+        if n != 1 {
+            return Err("only `n` = 1 is supported".into());
+        }
+    }
+    let stream = match body.get("stream") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err("`stream` must be a boolean".into()),
+    };
+    Ok((
+        max_tokens,
+        SamplerConfig {
+            temperature: temperature as f32,
+            top_k,
+            top_p: top_p as f32,
+            seed,
+        },
+        stream,
+    ))
+}
+
+fn parse_prompt(inner: &Inner, body: &Json) -> Result<Vec<u32>, String> {
+    match body.get("prompt") {
+        Some(Json::Str(s)) => Ok(inner.tokenizer.encode(s)),
+        Some(Json::Arr(a)) => {
+            let vocab = inner.model.config().vocab;
+            a.iter()
+                .map(|v| match v {
+                    Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < vocab => {
+                        Ok(*n as u32)
+                    }
+                    _ => Err(format!(
+                        "`prompt` token ids must be integers in [0, {vocab})"
+                    )),
+                })
+                .collect()
+        }
+        _ => Err("`prompt` must be a string or an array of token ids".into()),
+    }
+}
+
+fn message_content(v: Option<&Json>) -> Result<String, String> {
+    match v {
+        None | Some(Json::Null) => Ok(String::new()),
+        Some(Json::Str(s)) => Ok(s.clone()),
+        Some(Json::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                match (
+                    p.get("type").and_then(Json::as_str),
+                    p.get("text").and_then(Json::as_str),
+                ) {
+                    (Some("text"), Some(t)) => out.push_str(t),
+                    _ => return Err("only text content parts are supported".into()),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err("message `content` must be a string or an array of text parts".into()),
+    }
+}
+
+fn parse_messages(body: &Json) -> Result<Vec<ChatMessage>, String> {
+    let arr = body
+        .get("messages")
+        .and_then(Json::as_arr)
+        .ok_or("`messages` must be an array")?;
+    if arr.is_empty() {
+        return Err("`messages` must not be empty".into());
+    }
+    arr.iter()
+        .map(|m| {
+            let role = m
+                .get("role")
+                .and_then(Json::as_str)
+                .ok_or("each message needs a string `role`")?;
+            Ok(ChatMessage {
+                role: role.to_string(),
+                content: message_content(m.get("content"))?,
+            })
+        })
+        .collect()
+}
+
+fn parse_inference(inner: &Inner, body: &[u8], chat: bool) -> Result<Params, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "body is not valid UTF-8".to_string())?;
+    let json = Json::parse(text).map_err(|e| format!("malformed JSON: {e}"))?;
+    if !matches!(json, Json::Obj(_)) {
+        return Err("request body must be a JSON object".into());
+    }
+    let (max_tokens, sampler, stream) = parse_common(inner, &json)?;
+    let prompt = if chat {
+        let msgs = parse_messages(&json)?;
+        inner.tokenizer.encode(&(inner.template)(&msgs))
+    } else {
+        parse_prompt(inner, &json)?
+    };
+    if prompt.is_empty() {
+        return Err("prompt is empty".into());
+    }
+    Ok(Params {
+        prompt,
+        max_tokens,
+        sampler,
+        stream,
+    })
+}
+
+struct Outcome {
+    status: u16,
+    verdict: Verdict,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    note: &'static str,
+}
+
+fn inference(inner: &Inner, req: &Request, w: &mut TcpStream, chat: bool) -> io::Result<()> {
+    let route = if chat {
+        "/v1/chat/completions"
+    } else {
+        "/v1/completions"
+    };
+    let res = run_inference(inner, req, w, chat);
+    let (out, io_res) = match res {
+        Ok(o) => (o, Ok(())),
+        Err(e) => (
+            Outcome {
+                status: 499,
+                verdict: Verdict::Warn,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                note: "client_io_error",
+            },
+            Err(e),
+        ),
+    };
+    if out.status >= 400 {
+        inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+    }
+    inner.sink.record(Event {
+        kind: "serve.request",
+        model_sha256: inner.cfg.model_sha256.clone(),
+        verdict: out.verdict,
+        detail: format!(
+            "route={route} status={} prompt_tokens={} completion_tokens={} note={}",
+            out.status, out.prompt_tokens, out.completion_tokens, out.note
+        ),
+    });
+    io_res
+}
+
+fn run_inference(
+    inner: &Inner,
+    req: &Request,
+    w: &mut TcpStream,
+    chat: bool,
+) -> io::Result<Outcome> {
+    let p = match parse_inference(inner, &req.body, chat) {
+        Ok(p) => p,
+        Err(msg) => {
+            error(w, 400, "invalid_request_error", &msg)?;
+            return Ok(Outcome {
+                status: 400,
+                verdict: Verdict::Warn,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                note: "bad_request",
+            });
+        }
+    };
+    let max_ctx = inner.model.config().max_ctx;
+    if let ContextDecision::Refused { need, max } = plan_context(
+        p.prompt.len(),
+        p.max_tokens,
+        max_ctx,
+        OverflowPolicy::Refuse,
+    ) {
+        let msg = format!(
+            "context length exceeded: prompt has {} tokens, max_tokens is {}, total {need} > model context {max}",
+            p.prompt.len(),
+            p.max_tokens
+        );
+        let body = Json::obj(vec![(
+            "error",
+            Json::obj(vec![
+                ("message", Json::str(msg)),
+                ("type", Json::str("context_length_exceeded")),
+                ("prompt_tokens", Json::num(p.prompt.len())),
+                ("max_tokens", Json::num(p.max_tokens)),
+                ("max_context", Json::num(max)),
+            ]),
+        )]);
+        json_response(w, 400, &body)?;
+        return Ok(Outcome {
+            status: 400,
+            verdict: Verdict::Block,
+            prompt_tokens: p.prompt.len(),
+            completion_tokens: 0,
+            note: "context_refused",
+        });
+    }
+
+    let id_n = inner.metrics.ids.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{}-{id_n:016x}", if chat { "chatcmpl" } else { "cmpl" });
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let model_name = inner.cfg.model_name.as_str();
+    let n_prompt = p.prompt.len();
+
+    let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize)>| {
+        let fin = finish.map_or(Json::Null, Json::str);
+        let choice = if chat {
+            let mut d = vec![];
+            if role {
+                d.push(("role", Json::str("assistant")));
+            }
+            if !delta.is_empty() || role {
+                d.push(("content", Json::str(delta)));
+            }
+            Json::obj(vec![
+                ("index", Json::num(0)),
+                ("delta", Json::obj(d)),
+                ("finish_reason", fin),
+            ])
+        } else {
+            Json::obj(vec![
+                ("index", Json::num(0)),
+                ("text", Json::str(delta)),
+                ("finish_reason", fin),
+            ])
+        };
+        let mut o = vec![
+            ("id", Json::str(&id)),
+            (
+                "object",
+                Json::str(if chat {
+                    "chat.completion.chunk"
+                } else {
+                    "text_completion"
+                }),
+            ),
+            ("created", Json::Num(created as f64)),
+            ("model", Json::str(model_name)),
+            ("choices", Json::Arr(vec![choice])),
+        ];
+        if let Some((pt, ct)) = usage {
+            o.push(("usage", usage_json(pt, ct)));
+        }
+        Json::obj(o).encode()
+    };
+
+    let t0 = Instant::now();
+    let mut generated: Vec<u32> = Vec::new();
+    let mut emitted = String::new();
+    let result = if p.stream {
+        http::write_sse_head(w)?;
+        if chat {
+            http::write_sse_data(w, &chunk("", true, None, None))?;
+        }
+        let r = generate(inner, &p, &mut generated, |toks| {
+            // Emit only the text that is final: the decode of all tokens must extend what was sent.
+            let full = inner.tokenizer.decode(toks);
+            if full.len() > emitted.len() && full.starts_with(&emitted) {
+                let delta = full[emitted.len()..].to_string();
+                emitted = full;
+                http::write_sse_data(w, &chunk(&delta, false, None, None))?;
+            }
+            Ok(())
+        });
+        match &r {
+            Ok(finish) => {
+                let full = inner.tokenizer.decode(&generated);
+                if full.len() > emitted.len() && full.starts_with(&emitted) {
+                    let delta = full[emitted.len()..].to_string();
+                    http::write_sse_data(w, &chunk(&delta, false, None, None))?;
+                }
+                http::write_sse_data(
+                    w,
+                    &chunk("", false, Some(finish), Some((n_prompt, generated.len()))),
+                )?;
+            }
+            Err(GenError::Model(m)) => {
+                http::write_sse_data(w, &error_body("server_error", m).encode())?;
+            }
+            Err(GenError::Io(_)) => {}
+        }
+        if !matches!(r, Err(GenError::Io(_))) {
+            http::write_sse_data(w, "[DONE]")?;
+        }
+        r
+    } else {
+        let r = generate(inner, &p, &mut generated, |_| Ok(()));
+        match &r {
+            Ok(finish) => {
+                let text = inner.tokenizer.decode(&generated);
+                let choice = if chat {
+                    Json::obj(vec![
+                        ("index", Json::num(0)),
+                        (
+                            "message",
+                            Json::obj(vec![
+                                ("role", Json::str("assistant")),
+                                ("content", Json::str(text)),
+                            ]),
+                        ),
+                        ("finish_reason", Json::str(*finish)),
+                    ])
+                } else {
+                    Json::obj(vec![
+                        ("index", Json::num(0)),
+                        ("text", Json::str(text)),
+                        ("logprobs", Json::Null),
+                        ("finish_reason", Json::str(*finish)),
+                    ])
+                };
+                let body = Json::obj(vec![
+                    ("id", Json::str(&id)),
+                    (
+                        "object",
+                        Json::str(if chat {
+                            "chat.completion"
+                        } else {
+                            "text_completion"
+                        }),
+                    ),
+                    ("created", Json::Num(created as f64)),
+                    ("model", Json::str(model_name)),
+                    ("choices", Json::Arr(vec![choice])),
+                    ("usage", usage_json(n_prompt, generated.len())),
+                ]);
+                json_response(w, 200, &body)?;
+            }
+            Err(GenError::Model(m)) => {
+                error(w, 500, "server_error", m)?;
+            }
+            Err(GenError::Io(_)) => {}
+        }
+        r
+    };
+
+    let secs = t0.elapsed().as_secs_f64();
+    let m = &inner.metrics;
+    m.prompt_tokens
+        .fetch_add(n_prompt as u64, Ordering::Relaxed);
+    m.tokens
+        .fetch_add(generated.len() as u64, Ordering::Relaxed);
+    if secs > 0.0 && !generated.is_empty() {
+        m.last_tps
+            .store((generated.len() as f64 / secs).to_bits(), Ordering::Relaxed);
+    }
+    match result {
+        Ok(_) => Ok(Outcome {
+            status: 200,
+            verdict: Verdict::Allow,
+            prompt_tokens: n_prompt,
+            completion_tokens: generated.len(),
+            note: "ok",
+        }),
+        Err(GenError::Model(_)) => Ok(Outcome {
+            status: if p.stream { 200 } else { 500 },
+            verdict: Verdict::Warn,
+            prompt_tokens: n_prompt,
+            completion_tokens: generated.len(),
+            note: "model_error",
+        }),
+        Err(GenError::Io(e)) => Err(e),
+    }
+}
+
+fn usage_json(prompt: usize, completion: usize) -> Json {
+    Json::obj(vec![
+        ("prompt_tokens", Json::num(prompt)),
+        ("completion_tokens", Json::num(completion)),
+        ("total_tokens", Json::num(prompt + completion)),
+    ])
+}
+
+enum GenError {
+    Model(String),
+    Io(io::Error),
+}
+
+/// Prefill + sampling loop. `on_token` sees all tokens so far after each new (non-EOS) token.
+/// Returns the finish reason. The EOS token is neither stored in `out` nor decoded into text.
+fn generate(
+    inner: &Inner,
+    p: &Params,
+    out: &mut Vec<u32>,
+    mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
+) -> Result<&'static str, GenError> {
+    let model = inner.model.as_ref();
+    let mut state = model.new_state();
+    let mut logits = model
+        .forward(&p.prompt, state.as_mut())
+        .map_err(GenError::Model)?;
+    let mut sampler = Sampler::new(p.sampler.clone());
+    let eos = inner.tokenizer.eos();
+    for _ in 0..p.max_tokens {
+        let tok = sampler.sample(&logits).map_err(GenError::Model)?;
+        if Some(tok) == eos {
+            return Ok("stop");
+        }
+        out.push(tok);
+        on_token(out).map_err(GenError::Io)?;
+        if out.len() == p.max_tokens {
+            break;
+        }
+        logits = model
+            .forward(&[tok], state.as_mut())
+            .map_err(GenError::Model)?;
+    }
+    Ok("length")
+}

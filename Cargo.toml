@@ -13,6 +13,7 @@ members = [
     "crates/cautreo-learn",
     "crates/cautreo-cli",
     "crates/cautreo-memory",
+    "crates/cautreo-server",
 ]
 
 [workspace.package]
