@@ -3,6 +3,7 @@
 
 mod mixed;
 mod pack;
+pub mod tool;
 
 pub use mixed::{pack_mixed, MixedPack, Segment, TensorIn};
 pub use pack::{pack_row, pack_row_minmax};

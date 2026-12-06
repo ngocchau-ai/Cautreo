@@ -67,6 +67,7 @@ dependencies = [
  "cautreo-formats",
  "cautreo-kernels",
  "cautreo-tensor",
+ "serde_json",
 ]
 
 [[package]]
