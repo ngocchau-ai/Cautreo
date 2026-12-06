@@ -2,6 +2,7 @@
 //! Pure numeric core, no external deps. See docs/specs/LEARN_R1.md and bench/sets/README.md.
 
 pub mod rng;
+pub mod split;
 pub mod stats;
 
 /// Errors of the learning crate.

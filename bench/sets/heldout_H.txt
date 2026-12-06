@@ -1,0 +1,2 @@
+# cautreo held-out split H: one document id per line, sorted
+# (empty until the dataset ids exist; ids must satisfy fnv1a64(id) % 100 >= 90)
