@@ -1,11 +1,14 @@
-//! `cautreo-quant` command line: `cautreo-quant pack <in.gguf> <out.gguf> --target-bpw 3.5 ...`
+//! `cautreo-quant` command line: `cautreo-quant pack <in.gguf|hf_dir> <out.gguf> --target-bpw 3.5 ...`
 use cautreo_formats::gguf::GgufFile;
+use cautreo_formats::hf::HfDir;
 use cautreo_quant::tool::{pack_model, Calib, PackOptions, Sensitivity};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cautreo-quant pack <in.gguf> <out.gguf> --target-bpw 3.5 \
+const USAGE: &str = "usage: cautreo-quant pack <in.gguf|hf_dir> <out.gguf> --target-bpw 3.5 \
 [--lo 2] [--hi 4|5|8] [--group 64|128] [--block-rows 32] [--keep-f16 pattern...] \
-[--sensitivity weight|act <calib.bin>] [--report out.json]";
+[--sensitivity weight|act <calib.bin>] [--report out.json]
+  An HF directory (config.json + safetensors) is packed directly; the output GGUF has no
+  tokenizer, so pass the HF directory to `cautreo ppl --tokenizer <hf_dir>`.";
 
 type Parsed = (String, String, PackOptions, Option<String>);
 
@@ -85,8 +88,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (inp, out, opts, report) = parse(args)?;
-    let src = GgufFile::open(&inp).map_err(|e| format!("{inp}: {e}"))?;
-    let (bytes, rep) = pack_model(&src, &opts).map_err(|e| e.to_string())?;
+    let (bytes, rep) = if std::path::Path::new(&inp).is_dir() {
+        let src = HfDir::open(&inp).map_err(|e| format!("{inp}: {e}"))?;
+        pack_model(&src, &opts)
+    } else {
+        let src = GgufFile::open(&inp).map_err(|e| format!("{inp}: {e}"))?;
+        pack_model(&src, &opts)
+    }
+    .map_err(|e| e.to_string())?;
     std::fs::write(&out, &bytes).map_err(|e| format!("{out}: {e}"))?;
     if let Some(p) = report {
         let json = serde_json::to_string_pretty(&rep.to_json(&inp, &out, &opts))

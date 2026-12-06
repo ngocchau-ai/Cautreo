@@ -17,3 +17,6 @@ cautreo-formats = { path = "../cautreo-formats" }
 cautreo-kernels = { path = "../cautreo-kernels" }
 serde_json = "1"
 
+
+[dev-dependencies]
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }

@@ -86,6 +86,7 @@ version = "0.0.1"
 dependencies = [
  "cautreo-formats",
  "cautreo-kernels",
+ "cautreo-models",
  "cautreo-tensor",
  "serde_json",
 ]

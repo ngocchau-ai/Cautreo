@@ -15,10 +15,11 @@ use crate::layers::{
 };
 use crate::moe::{moe_ffn, ExpertStore, MoeLayer};
 use crate::{Model, ModelConfig, State};
-use cautreo_formats::{ModelSource, TensorInfo};
+use cautreo_formats::{MetaValue, ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
 use cautreo_tensor::WeightView;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 /// Per-position callback: (index within the call's tokens, logits, final hidden state after the
@@ -110,6 +111,8 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
     out_norm: Vec<f32>,
     output: Option<TensorInfo>,
     layers: Vec<Layer>,
+    /// Row-block split weights (`cautreo.split.<name>`): name -> (output rows, sub-tensor).
+    splits: Splits,
     experts: ExpertStore,
     prefill_batch: usize,
     reg: Arc<Registry>,
@@ -154,6 +157,59 @@ pub(crate) fn load_mat(
     Ok(t.clone())
 }
 
+/// Mixed-bit weights written by `cautreo-quant pack`: tensor `W` is absent and stored as row
+/// blocks `W.qg.<k>` listed by metadata `cautreo.split.W` = `[[row_start, row_end, bits], ..]`.
+type Splits = HashMap<String, Vec<(Range<usize>, TensorInfo)>>;
+
+/// Like `load_mat`, but also accepts a row-block split `name`. A split matrix is recorded in
+/// `splits` and a placeholder `TensorInfo` (same name and shape, no bytes) is returned;
+/// `DecoderModel::mv` resolves the placeholder through `splits`.
+fn load_lin(
+    src: &dyn ModelSource,
+    splits: &mut Splits,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<TensorInfo, String> {
+    if find(src, name).is_some() {
+        return load_mat(src, name, rows, cols);
+    }
+    let key = format!("cautreo.split.{name}");
+    let Some(MetaValue::Array(items)) = src.meta(&key) else {
+        return Err(format!("missing tensor `{name}`"));
+    };
+    let mut parts = Vec::with_capacity(items.len());
+    let mut next = 0usize;
+    for (k, it) in items.iter().enumerate() {
+        let (s, e) = match it {
+            MetaValue::Array(a) => match a.as_slice() {
+                [MetaValue::Int(s), MetaValue::Int(e), MetaValue::Int(_)] if *s >= 0 && e > s => {
+                    (*s as usize, *e as usize)
+                }
+                _ => return Err(format!("`{key}`[{k}]: want [start, end, bits]")),
+            },
+            _ => return Err(format!("`{key}`[{k}]: not an array")),
+        };
+        if s != next {
+            return Err(format!("`{key}`[{k}]: gap or overlap at row {s}"));
+        }
+        next = e;
+        let sub = load_mat(src, &format!("{name}.qg.{k}"), e - s, cols)?;
+        parts.push((s..e, sub));
+    }
+    if next != rows {
+        return Err(format!("`{key}` covers {next} rows, want {rows}"));
+    }
+    splits.insert(name.to_string(), parts);
+    Ok(TensorInfo {
+        name: name.to_string(),
+        dtype: cautreo_tensor::DType::F32,
+        shape: vec![rows, cols],
+        offset: 0,
+        len: 0,
+    })
+}
+
 impl<S: ModelSource + Send + Sync> DecoderModel<S> {
     /// Entry point for loaders: config from metadata, weights resolved by GGUF tensor names.
     pub fn load(src: S) -> Result<Self, String> {
@@ -181,6 +237,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             }
         };
         let plan = LayerPlan::from_source(s, cfg.n_layers)?;
+        let mut splits = Splits::new();
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let p = |x: &str| format!("blk.{l}.{x}");
@@ -189,11 +246,11 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 let sh = plan.linear.ok_or("linear layer without ssm metadata")?;
                 let (nv, vd, cd) = (sh.n_v_heads, sh.value_dim(), sh.conv_dim());
                 Attn::Linear(LinAttn {
-                    qkv: load_mat(s, &p("attn_qkv.weight"), cd, d)?,
-                    gate: load_mat(s, &p("attn_gate.weight"), vd, d)?,
-                    alpha: load_mat(s, &p("ssm_alpha.weight"), nv, d)?,
-                    beta: load_mat(s, &p("ssm_beta.weight"), nv, d)?,
-                    out: load_mat(s, &p("ssm_out.weight"), d, vd)?,
+                    qkv: load_lin(s, &mut splits, &p("attn_qkv.weight"), cd, d)?,
+                    gate: load_lin(s, &mut splits, &p("attn_gate.weight"), vd, d)?,
+                    alpha: load_lin(s, &mut splits, &p("ssm_alpha.weight"), nv, d)?,
+                    beta: load_lin(s, &mut splits, &p("ssm_beta.weight"), nv, d)?,
+                    out: load_lin(s, &mut splits, &p("ssm_out.weight"), d, vd)?,
                     params: LinearParams {
                         conv: load_vec(s, &p("ssm_conv1d.weight"), cd * sh.conv_kernel)?,
                         ssm_a: load_vec(s, &p("ssm_a"), nv)?,
@@ -203,10 +260,10 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 })
             } else {
                 Attn::Full(FullAttn {
-                    wq: load_mat(s, &p("attn_q.weight"), q_dim, d)?,
-                    wk: load_mat(s, &p("attn_k.weight"), kv_dim, d)?,
-                    wv: load_mat(s, &p("attn_v.weight"), kv_dim, d)?,
-                    wo: load_mat(s, &p("attn_output.weight"), d, q_dim)?,
+                    wq: load_lin(s, &mut splits, &p("attn_q.weight"), q_dim, d)?,
+                    wk: load_lin(s, &mut splits, &p("attn_k.weight"), kv_dim, d)?,
+                    wv: load_lin(s, &mut splits, &p("attn_v.weight"), kv_dim, d)?,
+                    wo: load_lin(s, &mut splits, &p("attn_output.weight"), d, q_dim)?,
                     bq: opt(&p("attn_q.bias"), q_dim)?,
                     bk: opt(&p("attn_k.bias"), kv_dim)?,
                     bv: opt(&p("attn_v.bias"), kv_dim)?,
@@ -227,9 +284,9 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                     Ffn::Moe(MoeLayer::load(s, l, m, d)?)
                 }
                 _ => Ffn::Dense {
-                    gate: load_mat(s, &p("ffn_gate.weight"), cfg.ffn_dim, d)?,
-                    up: load_mat(s, &p("ffn_up.weight"), cfg.ffn_dim, d)?,
-                    down: load_mat(s, &p("ffn_down.weight"), d, cfg.ffn_dim)?,
+                    gate: load_lin(s, &mut splits, &p("ffn_gate.weight"), cfg.ffn_dim, d)?,
+                    up: load_lin(s, &mut splits, &p("ffn_up.weight"), cfg.ffn_dim, d)?,
+                    down: load_lin(s, &mut splits, &p("ffn_down.weight"), d, cfg.ffn_dim)?,
                 },
             };
             layers.push(Layer {
@@ -259,6 +316,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             out_norm,
             output,
             layers,
+            splits,
             experts: ExpertStore::unbounded(),
             prefill_batch: DEFAULT_PREFILL_BATCH,
             reg: Arc::new(Mutex::new(HashMap::new())),
@@ -303,6 +361,18 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
     }
 
     fn mv(&self, t: &TensorInfo, x: &[f32], y: &mut [f32]) -> Result<(), String> {
+        if let Some(parts) = self.splits.get(&t.name) {
+            for (rows, sub) in parts {
+                let bytes = self
+                    .src
+                    .tensor_bytes(sub)
+                    .map_err(|e| format!("`{}`: {e}", sub.name))?;
+                let w = WeightView::new(sub.dtype, sub.shape[0], sub.shape[1], bytes)
+                    .map_err(|e| format!("`{}`: {e}", sub.name))?;
+                self.be.matvec(&w, x, &mut y[rows.clone()]);
+            }
+            return Ok(());
+        }
         let bytes = self
             .src
             .tensor_bytes(t)

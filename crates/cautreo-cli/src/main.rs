@@ -1,5 +1,6 @@
 mod bench;
 mod parity;
+mod ppl;
 mod source;
 
 use cautreo_formats::ModelSource;
@@ -17,6 +18,8 @@ const USAGE: &str = "usage:
   cautreo synth [arch] [n]      synthetic random-weight model smoke test
   cautreo run <model.gguf|hf_dir> (--prompt-ids 1,2,3 | --prompt TEXT) [-n N] [--threads T]
   cautreo parity <model.gguf|hf_dir> --vectors <dir> [--positions N] [--out <file>] [--threads T]
+  cautreo ppl <model.gguf|hf_dir> --text-file <f> [--tokenizer <hf_dir>] [--ctx 512] [--stride 512]
+              [--max-tokens N] [--threads T] [--set NAME] [--out f.json]
   cautreo membw [--threads T] [--mb 1024]
   cautreo bench <model.gguf|hf_dir|synth[:arch]> [--threads T] [-n 128] [--prompt-len 32]
                 [--out file.json] [--runner-kind cloud|workstation|local-dev]
@@ -151,6 +154,12 @@ struct Opts {
     vectors: Option<String>,
     positions: Option<usize>,
     out: Option<String>,
+    text_file: Option<String>,
+    tokenizer: Option<String>,
+    ctx: Option<usize>,
+    stride: Option<usize>,
+    max_tokens: Option<usize>,
+    set: Option<String>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -200,6 +209,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--vectors" => o.vectors = Some(val("--vectors")?),
             "--positions" => o.positions = Some(num("--positions", val("--positions")?)?),
             "--out" => o.out = Some(val("--out")?),
+            "--text-file" => o.text_file = Some(val("--text-file")?),
+            "--tokenizer" => o.tokenizer = Some(val("--tokenizer")?),
+            "--ctx" => o.ctx = Some(num("--ctx", val("--ctx")?)?),
+            "--stride" => o.stride = Some(num("--stride", val("--stride")?)?),
+            "--max-tokens" => o.max_tokens = Some(num("--max-tokens", val("--max-tokens")?)?),
+            "--set" => o.set = Some(val("--set")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             _ => o.positional.push(a.clone()),
         }
@@ -340,6 +355,83 @@ fn cmd_parity(o: &Opts, argv: &[String]) -> Result<i32, String> {
     Ok(if stats.top1_agree < 0.99 { 1 } else { 0 })
 }
 
+/// Perplexity over a text file; prints and optionally writes a bench-schema JSON.
+fn cmd_ppl(o: &Opts, argv: &[String]) -> Result<(), String> {
+    let path = Path::new(o.positional.first().ok_or("ppl: missing model path")?);
+    let file = o
+        .text_file
+        .as_ref()
+        .ok_or("ppl: --text-file <f> is required")?;
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let (ctx, stride) = (o.ctx.unwrap_or(512), o.stride);
+    let stride = stride.unwrap_or(ctx);
+    let model = load_model(path, o.threads)?;
+    let tok = match &o.tokenizer {
+        Some(dir) => ppl::hf_tokenizer(dir)?,
+        None => model
+            .source()
+            .tokenizer()?
+            .ok_or("ppl: the model has no tokenizer; pass --tokenizer <hf_dir>")?,
+    };
+    let ids = ppl::tokenize_budget(&tok, &text, o.max_tokens)?;
+    let t0 = std::time::Instant::now();
+    let stats = ppl::perplexity(&model, &ids, ctx, stride)?;
+    let secs = t0.elapsed().as_secs_f64();
+    let src = model.source();
+    let (bpw, dtype) = ppl::weight_stats(src.tensors());
+    let set = o.set.clone().unwrap_or_else(|| {
+        Path::new(file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "text".into())
+    });
+    let label = model_label(path);
+    let report = serde_json::json!({
+        "schema": 1,
+        "name": format!("ppl_{label}"),
+        "date": today(),
+        "commit": git_commit(),
+        "runner": {
+            "os": std::env::consts::OS,
+            "cpu": cpu_name(),
+            "features": cpu_features(),
+            "threads": o.threads,
+            "ram_gb": ram_gb(),
+        },
+        "model": {
+            "id": label,
+            "weights_sha256": src.weights_sha256(),
+            "dtype": dtype,
+            "true_bpw": bpw,
+        },
+        "metrics": {
+            "ppl": {"set": set, "value": stats.ppl()},
+            "nll_mean": stats.mean_nll(),
+            "tokens_scored": stats.tokens_scored,
+            "tokens_total": ids.len(),
+            "windows": stats.windows,
+            "ctx": ctx,
+            "stride": stride,
+            "eval_tok_s": stats.tokens_scored as f64 / secs.max(1e-9),
+        },
+        "command": format!("cautreo {}", argv.join(" ")),
+        "label": "MEASURED",
+    });
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{text}");
+    if let Some(out) = &o.out {
+        std::fs::write(
+            out,
+            format!(
+                "{text}
+"
+            ),
+        )
+        .map_err(|e| format!("{out}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn fail(msg: &str, code: i32) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(code);
@@ -376,6 +468,10 @@ fn main() {
                 eprintln!("parity FAILED: top1_agree < 0.99");
                 std::process::exit(code);
             }
+            Err(e) => fail(&e, 1),
+        },
+        Some("ppl") => match parse_opts(&args[1..]).and_then(|o| cmd_ppl(&o, &args)) {
+            Ok(()) => {}
             Err(e) => fail(&e, 1),
         },
         Some("membw") => match parse_opts(&args[1..]).and_then(|o| bench::cmd_membw(&o)) {
@@ -426,6 +522,23 @@ mod tests {
         assert_eq!(o.positional, ["m.gguf"]);
         assert_eq!(o.prompt_ids, Some(vec![1, 2, 3]));
         assert_eq!((o.n, o.threads), (Some(4), 2));
+        let p = parse_opts(&s(&[
+            "m",
+            "--text-file",
+            "t.txt",
+            "--ctx",
+            "256",
+            "--max-tokens",
+            "1000",
+            "--tokenizer",
+            "d",
+        ]))
+        .unwrap();
+        assert_eq!(p.text_file.as_deref(), Some("t.txt"));
+        assert_eq!(
+            (p.ctx, p.stride, p.max_tokens),
+            (Some(256), None, Some(1000))
+        );
         assert!(parse_opts(&s(&["--bogus"])).is_err());
         assert!(parse_opts(&s(&["-n"])).is_err());
         assert!(parse_opts(&s(&["--prompt-ids", "1,x"])).is_err());

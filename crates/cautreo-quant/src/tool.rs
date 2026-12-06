@@ -34,7 +34,8 @@
 
 use cautreo_formats::error::{FormatError, Result};
 use cautreo_formats::gguf::{GgmlType, GgufFile, GgufWriter};
-use cautreo_formats::MetaValue;
+use cautreo_formats::hf::HfDir;
+use cautreo_formats::{MetaValue, ModelSource};
 use cautreo_kernels::dequant_row;
 use cautreo_tensor::{f16_to_f32, f32_to_f16, DType, WeightView};
 use std::collections::HashMap;
@@ -55,8 +56,7 @@ pub struct SrcTensor {
     pub shape: Vec<usize>,
 }
 
-/// What the packer needs from a model. `GgufFile` implements it; an HF safetensors directory
-/// can implement it later without touching the packer.
+/// What the packer needs from a model. `GgufFile` and `HfDir` implement it.
 pub trait WeightSource {
     fn tensor_list(&self) -> Vec<SrcTensor>;
     /// Whole tensor as flat row-major f32 (dequantised when stored quantised).
@@ -80,6 +80,111 @@ impl WeightSource for GgufFile {
     }
     fn metadata(&self) -> Vec<(String, MetaValue)> {
         GgufFile::metadata(self).to_vec()
+    }
+}
+
+/// Tensor list of any `ModelSource` (names as the source reports them).
+fn source_list(src: &dyn ModelSource) -> Vec<SrcTensor> {
+    src.tensors()
+        .iter()
+        .map(|t| SrcTensor {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+        })
+        .collect()
+}
+
+/// Whole tensor of any `ModelSource` as f32 (F32 / F16 / BF16 / Q8_0 / QG are decoded).
+fn source_f32(src: &dyn ModelSource, name: &str) -> Result<Vec<f32>> {
+    let t = src
+        .tensors()
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| bad(format!("no tensor {name}")))?;
+    let n: usize = t.shape.iter().product();
+    let bytes = src
+        .tensor_bytes(t)
+        .map_err(|e| bad(format!("{name}: {e}")))?;
+    if t.dtype.bytes_for(n) != Some(bytes.len()) {
+        return Err(bad(format!("{name}: byte length mismatch")));
+    }
+    let mut out = vec![0f32; n];
+    dequant_row(t.dtype, bytes, &mut out);
+    Ok(out)
+}
+
+/// Adapter that lets any `ModelSource` (for example an in-memory fixture) be packed. Metadata
+/// is not enumerable through `ModelSource`, so only the keys in `keys` are carried over.
+pub struct SourceAdapter<'a, S: ModelSource> {
+    pub src: &'a S,
+    pub keys: Vec<String>,
+}
+
+impl<S: ModelSource> WeightSource for SourceAdapter<'_, S> {
+    fn tensor_list(&self) -> Vec<SrcTensor> {
+        source_list(self.src)
+    }
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        source_f32(self.src, name)
+    }
+    fn metadata(&self) -> Vec<(String, MetaValue)> {
+        self.keys
+            .iter()
+            .filter_map(|k| Some((k.clone(), self.src.meta(k)?.clone())))
+            .collect()
+    }
+}
+
+/// Metadata keys `HfDir` derives from `config.json` (see `cautreo_formats::hf`), per
+/// architecture prefix. The packer must carry every one of them into the output GGUF, or the
+/// decoder cannot rebuild the config. Keep in sync with `hf::config_meta`.
+const HF_ARCH_KEYS: &[&str] = &[
+    "block_count",
+    "embedding_length",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "feed_forward_length",
+    "context_length",
+    "rope.freq_base",
+    "attention.layer_norm_rms_epsilon",
+    "vocab_size",
+    "tie_embeddings",
+    "attention.scale",
+    "embedding_scale",
+    "residual_scale",
+    "logit_scale",
+    "attention.sliding_window",
+    "attention.layer_types",
+];
+
+/// A Hugging Face checkpoint packs like a GGUF: tensors are decoded to f32 under their GGUF
+/// names. The tokenizer is NOT copied into the output; pass the HF directory to
+/// `cautreo ppl --tokenizer <hf_dir>`.
+impl WeightSource for HfDir {
+    fn tensor_list(&self) -> Vec<SrcTensor> {
+        source_list(self)
+    }
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        source_f32(self, name)
+    }
+    fn metadata(&self) -> Vec<(String, MetaValue)> {
+        let mut out = Vec::new();
+        let mut push = |k: &str| {
+            if let Some(v) = ModelSource::meta(self, k) {
+                out.push((k.to_string(), v.clone()));
+            }
+        };
+        push("general.architecture");
+        push("cautreo.rope_layout");
+        push("tokenizer.ggml.bos_token_id");
+        push("tokenizer.ggml.eos_token_id");
+        if let Some(MetaValue::Str(arch)) = ModelSource::meta(self, "general.architecture") {
+            for k in HF_ARCH_KEYS {
+                push(&format!("{arch}.{k}"));
+            }
+        }
+        out
     }
 }
 
