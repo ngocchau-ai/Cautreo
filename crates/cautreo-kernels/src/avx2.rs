@@ -163,10 +163,7 @@ fn tail_bf16(b: &[u8]) -> f32 {
     f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)
 }
 
-float_dot!(dot_f32, "avx2,fma", 4, load8_f32, tail_f32);
-float_dot!(dot_f16c, "avx2,fma,f16c", 2, load8_f16c, tail_f16);
 float_dot!(dot_f16_soft, "avx2,fma", 2, load8_f16_soft, tail_f16);
-float_dot!(dot_bf16, "avx2,fma", 2, load8_bf16, tail_bf16);
 
 // ------------------------------------------------------------ quantised kernels
 
@@ -263,6 +260,200 @@ unsafe fn dot_qg<const BITS: usize>(row: &[u8], x: &[f32], group: usize) -> f32 
         }
     }
     hsum(acc_q) + hsum(acc_z)
+}
+
+// ------------------------------------------------------------ 4-row tile kernels
+//
+// Tiles of 4 rows (1 for the remainder) share every `x` load; QG shares `sum(x)` per block too.
+// Scale/zero use hardware F16C conversion. The per-row arithmetic does not depend on the tile
+// size, so results are bit-identical however rows are grouped (and for any thread partition).
+// The legacy per-row kernels above remain for CPUs without F16C.
+
+/// Runs `k4` on groups of 4 rows and `k1` on the remaining rows, writing `y`. Each kernel gets
+/// pointers to rows that each have `w.row_bytes()` readable bytes.
+pub(crate) fn drive_tiles(
+    w: &WeightView<'_>,
+    y: &mut [f32],
+    k4: impl Fn([*const u8; 4]) -> [f32; 4],
+    k1: impl Fn([*const u8; 1]) -> [f32; 1],
+) {
+    let rb = w.row_bytes();
+    assert_eq!(y.len(), w.rows);
+    assert!(w.bytes.len() >= w.rows * rb);
+    let base = w.bytes.as_ptr();
+    let mut r = 0;
+    while r + 4 <= w.rows {
+        // SAFETY: r+3 < rows and bytes.len() >= rows*rb, so each pointer is inside `w.bytes`
+        // with rb bytes following it.
+        let p = unsafe { [0, 1, 2, 3].map(|i| base.add((r + i) * rb)) };
+        y[r..r + 4].copy_from_slice(&k4(p));
+        r += 4;
+    }
+    while r < w.rows {
+        // SAFETY: as above.
+        let p = unsafe { [base.add(r * rb)] };
+        y[r] = k1(p)[0];
+        r += 1;
+    }
+}
+
+/// Defines `unsafe fn $name<R>(rows, rb, x) -> [f32; R]` for an encoded float row type.
+macro_rules! float_tile {
+    ($name:ident, $feat:literal, $esz:expr, $load:ident, $tail:expr) => {
+        #[target_feature(enable = $feat)]
+        #[allow(clippy::needless_range_loop)]
+        unsafe fn $name<const R: usize>(rows: [*const u8; R], rb: usize, x: &[f32]) -> [f32; R] {
+            let n = x.len();
+            assert!(rb >= n * $esz, "row shorter than x");
+            let xp = x.as_ptr();
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            let mut i = 0;
+            // SAFETY: every row has `rb >= n*esz` readable bytes (asserted) and `x.len() == n`;
+            // each load reads 8 elements at index < n; features enabled by the attribute.
+            unsafe {
+                while i + 16 <= n {
+                    let x0 = _mm256_loadu_ps(xp.add(i));
+                    let x1 = _mm256_loadu_ps(xp.add(i + 8));
+                    for r in 0..R {
+                        acc[r][0] = _mm256_fmadd_ps($load(rows[r].add(i * $esz)), x0, acc[r][0]);
+                        acc[r][1] =
+                            _mm256_fmadd_ps($load(rows[r].add((i + 8) * $esz)), x1, acc[r][1]);
+                    }
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let x0 = _mm256_loadu_ps(xp.add(i));
+                    for r in 0..R {
+                        acc[r][0] = _mm256_fmadd_ps($load(rows[r].add(i * $esz)), x0, acc[r][0]);
+                    }
+                    i += 8;
+                }
+            }
+            let mut out = [0f32; R];
+            for r in 0..R {
+                let mut s = hsum(_mm256_add_ps(acc[r][0], acc[r][1]));
+                // SAFETY: row r has `rb` readable bytes.
+                let row = unsafe { std::slice::from_raw_parts(rows[r], rb) };
+                for j in i..n {
+                    s += $tail(&row[j * $esz..]) * x[j];
+                }
+                out[r] = s;
+            }
+            out
+        }
+    };
+}
+
+float_tile!(tile_f32, "avx2,fma", 4, load8_f32, tail_f32);
+float_tile!(tile_f16c, "avx2,fma,f16c", 2, load8_f16c, tail_f16);
+float_tile!(tile_bf16, "avx2,fma", 2, load8_bf16, tail_bf16);
+
+/// Broadcasts the f16 at `p` (2 readable bytes) as f32 to all 8 lanes.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn bcast_f16(p: *const u8) -> __m256 {
+    // SAFETY: caller guarantees 2 readable bytes; unaligned read; x86 is little-endian.
+    let v = unsafe { (p as *const u16).read_unaligned() };
+    _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(v as i32)))
+}
+
+/// Q8_0 tile (f16 scale + 32 i8 per block); `x.len()` must be a multiple of 32.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn tile_q8_0<const R: usize>(rows: [*const u8; R], rb: usize, x: &[f32]) -> [f32; R] {
+    let n = x.len();
+    assert!(n.is_multiple_of(32) && rb >= n / 32 * 34, "bad Q8_0 row");
+    let xp = x.as_ptr();
+    let mut acc = [_mm256_setzero_ps(); R];
+    // SAFETY: block b of each row spans bytes [34b, 34b+34) <= rb (asserted) and reads
+    // x[32b..32b+32) <= n; the scale is the first 2 bytes of the block.
+    unsafe {
+        for b in 0..n / 32 {
+            let xb = xp.add(b * 32);
+            let xv = [
+                _mm256_loadu_ps(xb),
+                _mm256_loadu_ps(xb.add(8)),
+                _mm256_loadu_ps(xb.add(16)),
+                _mm256_loadu_ps(xb.add(24)),
+            ];
+            for r in 0..R {
+                let blk = rows[r].add(b * 34);
+                let d = bcast_f16(blk);
+                let q = blk.add(2);
+                let mut s = [_mm256_setzero_ps(); 2];
+                for k in 0..4 {
+                    let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        q.add(8 * k) as *const __m128i
+                    )));
+                    s[k & 1] = _mm256_fmadd_ps(v, xv[k], s[k & 1]);
+                }
+                acc[r] = _mm256_fmadd_ps(d, _mm256_add_ps(s[0], s[1]), acc[r]);
+            }
+        }
+    }
+    let mut out = [0f32; R];
+    for r in 0..R {
+        out[r] = hsum(acc[r]);
+    }
+    out
+}
+
+/// QG tile for `BITS` in {2,3,4} (layout as in [`dot_qg`]); `sum(x)` per block is shared.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn tile_qg<const BITS: usize, const R: usize>(
+    rows: [*const u8; R],
+    rb: usize,
+    x: &[f32],
+    group: usize,
+) -> [f32; R] {
+    let n = x.len();
+    let bb = 4 + group * BITS / 8;
+    assert!(
+        group.is_multiple_of(32) && n.is_multiple_of(group) && rb >= n / group * bb,
+        "bad QG row"
+    );
+    let b = BITS as i32;
+    let shifts = _mm256_setr_epi32(0, b, 2 * b, 3 * b, 4 * b, 5 * b, 6 * b, 7 * b);
+    let mask = _mm256_set1_epi32((1 << BITS) - 1);
+    let xp = x.as_ptr();
+    let mut acc = [_mm256_setzero_ps(); R];
+    let mut accz = [_mm256_setzero_ps(); R];
+    // SAFETY: block k of each row spans [bb*k, bb*k+bb) <= rb (asserted). For j < group/8 the
+    // code read touches bytes [4 + BITS*j, 4 + BITS*(j+1)) inside the block; the header read is
+    // the first 4 bytes; x reads touch [k*group, (k+1)*group) <= n. x86 is little-endian.
+    unsafe {
+        for k in 0..n / group {
+            let xb = xp.add(k * group);
+            let mut qs = [[_mm256_setzero_ps(); 2]; R];
+            let mut xs = _mm256_setzero_ps();
+            for j in 0..group / 8 {
+                let xv = _mm256_loadu_ps(xb.add(8 * j));
+                xs = _mm256_add_ps(xs, xv);
+                for r in 0..R {
+                    let word = read_codes::<BITS>(rows[r].add(k * bb + 4 + BITS * j));
+                    let q = _mm256_and_si256(
+                        _mm256_srlv_epi32(_mm256_set1_epi32(word as i32), shifts),
+                        mask,
+                    );
+                    qs[r][j & 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), xv, qs[r][j & 1]);
+                }
+            }
+            for r in 0..R {
+                let hdr = rows[r].add(k * bb);
+                let sz = _mm_cvtph_ps(_mm_cvtsi32_si128((hdr as *const i32).read_unaligned()));
+                let s = _mm256_broadcastss_ps(sz);
+                let z = _mm256_broadcastss_ps(_mm_shuffle_ps::<1>(sz, sz));
+                acc[r] = _mm256_fmadd_ps(s, _mm256_add_ps(qs[r][0], qs[r][1]), acc[r]);
+                accz[r] = _mm256_fmadd_ps(z, xs, accz[r]);
+            }
+        }
+    }
+    let mut out = [0f32; R];
+    for r in 0..R {
+        out[r] = hsum(_mm256_add_ps(acc[r], accz[r]));
+    }
+    out
 }
 
 // ------------------------------------------------------------ element-wise kernels
@@ -412,11 +603,39 @@ impl Backend for Avx2 {
                 }
             };
         }
+        let rb = w.row_bytes();
+        macro_rules! tiles {
+            ($k:ident $(, $g:expr)?) => {
+                // SAFETY: `Avx2` exists only if avx2+fma were detected; the f16c-enabled
+                // kernels are reached only when `self.f16c` (checked by the match guards).
+                // `drive_tiles` passes row pointers that each have `rb` readable bytes and the
+                // kernels assert the row/x shape.
+                drive_tiles(
+                    w,
+                    y,
+                    |p| unsafe { $k::<4>(p, rb, x $(, $g)?) },
+                    |p| unsafe { $k::<1>(p, rb, x $(, $g)?) },
+                )
+            };
+            ($k:ident :: <$bits:literal>, $g:expr) => {
+                // SAFETY: as above.
+                drive_tiles(
+                    w,
+                    y,
+                    |p| unsafe { $k::<$bits, 4>(p, rb, x, $g) },
+                    |p| unsafe { $k::<$bits, 1>(p, rb, x, $g) },
+                )
+            };
+        }
         match w.dtype {
-            DType::F32 => rows!(row => dot_f32(row, x)),
-            DType::F16 if self.f16c => rows!(row => dot_f16c(row, x)),
+            DType::F32 => tiles!(tile_f32),
+            DType::F16 if self.f16c => tiles!(tile_f16c),
             DType::F16 => rows!(row => dot_f16_soft(row, x)),
-            DType::BF16 => rows!(row => dot_bf16(row, x)),
+            DType::BF16 => tiles!(tile_bf16),
+            DType::Q8_0 if self.f16c => tiles!(tile_q8_0),
+            DType::QG { bits: 4, group } if self.f16c => tiles!(tile_qg::<4>, group as usize),
+            DType::QG { bits: 3, group } if self.f16c => tiles!(tile_qg::<3>, group as usize),
+            DType::QG { bits: 2, group } if self.f16c => tiles!(tile_qg::<2>, group as usize),
             DType::Q8_0 => rows!(row => dot_q8_0(row, x)),
             DType::QG { bits: 4, group } => rows!(row => dot_qg::<4>(row, x, group as usize)),
             DType::QG { bits: 3, group } => rows!(row => dot_qg::<3>(row, x, group as usize)),
@@ -515,6 +734,47 @@ mod tests {
         if let Some(mut b) = backend() {
             b.f16c = false;
             check_matvec_dtypes(&b, &[DType::F16], 22, 200).unwrap();
+        }
+    }
+
+    #[test]
+    fn no_f16c_legacy_paths_match_scalar() {
+        if let Some(mut b) = backend() {
+            b.f16c = false;
+            let mut all = vec![DType::Q8_0];
+            all.extend(qg(4));
+            all.extend(qg(3));
+            all.extend(qg(2));
+            check_matvec_dtypes(&b, &all, 29, 100).unwrap();
+        }
+    }
+
+    #[test]
+    fn row_grouping_is_bit_identical() {
+        // The result of a row must not depend on which rows share its tile.
+        if let Some(b) = backend() {
+            let mut rng = crate::testkit::Rng::new(30);
+            for dtype in crate::testkit::all_dtypes() {
+                let (rows, cols) = (11usize, 256usize);
+                let cols = if crate::testkit::is_float(dtype) {
+                    cols + 5
+                } else {
+                    cols
+                };
+                let bytes = crate::testkit::random_weights(&mut rng, dtype, rows, cols);
+                let w = WeightView::new(dtype, rows, cols, &bytes).unwrap();
+                let x: Vec<f32> = (0..cols).map(|_| rng.range(-1.0, 1.0)).collect();
+                let mut full = vec![0f32; rows];
+                b.matvec(&w, &x, &mut full);
+                let rb = w.row_bytes();
+                for r in 0..rows {
+                    let sub =
+                        WeightView::new(dtype, 1, cols, &bytes[r * rb..(r + 1) * rb]).unwrap();
+                    let mut one = [0f32];
+                    b.matvec(&sub, &x, &mut one);
+                    assert_eq!(one[0].to_bits(), full[r].to_bits(), "{dtype:?} row {r}");
+                }
+            }
         }
     }
 

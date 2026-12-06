@@ -275,36 +275,46 @@ mod tests {
     #[ignore]
     fn bench_matvec_gbps() {
         use std::time::Instant;
-        let be = crate::detect();
-        let mut rng = Rng::new(77);
-        let (rows, cols) = (4096usize, 4096usize);
-        let x: Vec<f32> = (0..cols).map(|_| rng.range(-1.0, 1.0)).collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        for dtype in [
-            DType::F16,
-            DType::Q8_0,
-            DType::QG { bits: 4, group: 32 },
-            DType::QG { bits: 3, group: 32 },
-            DType::QG { bits: 2, group: 32 },
-        ] {
-            let bytes = random_weights(&mut rng, dtype, rows, cols);
-            let w = WeightView::new(dtype, rows, cols, &bytes).unwrap();
-            let mut y = vec![0f32; rows];
-            for (label, t) in [("1 thread", 1usize), ("all threads", threads)] {
-                crate::parallel::matvec_parallel(be.as_ref(), &w, &x, &mut y, t);
-                let (mut iters, start) = (0u32, Instant::now());
-                while start.elapsed().as_secs_f64() < 0.5 {
+        let mut backends: Vec<Box<dyn crate::Backend>> = vec![crate::detect()];
+        #[cfg(target_arch = "x86_64")]
+        if backends[0].name() != "avx2" {
+            backends
+                .extend(crate::avx2::Avx2::new().map(|b| Box::new(b) as Box<dyn crate::Backend>));
+        }
+        for be in backends {
+            let mut rng = Rng::new(77);
+            let (rows, cols) = (4096usize, 4096usize);
+            let x: Vec<f32> = (0..cols).map(|_| rng.range(-1.0, 1.0)).collect();
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            for dtype in [
+                DType::F16,
+                DType::Q8_0,
+                DType::QG { bits: 4, group: 32 },
+                DType::QG { bits: 3, group: 32 },
+                DType::QG { bits: 2, group: 32 },
+            ] {
+                let bytes = random_weights(&mut rng, dtype, rows, cols);
+                let w = WeightView::new(dtype, rows, cols, &bytes).unwrap();
+                let mut y = vec![0f32; rows];
+                for (label, t) in [("1 thread", 1usize), ("all threads", threads)] {
                     crate::parallel::matvec_parallel(be.as_ref(), &w, &x, &mut y, t);
-                    iters += 1;
+                    // best of 15 windows of 10 calls: the box may be shared, means are noisy
+                    let mut best = f64::MAX;
+                    for _ in 0..15 {
+                        let start = Instant::now();
+                        for _ in 0..10 {
+                            crate::parallel::matvec_parallel(be.as_ref(), &w, &x, &mut y, t);
+                        }
+                        best = best.min(start.elapsed().as_secs_f64() / 10.0);
+                    }
+                    let gbps = bytes.len() as f64 / best / 1e9;
+                    println!(
+                        "[MEASURED local, not a published result] {} {dtype:?} 4096x4096 {label}({t}): \
+                         {gbps:.1} GB/s ({:.2} ms/matvec, best of 15x10)",
+                        be.name(),
+                        best * 1e3
+                    );
                 }
-                let secs = start.elapsed().as_secs_f64();
-                let gbps = bytes.len() as f64 * iters as f64 / secs / 1e9;
-                println!(
-                    "[MEASURED local, not a published result] {} {dtype:?} 4096x4096 {label}({t}): \
-                     {gbps:.1} GB/s ({:.2} ms/matvec)",
-                    be.name(),
-                    secs / iters as f64 * 1e3
-                );
             }
         }
     }
