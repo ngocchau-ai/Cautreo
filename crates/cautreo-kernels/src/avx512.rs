@@ -2,9 +2,6 @@
 //! element-wise ops and any dtype without a 512-bit kernel delegate to the AVX2 backend (every
 //! AVX-512F CPU also has AVX2+FMA). Reachable only through [`Avx512`], which is built after
 //! `is_x86_feature_detected!("avx512f")`. Tests run only on CPUs that report AVX-512F.
-// AVX-512 intrinsics are stable since Rust 1.89 while the workspace MSRV is 1.80. Raising the
-// workspace `rust-version` is a WS0 decision (reported); until then allow it for this module only.
-#![allow(clippy::incompatible_msrv)]
 use crate::avx2::{read_codes, Avx2};
 use crate::Backend;
 use cautreo_tensor::{f16_to_f32, DType, WeightView};
@@ -106,7 +103,10 @@ float_dot512!(dot_bf16, 2, load16_bf16, tail_bf16);
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     let n = x.len();
-    assert!(n % 32 == 0 && row.len() >= n / 32 * 34, "bad Q8_0 row");
+    assert!(
+        n.is_multiple_of(32) && row.len() >= n / 32 * 34,
+        "bad Q8_0 row"
+    );
     let (rp, xp) = (row.as_ptr(), x.as_ptr());
     let mut acc = _mm512_setzero_ps();
     // SAFETY: block b spans bytes [34b, 34b+34) < row.len() and x[32b..32b+32) < n (asserted);
@@ -136,7 +136,7 @@ unsafe fn dot_qg<const BITS: usize>(row: &[u8], x: &[f32], group: usize) -> f32 
     let n = x.len();
     let bb = 4 + group * BITS / 8;
     assert!(
-        group % 32 == 0 && n % group == 0 && row.len() >= n / group * bb,
+        group.is_multiple_of(32) && n.is_multiple_of(group) && row.len() >= n / group * bb,
         "bad QG row"
     );
     let b = BITS as i32;

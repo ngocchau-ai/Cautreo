@@ -174,7 +174,10 @@ float_dot!(dot_bf16, "avx2,fma", 2, load8_bf16, tail_bf16);
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     let n = x.len();
-    assert!(n % 32 == 0 && row.len() >= n / 32 * 34, "bad Q8_0 row");
+    assert!(
+        n.is_multiple_of(32) && row.len() >= n / 32 * 34,
+        "bad Q8_0 row"
+    );
     let (rp, xp) = (row.as_ptr(), x.as_ptr());
     let mut acc = _mm256_setzero_ps();
     // SAFETY: block b spans bytes [34b, 34b+34) < row.len() and x[32b..32b+32) < n (asserted);
@@ -224,7 +227,7 @@ unsafe fn dot_qg<const BITS: usize>(row: &[u8], x: &[f32], group: usize) -> f32 
     let n = x.len();
     let bb = 4 + group * BITS / 8;
     assert!(
-        group % 32 == 0 && n % group == 0 && row.len() >= n / group * bb,
+        group.is_multiple_of(32) && n.is_multiple_of(group) && row.len() >= n / group * bb,
         "bad QG row"
     );
     let b = BITS as i32;

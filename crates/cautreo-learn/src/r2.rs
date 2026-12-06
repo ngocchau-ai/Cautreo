@@ -22,7 +22,7 @@ pub struct RowQuant {
 impl RowQuant {
     fn check(&self) -> Result<(), LearnError> {
         let d = self.codes.len();
-        if self.group == 0 || d % self.group != 0 {
+        if self.group == 0 || !d.is_multiple_of(self.group) {
             return Err(LearnError::Shape("d not a multiple of group".into()));
         }
         let g = d / self.group;
@@ -207,7 +207,9 @@ mod tests {
         fn data(&mut self, n: usize) -> (Vec<f32>, Vec<f32>) {
             let x: Vec<f32> = (0..n * D).map(|_| self.rng.gauss() as f32).collect();
             let t = x
-                .chunks_exact(D)
+                .as_chunks::<D>()
+                .0
+                .iter()
                 .map(|r| {
                     r.iter()
                         .zip(&self.w_true)
@@ -260,7 +262,9 @@ mod tests {
         // refit trained on the (different) learning targets must regress on V.
         let w0 = c.q.dequant();
         let tv_bad: Vec<f32> = xv
-            .chunks_exact(D)
+            .as_chunks::<D>()
+            .0
+            .iter()
             .map(|r| {
                 r.iter()
                     .zip(&w0)

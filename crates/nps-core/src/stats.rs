@@ -77,7 +77,7 @@ fn decode_block(dtype: DType, blk: &[u8], out: &mut [f32]) {
 
 fn check_aligned(dtype: DType, len: usize) -> Result<(), StatsError> {
     let bb = dtype.block_bytes();
-    if len % bb != 0 {
+    if !len.is_multiple_of(bb) {
         return Err(StatsError::NotBlockAligned {
             len,
             block_bytes: bb,
@@ -231,7 +231,7 @@ mod tests {
 
     fn q8_block(scale: f32, q: i8) -> Vec<u8> {
         let mut b = f32_to_f16(scale).to_le_bytes().to_vec();
-        b.extend(std::iter::repeat(q as u8).take(32));
+        b.extend(std::iter::repeat_n(q as u8, 32));
         b
     }
 
@@ -254,7 +254,7 @@ mod tests {
         // 2-bit, group 32 -> 8 code bytes
         let mut b = f32_to_f16(scale).to_le_bytes().to_vec();
         b.extend_from_slice(&f32_to_f16(zero).to_le_bytes());
-        b.extend(std::iter::repeat(code).take(8));
+        b.extend(std::iter::repeat_n(code, 8));
         b
     }
 

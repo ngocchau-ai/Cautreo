@@ -301,7 +301,9 @@ impl<R: Read> TraceReader<R> {
         let mut body = vec![0u8; 8 * k as usize]; // k <= top_k < 65535: at most 512 KiB
         read_exact(&mut self.r, &mut self.crc, &mut body)?;
         let topk = body
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u32::from_le_bytes([c[0], c[1], c[2], c[3]]),

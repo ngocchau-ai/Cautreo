@@ -268,7 +268,7 @@ pub fn run_harness(cfg: &HarnessConfig) -> Result<HarnessResult, String> {
         res.peak_store_bytes = res
             .peak_store_bytes
             .max(store.bytes_held() + index.bytes_held());
-        if block_no % cfg.compose_every == 0 {
+        if block_no.is_multiple_of(cfg.compose_every) {
             // ask about a fact that has already been streamed
             let seen: Vec<&Fact> = gen
                 .facts

@@ -47,7 +47,7 @@ impl Stats {
     /// Adds `x.len() / d` samples. `x` is n x d row-major, `y` is n x m row-major.
     pub fn add_batch(&mut self, x: &[f32], y: &[f32]) -> Result<(), LearnError> {
         let (d, m) = (self.d, self.m);
-        if d == 0 || x.len() % d != 0 {
+        if d == 0 || !x.len().is_multiple_of(d) {
             return Err(LearnError::Shape(format!(
                 "x len {} not multiple of d={d}",
                 x.len()
@@ -129,8 +129,10 @@ impl Stats {
         }
         let (d, m) = (d as usize, m as usize);
         let mut vals = b[32..]
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes")));
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c));
         let xtx: Vec<f64> = vals.by_ref().take(d * d).collect();
         let xty: Vec<f64> = vals.collect();
         Ok(Stats { d, m, n, xtx, xty })

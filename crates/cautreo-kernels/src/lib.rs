@@ -47,22 +47,27 @@ pub fn detect() -> Box<dyn Backend> {
 pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
     match dtype {
         DType::F32 => {
-            for (o, c) in out.iter_mut().zip(row.chunks_exact(4)) {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<4>().0) {
                 *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
         DType::F16 => {
-            for (o, c) in out.iter_mut().zip(row.chunks_exact(2)) {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
                 *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
             }
         }
         DType::BF16 => {
-            for (o, c) in out.iter_mut().zip(row.chunks_exact(2)) {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
                 *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
             }
         }
         DType::Q8_0 => {
-            for (blk, o) in row.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+            for (blk, o) in row
+                .as_chunks::<34>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 for (v, q) in o.iter_mut().zip(&blk[2..]) {
                     *v = d * (*q as i8) as f32;

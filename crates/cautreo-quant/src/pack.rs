@@ -93,11 +93,11 @@ fn emit(out: &mut Vec<u8>, sh: u16, zh: u16, q: &[u32], bits: u8) {
 fn check(row: &[f32], bits: u8, group: usize) {
     assert!((1..=8).contains(&bits), "bits must be 1..=8");
     assert!(
-        group > 0 && (group * bits as usize) % 8 == 0,
+        group > 0 && (group * bits as usize).is_multiple_of(8),
         "group*bits must be a multiple of 8"
     );
     assert!(
-        row.len() % group == 0,
+        row.len().is_multiple_of(group),
         "row length must be a multiple of group"
     );
 }
@@ -234,7 +234,7 @@ mod tests {
         let d = deq(&a, 3, 32, 64);
         assert!(d.iter().all(|v| v.is_finite()));
         // every dequantised value lies within one step of the block's affine range
-        for (blk, o) in a.chunks_exact(16).zip(d.chunks_exact(32)) {
+        for (blk, o) in a.as_chunks::<16>().0.iter().zip(d.as_chunks::<32>().0) {
             let sc = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
             let zr = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
             assert!(o

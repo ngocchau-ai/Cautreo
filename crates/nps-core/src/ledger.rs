@@ -321,7 +321,7 @@ mod tests {
         Event {
             kind: "request",
             model_sha256: format!("{i:064x}"),
-            verdict: if i % 2 == 0 {
+            verdict: if i.is_multiple_of(2) {
                 Verdict::Allow
             } else {
                 Verdict::Warn

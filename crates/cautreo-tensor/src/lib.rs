@@ -45,7 +45,7 @@ impl DType {
     /// Bytes needed for `n` elements; `None` when `n` is not a whole number of blocks.
     pub fn bytes_for(self, n: usize) -> Option<usize> {
         let be = self.block_elems();
-        (n % be == 0).then(|| n / be * self.block_bytes())
+        n.is_multiple_of(be).then(|| n / be * self.block_bytes())
     }
 }
 
