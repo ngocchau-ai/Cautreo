@@ -40,3 +40,4 @@
 2026-12-06 | W2-10 | DONE: QG4 1t +45%, QG2 1t +60% (12t numbers noisy, machine loaded) [MEASURED local]; detect() autoselects avx2/avx512 | sonnet | crates/cautreo-kernels
 2026-12-06 | W3-8 gate | HF parity Qwen3.5-0.8B BF16, 512 pos: top1 1.0, max |dlogprob| 2.6e-5 [MEASURED, Kaggle CPU] (Gated DeltaNet hypothesis confirmed) | sonnet | bench/results/2026-12-06_parity_qwen3.5-0.8b_512pos.json
 2026-12-06 | W8-2 | Ministral-3-3B reference vectors | opus | bench/vectors/ministral-3-3b
+2026-12-06 | W12-1, W8-3 | DONE code (shard_pack selftest ok; llamacpp baseline script ready); cloud runs pending | sonnet | notebooks/big/shard_pack.py, notebooks/ref/llamacpp_baseline.sh
