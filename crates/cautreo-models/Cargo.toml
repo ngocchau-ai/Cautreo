@@ -11,6 +11,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# In-memory synthetic model source (tests, walking-skeleton CLI). No extra dependencies.
+testutil = []
+
 [dependencies]
 cautreo-tensor = { path = "../cautreo-tensor" }
 cautreo-kernels = { path = "../cautreo-kernels" }
