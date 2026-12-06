@@ -12,3 +12,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+cautreo-teach = { path = "../cautreo-teach" }
+cautreo-models = { path = "../cautreo-models" }
+cautreo-formats = { path = "../cautreo-formats" }
+
+[dev-dependencies]
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }
