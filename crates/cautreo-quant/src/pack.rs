@@ -260,4 +260,74 @@ mod tests {
         let d = deq(&pack_row(&r, 8, 32), 8, 32, 32);
         assert!(mse_of(&r, &d) < 1e-5);
     }
+
+    // ---- W4-1: reference vectors from notebooks/quant/qg_reference.py ----
+    const REF: &str = include_str!("../../../bench/vectors/quant/qg_ref.json");
+
+    /// Numbers of the array following `"key":[` (first occurrence at or after `from`).
+    fn nums(from: usize, key: &str) -> (Vec<f64>, usize) {
+        let pat = format!("\"{key}\":[");
+        let a = from + REF[from..].find(&pat).expect(key) + pat.len();
+        let b = a + REF[a..].find(']').unwrap();
+        let v = REF[a..b].split(',').map(|t| t.parse().unwrap()).collect();
+        (v, b)
+    }
+
+    fn scalar(key: &str) -> usize {
+        let pat = format!("\"{key}\":");
+        let a = REF.find(&pat).unwrap() + pat.len();
+        let b = a + REF[a..].find([',', '}']).unwrap();
+        REF[a..b].parse().unwrap()
+    }
+
+    #[test]
+    fn matches_python_reference() {
+        let (rows, cols, group) = (scalar("rows"), scalar("cols"), scalar("group"));
+        let (data, _) = nums(0, "data");
+        let data: Vec<f32> = data.iter().map(|v| *v as f32).collect();
+        assert_eq!(data.len(), rows * cols);
+        let mut at = REF.find("\"cases\"").unwrap();
+        for bits in [2u8, 3, 4] {
+            let (sc, a) = nums(at, "scales");
+            let (zr, b) = nums(a, "zeros");
+            let (codes, c) = nums(b, "codes");
+            at = c;
+            let bb = 4 + group * bits as usize / 8;
+            let mut blk_i = 0;
+            let mut code_i = 0;
+            let (mut code_diff, mut total) = (0usize, 0usize);
+            for r in 0..rows {
+                let p = pack_row(&data[r * cols..(r + 1) * cols], bits, group);
+                for blk in p.chunks_exact(bb) {
+                    let s = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+                    let z = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) as f64;
+                    assert!(
+                        (s - sc[blk_i]).abs() <= 1e-3 * sc[blk_i].abs().max(1e-6),
+                        "s {s} {}",
+                        sc[blk_i]
+                    );
+                    assert!(
+                        (z - zr[blk_i]).abs() <= 1e-3 * zr[blk_i].abs().max(1e-6),
+                        "z {z} {}",
+                        zr[blk_i]
+                    );
+                    for i in 0..group {
+                        let bit = i * bits as usize;
+                        let lo = blk[4 + bit / 8] as u32
+                            | (*blk.get(4 + bit / 8 + 1).unwrap_or(&0) as u32) << 8;
+                        let q = (lo >> (bit % 8)) & ((1 << bits) - 1);
+                        code_diff += (q as f64 != codes[code_i]) as usize;
+                        total += 1;
+                        code_i += 1;
+                    }
+                    blk_i += 1;
+                }
+            }
+            assert_eq!(code_i, codes.len());
+            assert!(
+                code_diff * 100 <= total,
+                "bits {bits}: {code_diff}/{total} codes differ"
+            );
+        }
+    }
 }
