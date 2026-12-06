@@ -35,8 +35,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 i += 2;
             }
             "--linear-bpw" => {
-                o.linear_payload_bpw =
-                    Some(val()?.parse().map_err(|e| format!("{flag}: {e}"))?);
+                o.linear_payload_bpw = Some(val()?.parse().map_err(|e| format!("{flag}: {e}"))?);
                 i += 2;
             }
             "--lo" => {
