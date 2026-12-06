@@ -625,6 +625,137 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+/// Builds GGUF v3 files. Metadata ints are written as i64, floats as f64, so a file written
+/// here reads back to equal `MetaValue`s. Arrays must be homogeneous.
+#[derive(Default)]
+pub struct GgufWriter {
+    meta: Vec<(String, MetaValue)>,
+    tensors: Vec<(String, DType, Vec<usize>, Vec<u8>)>,
+}
+
+fn meta_type(v: &MetaValue) -> u32 {
+    match v {
+        MetaValue::Int(_) => T_I64,
+        MetaValue::Float(_) => T_F64,
+        MetaValue::Bool(_) => T_BOOL,
+        MetaValue::Str(_) => T_STR,
+        MetaValue::Array(_) => T_ARR,
+    }
+}
+
+fn put_str(o: &mut Vec<u8>, s: &str) {
+    o.extend((s.len() as u64).to_le_bytes());
+    o.extend(s.as_bytes());
+}
+
+fn put_value(o: &mut Vec<u8>, v: &MetaValue) -> Result<()> {
+    match v {
+        MetaValue::Int(i) => o.extend(i.to_le_bytes()),
+        MetaValue::Float(f) => o.extend(f.to_le_bytes()),
+        MetaValue::Bool(b) => o.push(*b as u8),
+        MetaValue::Str(s) => put_str(o, s),
+        MetaValue::Array(a) => {
+            let et = a.first().map(meta_type).unwrap_or(T_I64);
+            if a.iter().any(|x| meta_type(x) != et) {
+                return Err(FormatError::Invalid("heterogeneous metadata array".into()));
+            }
+            o.extend(et.to_le_bytes());
+            o.extend((a.len() as u64).to_le_bytes());
+            for x in a {
+                put_value(o, x)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl GgufWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a metadata entry (set `general.alignment` as `Int` to change the alignment).
+    pub fn meta(&mut self, key: &str, v: MetaValue) -> &mut Self {
+        self.meta.push((key.to_string(), v));
+        self
+    }
+
+    /// Adds a tensor; `shape` is outermost-first and `bytes` must be exactly its size.
+    pub fn tensor(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+        bytes: Vec<u8>,
+    ) -> Result<&mut Self> {
+        let inner = *shape
+            .last()
+            .ok_or_else(|| FormatError::Invalid("tensor needs at least one dim".into()))?;
+        if inner % dtype.block_elems() != 0 {
+            return Err(FormatError::Invalid(format!(
+                "tensor {name}: innermost dim {inner} not a multiple of block {}",
+                dtype.block_elems()
+            )));
+        }
+        let n = shape
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| FormatError::Invalid(format!("tensor {name}: element overflow")))?;
+        if dtype.bytes_for(n) != Some(bytes.len()) {
+            return Err(FormatError::Invalid(format!(
+                "tensor {name}: {} bytes do not match shape {shape:?} as {dtype:?}",
+                bytes.len()
+            )));
+        }
+        self.tensors
+            .push((name.to_string(), dtype, shape.to_vec(), bytes));
+        Ok(self)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let alignment = match self.meta.iter().find(|(k, _)| k == "general.alignment") {
+            None => DEFAULT_ALIGNMENT,
+            Some((_, MetaValue::Int(a))) if *a > 0 && *a <= (1 << 30) => *a as u64,
+            Some(_) => return Err(FormatError::Invalid("bad general.alignment".into())),
+        } as usize;
+        let mut o = GGUF_MAGIC.to_vec();
+        o.extend(GGUF_VERSION.to_le_bytes());
+        o.extend((self.tensors.len() as u64).to_le_bytes());
+        o.extend((self.meta.len() as u64).to_le_bytes());
+        for (k, v) in &self.meta {
+            put_str(&mut o, k);
+            o.extend(meta_type(v).to_le_bytes());
+            put_value(&mut o, v)?;
+        }
+        let mut off = 0usize;
+        let mut offsets = Vec::with_capacity(self.tensors.len());
+        for (name, dtype, shape, bytes) in &self.tensors {
+            put_str(&mut o, name);
+            o.extend((shape.len() as u32).to_le_bytes());
+            for d in shape.iter().rev() {
+                o.extend((*d as u64).to_le_bytes());
+            }
+            o.extend(GgmlType::from_dtype(*dtype).id().to_le_bytes());
+            off = off.next_multiple_of(alignment);
+            o.extend((off as u64).to_le_bytes());
+            offsets.push(off);
+            off += bytes.len();
+        }
+        o.resize(o.len().next_multiple_of(alignment), 0);
+        let base = o.len();
+        for ((_, _, _, bytes), off) in self.tensors.iter().zip(offsets) {
+            o.resize(base + off, 0);
+            o.extend(bytes);
+        }
+        Ok(o)
+    }
+
+    pub fn write_to(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path, self.to_bytes()?)
+            .map_err(|e| FormatError::Invalid(format!("cannot write file: {e}")))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     //! Raw byte builders used by tests (independent of the production writer).
@@ -926,5 +1057,100 @@ mod tests {
         }
         assert!(GgmlType::from_id(QG_TYPE_BASE + 4 * 256 + 33).is_err());
         assert!(GgmlType::from_id(QG_TYPE_BASE + 32).is_err());
+    }
+
+    #[test]
+    fn writer_roundtrip_all_dtypes_and_meta() {
+        let qg = DType::QG { bits: 3, group: 64 };
+        let f32s: Vec<u8> = (0..12)
+            .flat_map(|i| (i as f32 * 0.5).to_le_bytes())
+            .collect();
+        let q8: Vec<u8> = (0..68).map(|i| i as u8).collect();
+        let qgb: Vec<u8> = (0..qg.bytes_for(128).unwrap())
+            .map(|i| (i * 7) as u8)
+            .collect();
+        let mut w = GgufWriter::new();
+        w.meta("general.architecture", MetaValue::Str("llama".into()))
+            .meta("n", MetaValue::Int(-3))
+            .meta("x", MetaValue::Float(0.1))
+            .meta("b", MetaValue::Bool(false))
+            .meta(
+                "toks",
+                MetaValue::Array(vec![MetaValue::Str("a".into()), MetaValue::Str("".into())]),
+            )
+            .meta("empty", MetaValue::Array(vec![]))
+            .meta("general.alignment", MetaValue::Int(64));
+        w.tensor("f32", DType::F32, &[3, 4], f32s.clone()).unwrap();
+        w.tensor("f16", DType::F16, &[2], vec![0, 0x3c, 0, 0x40])
+            .unwrap();
+        w.tensor("bf16", DType::BF16, &[1, 1], vec![0x80, 0x3f])
+            .unwrap();
+        w.tensor("q8", DType::Q8_0, &[2, 32], q8.clone()).unwrap();
+        w.tensor("qg", qg, &[2, 64], qgb.clone()).unwrap();
+        let bytes = w.to_bytes().unwrap();
+        assert_eq!(&bytes[..4], b"GGUF");
+        let g = GgufFile::parse(bytes).unwrap();
+        assert_eq!(g.version(), 3);
+        assert_eq!(g.alignment(), 64);
+        assert_eq!(g.meta("n"), Some(&MetaValue::Int(-3)));
+        assert_eq!(g.meta("x"), Some(&MetaValue::Float(0.1)));
+        assert_eq!(g.meta("b"), Some(&MetaValue::Bool(false)));
+        assert_eq!(g.meta("empty"), Some(&MetaValue::Array(vec![])));
+        assert_eq!(
+            g.meta("toks"),
+            Some(&MetaValue::Array(vec![
+                MetaValue::Str("a".into()),
+                MetaValue::Str("".into())
+            ]))
+        );
+        let t = g.tensors();
+        assert_eq!(t.len(), 5);
+        assert_eq!(t[0].shape, vec![3, 4]);
+        assert_eq!(t[4].dtype, qg);
+        assert_eq!(g.tensor_bytes(&t[0]).unwrap(), &f32s[..]);
+        assert_eq!(g.tensor_bytes(&t[3]).unwrap(), &q8[..]);
+        assert_eq!(g.tensor_bytes(&t[4]).unwrap(), &qgb[..]);
+        assert_eq!(t[4].offset % 64, 0);
+        // writing the same content twice is deterministic
+        assert_eq!(w.to_bytes().unwrap(), w.to_bytes().unwrap());
+    }
+
+    #[test]
+    fn writer_rejects_bad_input_and_truncation_fails() {
+        let mut w = GgufWriter::new();
+        assert!(w.tensor("a", DType::F32, &[2], vec![0; 4]).is_err());
+        assert!(w.tensor("a", DType::F32, &[], vec![]).is_err());
+        assert!(w.tensor("a", DType::Q8_0, &[33], vec![0; 34]).is_err());
+        w.meta(
+            "mixed",
+            MetaValue::Array(vec![MetaValue::Int(1), MetaValue::Bool(true)]),
+        );
+        assert!(w.to_bytes().is_err());
+        let mut w = GgufWriter::new();
+        w.meta("general.alignment", MetaValue::Int(0));
+        assert!(w.to_bytes().is_err());
+
+        let mut w = GgufWriter::new();
+        w.meta("k", MetaValue::Str("v".into()));
+        w.tensor("a", DType::F32, &[4], vec![1; 16]).unwrap();
+        let full = w.to_bytes().unwrap();
+        for n in 0..full.len() {
+            assert!(
+                GgufFile::parse(full[..n].to_vec()).is_err(),
+                "truncated at {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_roundtrip_via_disk() {
+        let mut w = GgufWriter::new();
+        w.tensor("a", DType::F32, &[1], vec![0, 0, 0x80, 0x3f])
+            .unwrap();
+        let p = std::env::temp_dir().join(format!("cautreo-w1-4-{}.gguf", std::process::id()));
+        w.write_to(&p).unwrap();
+        let g = GgufFile::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(g.tensor_f32("a").unwrap(), vec![1.0]);
     }
 }
