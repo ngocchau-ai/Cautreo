@@ -20,6 +20,9 @@ use cautreo_tensor::WeightView;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Per-position logits callback: (index within the call's tokens, logits).
+type EachFn<'a> = dyn FnMut(usize, &[f32]) + 'a;
+
 const DEFAULT_PREFILL_BATCH: usize = 64;
 
 struct FullAttn {
@@ -422,7 +425,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         &self,
         tokens: &[u32],
         cache: &mut KvCache,
-        mut each: Option<&mut dyn FnMut(usize, &[f32])>,
+        mut each: Option<&mut EachFn>,
     ) -> Result<Vec<f32>, String> {
         let d = self.cfg.d_model;
         let (mut last, mut base) = (Vec::new(), 0);
@@ -512,7 +515,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         &self,
         tokens: &[u32],
         state: &mut dyn State,
-        each: Option<&mut dyn FnMut(usize, &[f32])>,
+        each: Option<&mut EachFn>,
     ) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
             return Err("forward called with no tokens".into());

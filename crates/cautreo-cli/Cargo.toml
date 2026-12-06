@@ -15,3 +15,6 @@ workspace = true
 cautreo-runtime = { path = "../cautreo-runtime" }
 cautreo-kernels = { path = "../cautreo-kernels" }
 cautreo-models = { path = "../cautreo-models", features = ["testutil"] }
+cautreo-formats = { path = "../cautreo-formats" }
+cautreo-tensor = { path = "../cautreo-tensor" }
+serde_json = "1"
