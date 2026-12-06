@@ -1,6 +1,13 @@
 //! NPS core: measures, scores, logs, gates. Never learns, never selects training data.
 //! Platform-independent: signing and storage are injected by the host.
 
+pub mod hash;
+pub use hash::{hex, sha256, sha256_hex};
+pub mod gate;
+pub mod ledger;
+pub mod stats;
+pub use gate::gate;
+
 pub trait Signer {
     fn key_id(&self) -> &str;
     fn sign(&self, msg: &[u8]) -> Vec<u8>;
