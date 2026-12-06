@@ -78,6 +78,7 @@ name = "cautreo-runtime"
 version = "0.0.1"
 dependencies = [
  "cautreo-models",
+ "nps-core",
 ]
 
 [[package]]
