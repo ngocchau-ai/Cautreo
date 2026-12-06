@@ -4,6 +4,7 @@ use cautreo_tensor::DType;
 pub mod error;
 pub mod gguf;
 pub mod safetensors;
+pub mod spm;
 pub mod tokenizer;
 
 #[derive(Clone, Debug, PartialEq)]
