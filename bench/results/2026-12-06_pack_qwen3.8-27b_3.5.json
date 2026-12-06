@@ -1,0 +1,173 @@
+{
+ "label": "MEASURED",
+ "what": "pack size only (no PPL, no parity, no decode)",
+ "model": "Qwen/Qwen3.8-27B",
+ "commit": "145fb8c",
+ "runner": "vinguynvn/cautreo-w12-qwen3-8-27b-pack",
+ "allocation": "per-shard (differs from one global pack)",
+ "target_bpw": 3.5,
+ "aggregate": {
+  "shards": 18,
+  "total_weights": 26895998464,
+  "total_bytes": 13361582080,
+  "true_bpw": 3.974295908109701
+ },
+ "linear_only": {
+  "weights": 24350556160,
+  "bytes": 10672625696,
+  "true_bpw": 3.506326714141054
+ },
+ "fixed_only_shards": {
+  "bytes": 2701726400,
+  "note": "embedding / lm_head stored Q8_0 (8.5 bpw)"
+ },
+ "shard_sha256": {
+  "model-00001-of-00018.safetensors": "d17304f7df7cc32e799c7e69470ae1407b91ed32e13d87871b6c1a2b78e813f7",
+  "model-00002-of-00018.safetensors": "3b06ef41cb320c551cfa237a471ddb11427459d4cc6342707aaac474bbb46b6a",
+  "model-00003-of-00018.safetensors": "85d7af3976520910f5f8b1a09e9d1a208649522175a719fa04836dedcd7a279b",
+  "model-00004-of-00018.safetensors": "afa87465bea46e3366dd6de18250c471a8ddcbbcc721f8d39486bbd1b9d29e02",
+  "model-00005-of-00018.safetensors": "59a73a67439d87c8b786ce5f41309e3388ecada1f3cf15670f383af008427449",
+  "model-00006-of-00018.safetensors": "fd85b4acdf1775438a137147c5c881a4f901b3865c9eeab0f6c42ab25b63a8fd",
+  "model-00007-of-00018.safetensors": "1f34f4b46b53fed7deb0d5d6f2ef80847697739270870d8a18c3c948f5207efc",
+  "model-00008-of-00018.safetensors": "754666b8bf9e0725799d0e2f4d8c408c34174b0b8dcdb19c67dfcfd02ff9a500",
+  "model-00009-of-00018.safetensors": "1b0c6ffe647640a68a4fb18db9008da775fe8915f8b26c64bcd85df8a293749d",
+  "model-00010-of-00018.safetensors": "7a3e85ab653bbea66e46f8da7b2be6e32061b5f58146e9dc6961147b8aa8ce63",
+  "model-00011-of-00018.safetensors": "058c96cd43f77d56410fc51684b96982fd0999389e2c0537ac4532408f0250ed",
+  "model-00012-of-00018.safetensors": "41196a1d63ef81b79bf3a77a31ba18cee95ee20f756b76ac45f281e994410b17",
+  "model-00013-of-00018.safetensors": "d574c16befe2585c1badbf8b61b6b5995d3d03f2f985645dada36a0e64dd11ce",
+  "model-00014-of-00018.safetensors": "b1725693a74e69de033fa41fb5e13279ddcbdb297228e5abfbb40890dcd80931",
+  "model-00015-of-00018.safetensors": "1d36b6cc027fc5be6efce59de92aa122b2ce6c54a03453d5f7fe0193fb1a93fd",
+  "model-00016-of-00018.safetensors": "a237390f166a7225387cdcc1e57a604f4858dd541921e87859d2bed7ac2626ef",
+  "model-00017-of-00018.safetensors": "9ec9a2d1fa30023bb38a341af047a0d0cc5900acc6ddff0735d9d5497985ee5a",
+  "model-00018-of-00018.safetensors": "fcd419f19106ab7cbf605868393983b2c5878a9a8b2534e94292c7010299d5b2"
+ },
+ "shards": [
+  {
+   "shard": "model-00001-of-00018",
+   "file_bytes": 667349536,
+   "linear_weights": 1522401280,
+   "linear_bpw": 3.5012912945227592,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00002-of-00018",
+   "file_bytes": 666712384,
+   "linear_weights": 1521418240,
+   "linear_bpw": 3.5006191783772143,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00003-of-00018",
+   "file_bytes": 1350863200,
+   "linear_weights": 0,
+   "linear_bpw": 0.0,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00004-of-00018",
+   "file_bytes": 874094560,
+   "linear_weights": 1994260480,
+   "linear_bpw": 3.5009857882198308,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00005-of-00018",
+   "file_bytes": 459978848,
+   "linear_weights": 1049559040,
+   "linear_bpw": 3.5008975259502066,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00006-of-00018",
+   "file_bytes": 872096192,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00007-of-00018",
+   "file_bytes": 461981088,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004079095606233,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00008-of-00018",
+   "file_bytes": 872096192,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00009-of-00018",
+   "file_bytes": 461981088,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004079095606233,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00010-of-00018",
+   "file_bytes": 872096192,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00011-of-00018",
+   "file_bytes": 461987232,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004545277961228,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00012-of-00018",
+   "file_bytes": 872096192,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00013-of-00018",
+   "file_bytes": 461981088,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004079095606233,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00014-of-00018",
+   "file_bytes": 872096192,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00015-of-00018",
+   "file_bytes": 461981088,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004079095606233,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00016-of-00018",
+   "file_bytes": 872116736,
+   "linear_weights": 1989509120,
+   "linear_bpw": 3.5012454453753836,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00017-of-00018",
+   "file_bytes": 461981088,
+   "linear_weights": 1054310400,
+   "linear_bpw": 3.5004079095606233,
+   "target_bpw": 3.5
+  },
+  {
+   "shard": "model-00018-of-00018",
+   "file_bytes": 1350863200,
+   "linear_weights": 0,
+   "linear_bpw": 0.0,
+   "target_bpw": 3.5
+  }
+ ],
+ "quality": "NOT MEASURED"
+}

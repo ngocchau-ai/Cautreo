@@ -42,3 +42,4 @@
 2026-12-06 | W8-2 | Ministral-3-3B reference vectors | opus | bench/vectors/ministral-3-3b
 2026-12-06 | W12-1, W8-3 | DONE code (shard_pack selftest ok; llamacpp baseline script ready); cloud runs pending | sonnet | notebooks/big/shard_pack.py, notebooks/ref/llamacpp_baseline.sh
 2026-12-06 | W10-4, W10-5 | BLOCKED (dependency, see ws10.md); W12-2..4 open pending cloud runs | sonnet | plan/reports/FINAL.md
+2026-12-06 W12-2 partial: Qwen3.8-27B packed at 3.5 bpw (3.97 incl fixed), quality unmeasured; bench/results/2026-12-06_pack_qwen3.8-27b_3.5.json
