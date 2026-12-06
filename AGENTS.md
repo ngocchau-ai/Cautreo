@@ -35,7 +35,7 @@ Speed gate: >= 85% of the measured memory-bandwidth ceiling of the machine; llam
 ## Never stop silently
 Agents run under `tools/agent_loop.sh`. A task ends only as DONE (gate green, pushed) or BLOCKED
 (3 failed attempts, reason written in the task file). After BLOCKED, take the next task. The loop
-exits only when the queue has no OPEN task. Session limits: resume from git state.
+exits only when the queue has no OPEN task. Quota or session limits: rotate model, then resume.
 
 ## Workflow (ECC)
 Claude Code agents use the ECC plugin for the whole cycle: `/ecc:plan` -> `/ecc:tdd-workflow` ->
@@ -43,9 +43,9 @@ Claude Code agents use the ECC plugin for the whole cycle: `/ecc:plan` -> `/ecc:
 `/ecc:loop-start` + `/ecc:loop-status` for unattended runs; `/ecc:santa-loop` for contract PRs.
 Other agents follow the same order: plan, test first, implement, gate, self-review, PR.
 
-## Models (owner decision 2026-12-06: NO vendor model APIs for building Cautreo)
-Do not call Alibaba/Qwen or any other metered model API to write, test or review this project.
-1. Sonnet (Claude Code) and its sub-agents: kernels, model code, formats, tests.
-2. Hydro (Antigravity) and its sub-agents: CI, notebooks, Python reference code.
-3. Haiku-class sub-agents: bulk and simple work.
-Review of `dev` -> `rust-next` batches and contract PRs: Fable.
+## Models (priority)
+1. Alibaba Model Studio (intl endpoint, free quota per model, stop-at-quota enabled): rotate
+   through the coder / max / plus models listed in `tools/models.txt`.
+2. Sonnet (Claude Code) for kernels, model code and anything a Qwen model failed twice.
+3. Hydro (Antigravity) for CI, notebooks, Python reference code.
+Review of every PR: Fable.

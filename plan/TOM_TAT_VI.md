@@ -8,4 +8,3 @@ Thư mục `plan/` là bộ kế hoạch thực thi cho Claude Code. Điểm và
 - **Cổng nghiệm thu:** file 01. Mọi con số phải có file JSON và lệnh chạy lại được (file 08).
 - **Rủi ro và cách xử lý:** file 07.
 - **Báo cáo:** `plan/reports/PROGRESS.md` (từng việc), `NEEDS_OWNER.md` (việc cần anh), `FINAL.md` (tổng kết).
-- **Không dùng API model của hãng** (Alibaba/Qwen hay hãng khác) để dựng Cautreo; chỉ dùng Claude Code, Antigravity và sub-agent (quyết định của anh Vĩ 06/12 16:12).
