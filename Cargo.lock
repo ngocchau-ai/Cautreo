@@ -7,6 +7,7 @@ name = "cautreo-cli"
 version = "0.0.1"
 dependencies = [
  "cautreo-kernels",
+ "cautreo-models",
  "cautreo-runtime",
 ]
 

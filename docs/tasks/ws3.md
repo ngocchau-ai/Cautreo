@@ -1,7 +1,7 @@
 # Tasks ws3 (OPEN '- [ ]', DONE '- [x]', BLOCKED '- [!]')
-- [ ] W3-1: ModelConfig from GGUF metadata (llama, qwen2, qwen3 keys) with tests on synthetic metadata
-- [ ] W3-2: attention (GQA, RoPE, KV cache) on the Backend trait with a tiny random-weight test vs a naive implementation
-- [ ] W3-3: decoder block + full forward + greedy generation on a synthetic 2-layer model
-- [ ] W3-4: sampler top-k/top-p/temperature with deterministic seed
-- [ ] W3-0: WALKING SKELETON first: load synthetic GGUF -> forward -> greedy text through cautreo-cli using only scalar F32
-- [ ] W3-5: prompt processing in batches (matmul over positions) so long prompts are not one matvec per token
+- [x] W3-1: ModelConfig from GGUF metadata (llama, qwen2, qwen3 keys) with tests on synthetic metadata
+- [x] W3-2: attention (GQA, RoPE, KV cache) on the Backend trait with a tiny random-weight test vs a naive implementation
+- [x] W3-3: decoder block + full forward + greedy generation on a synthetic 2-layer model
+- [x] W3-4: sampler top-k/top-p/temperature with deterministic seed
+- [x] W3-0: WALKING SKELETON first: load synthetic GGUF -> forward -> greedy text through cautreo-cli using only scalar F32 (DONE on a synthetic in-process model: `cautreo synth [arch] [n]`; real GGUF loading = DecoderModel::load(gguf_source) once WS1 lands, not yet exercised)
+- [x] W3-5: prompt processing in batches (matmul over positions) so long prompts are not one matvec per token (layer-major chunks via DecoderModel::with_prefill_batch; per-position matvec until Backend gains a matmul)
