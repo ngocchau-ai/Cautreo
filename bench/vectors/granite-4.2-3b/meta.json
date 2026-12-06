@@ -1,0 +1,13 @@
+{
+ "model": "ibm-granite/granite-4.2-3b",
+ "local_snapshot": "4e9c275e232f10211ec88644d106a1f6a1b60e06",
+ "n_tokens": 512,
+ "topk": 20,
+ "weights_sha256": {
+  "model-00001-of-00002.safetensors": "db39eb2776b5404dbfd0696cf7fe5ec671f0dad0e0918c62c5aea9e2eb5825d7",
+  "model-00002-of-00002.safetensors": "8fba6ea17551d5d129eac519dbd70237139221c7fd0b89623ef54d9711062505"
+ },
+ "torch": "2.11.0+cpu",
+ "transformers": "5.26.0",
+ "dtype": "f32"
+}

@@ -16,3 +16,4 @@
 2026-12-06 | W10-2 | DONE | sonnet | crates/cautreo-learn Stats merge (1e-9)
 2026-12-06 | W3-1..W3-5, W3-0 | DONE (W3-0 on synthetic model, real GGUF pending WS1) | sonnet | crates/cautreo-models, cautreo-runtime, cautreo-cli
 2026-12-06 | W9-1..W9-4 | DONE | sonnet | crates/cautreo-memory, bench/results/2026-12-06_longctx_1M.json [MEASURED local: recall 200/200, overflow 0; RSS is store proxy]
+2026-12-06 | W8-2 | DONE (granite-4.2-3b, Kaggle CPU, transformers 5.26.0) | opus | bench/vectors/granite-4.2-3b/

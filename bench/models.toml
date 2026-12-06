@@ -8,7 +8,9 @@ id = "ibm-granite/granite-4.2-3b"      # created 2026-08-07, apache-2.0, Granite
 family = "granite"
 role = "w1-first"                       # plain decoder: first parity target
 layer_types = ["full"]
-status = "candidate"
+revision = "4e9c275e232f10211ec88644d106a1f6a1b60e06"
+weights_sha256 = ["db39eb2776b5404dbfd0696cf7fe5ec671f0dad0e0918c62c5aea9e2eb5825d7", "8fba6ea17551d5d129eac519dbd70237139221c7fd0b89623ef54d9711062505"]
+status = "reference-vectors"
 
 [[model]]
 id = "allenai/Olmo-3-7B-Instruct"      # created 2025-11-19, apache-2.0, Olmo3ForCausalLM (qk-norm, full+sliding)
