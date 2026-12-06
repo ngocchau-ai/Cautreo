@@ -407,6 +407,8 @@ impl Backend for Avx2 {
             DType::BF16 => rows!(row => dot_bf16(row, x)),
             DType::Q8_0 => rows!(row => dot_q8_0(row, x)),
             DType::QG { bits: 4, group } => rows!(row => dot_qg::<4>(row, x, group as usize)),
+            DType::QG { bits: 3, group } => rows!(row => dot_qg::<3>(row, x, group as usize)),
+            DType::QG { bits: 2, group } => rows!(row => dot_qg::<2>(row, x, group as usize)),
             _ => Scalar.matvec(w, x, y),
         }
     }
@@ -472,6 +474,27 @@ mod tests {
     fn qg4_matches_scalar() {
         if let Some(b) = backend() {
             check_matvec_dtypes(&b, &qg(4), 25, 200).unwrap();
+        }
+    }
+
+    #[test]
+    fn qg3_matches_scalar() {
+        if let Some(b) = backend() {
+            check_matvec_dtypes(&b, &qg(3), 26, 200).unwrap();
+        }
+    }
+
+    #[test]
+    fn qg2_matches_scalar() {
+        if let Some(b) = backend() {
+            check_matvec_dtypes(&b, &qg(2), 27, 200).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_matvec_matches_scalar_all_dtypes() {
+        if let Some(b) = backend() {
+            crate::testkit::check_matvec(&b, 28, 100).unwrap();
         }
     }
 
