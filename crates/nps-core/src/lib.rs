@@ -3,6 +3,7 @@
 
 pub mod hash;
 pub use hash::{hex, sha256, sha256_hex};
+pub mod ledger;
 
 pub trait Signer {
     fn key_id(&self) -> &str;
