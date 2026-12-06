@@ -21,3 +21,4 @@
 2026-12-06 | W1-1..W1-8 | DONE | sonnet | crates/cautreo-formats (43 tests; sharded safetensors not yet)
 2026-12-06 | WS0 | MSRV 1.89 + newer clippy lints | opus | Cargo.toml
 2026-12-06 | W3-6 | DONE (Gated DeltaNet formula [HYPOTHESIS until HF parity]) | sonnet | crates/cautreo-models/src/layers.rs
+2026-12-06 | W11-1 | DONE | sonnet | crates/cautreo-server (13 contract tests)
