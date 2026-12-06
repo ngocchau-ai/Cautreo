@@ -23,3 +23,6 @@
 2026-12-06 | W3-6 | DONE (Gated DeltaNet formula [HYPOTHESIS until HF parity]) | sonnet | crates/cautreo-models/src/layers.rs
 2026-12-06 | W11-1 | DONE | sonnet | crates/cautreo-server (13 contract tests)
 2026-12-06 | W1-9 | DONE | sonnet | crates/cautreo-formats/src/hf.rs (HfDir)
+2026-12-06 | W3-7, W2-7 | DONE (real-model parity pending Kaggle run) | sonnet | crates/cautreo-cli run/parity/cpu
+2026-12-06 | W4-4 | DONE | sonnet | crates/cautreo-quant pack tool
+2026-12-06 | W9-5 | DONE local (5M: single 200/200, multi-hop 98/100, RSS proxy 75MB) | sonnet | bench/results/2026-12-06_longctx_5M.json
