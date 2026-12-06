@@ -28,9 +28,67 @@ pub fn arch_from_name(name: &str) -> Arch {
 
 pub fn rope_style_for(arch: &Arch) -> RopeStyle {
     match arch {
-        Arch::Llama | Arch::Mistral => RopeStyle::Interleaved,
+        Arch::Llama | Arch::Mistral | Arch::Granite => RopeStyle::Interleaved,
         _ => RopeStyle::NeoX,
     }
+}
+
+/// Rope layout: `cautreo.rope_layout` ("neox" | "interleaved") overrides the arch default.
+/// HF checkpoints are NeoX even for llama-family archs; llama.cpp GGUF files are interleaved.
+pub fn rope_style_from_source(src: &dyn ModelSource, arch: &Arch) -> Result<RopeStyle, String> {
+    match src.meta("cautreo.rope_layout") {
+        None => Ok(rope_style_for(arch)),
+        Some(MetaValue::Str(s)) => match s.as_str() {
+            "neox" => Ok(RopeStyle::NeoX),
+            "interleaved" => Ok(RopeStyle::Interleaved),
+            o => Err(format!(
+                "`cautreo.rope_layout` must be \"neox\" or \"interleaved\", got `{o}`"
+            )),
+        },
+        Some(o) => Err(format!("`cautreo.rope_layout` is not a string: {o:?}")),
+    }
+}
+
+/// Optional scalar multipliers read by the decoder (Granite-style). Keys are `<arch>.<name>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scalars {
+    /// `attention.scale`; `None` = 1/sqrt(head_dim).
+    pub attn_scale: Option<f32>,
+    /// `embedding_scale`: multiplies token embeddings. Default 1.
+    pub embedding_scale: f32,
+    /// `residual_scale`: multiplies each sub-block output before the residual add. Default 1.
+    pub residual_scale: f32,
+    /// `logit_scale`: logits are DIVIDED by it (HF `logits / logits_scaling`). Default 1.
+    pub logit_scale: f32,
+}
+
+pub fn scalars_from_source(src: &dyn ModelSource, arch_name: &str) -> Result<Scalars, String> {
+    let k = |s: &str| format!("{arch_name}.{s}");
+    let one = |name: &str| -> Result<f32, String> {
+        let v = get_f32(src, &k(name))?.unwrap_or(1.0);
+        if !v.is_finite() || v == 0.0 {
+            return Err(format!(
+                "metadata `{}` must be finite and non-zero",
+                k(name)
+            ));
+        }
+        Ok(v)
+    };
+    let attn_scale = get_f32(src, &k("attention.scale"))?;
+    if let Some(s) = attn_scale {
+        if !s.is_finite() || s <= 0.0 {
+            return Err(format!(
+                "metadata `{}` must be positive",
+                k("attention.scale")
+            ));
+        }
+    }
+    Ok(Scalars {
+        attn_scale,
+        embedding_scale: one("embedding_scale")?,
+        residual_scale: one("residual_scale")?,
+        logit_scale: one("logit_scale")?,
+    })
 }
 
 fn get_usize(src: &dyn ModelSource, key: &str) -> Result<Option<usize>, String> {
@@ -61,12 +119,16 @@ fn has_tensor(src: &dyn ModelSource, name: &str) -> bool {
 }
 
 /// Builds the contract `ModelConfig` from a model source (GGUF metadata + tensor list).
+pub fn arch_name(src: &dyn ModelSource) -> Result<String, String> {
+    match src.meta("general.architecture") {
+        Some(MetaValue::Str(s)) => Ok(s.clone()),
+        Some(other) => Err(format!("`general.architecture` is not a string: {other:?}")),
+        None => Err("missing metadata `general.architecture`".into()),
+    }
+}
+
 pub fn config_from_source(src: &dyn ModelSource) -> Result<ModelConfig, String> {
-    let arch_name = match src.meta("general.architecture") {
-        Some(MetaValue::Str(s)) => s.clone(),
-        Some(other) => return Err(format!("`general.architecture` is not a string: {other:?}")),
-        None => return Err("missing metadata `general.architecture`".into()),
-    };
+    let arch_name = arch_name(src)?;
     let arch = arch_from_name(&arch_name);
     let k = |s: &str| format!("{arch_name}.{s}");
 

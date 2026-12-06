@@ -7,7 +7,9 @@
 //! `Drop` frees the entry). `forward` recovers the key from the `&mut dyn State` data pointer.
 //! No `unsafe`, no contract change. A foreign or forged state is rejected with an error.
 use crate::attention::{attend, rope_heads, AttnShape};
-use crate::config::{config_from_source, rope_style_for};
+use crate::config::{
+    arch_name, config_from_source, rope_style_from_source, scalars_from_source, Scalars,
+};
 use crate::layers::{
     attend_window, linear_step, AttnKind, LayerPlan, LinearParams, LinearShape, LinearState,
 };
@@ -17,6 +19,9 @@ use cautreo_kernels::{dequant_row, Backend};
 use cautreo_tensor::WeightView;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// Per-position logits callback: (index within the call's tokens, logits).
+type EachFn<'a> = dyn FnMut(usize, &[f32]) + 'a;
 
 const DEFAULT_PREFILL_BATCH: usize = 64;
 
@@ -88,6 +93,7 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
     src: S,
     cfg: ModelConfig,
     shape: AttnShape,
+    scalars: Scalars,
     plan: LayerPlan,
     be: Box<dyn Backend>,
     embd: TensorInfo,
@@ -145,6 +151,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
 
     pub fn load_with_backend(src: S, be: Box<dyn Backend>) -> Result<Self, String> {
         let cfg = config_from_source(&src)?;
+        let scalars = scalars_from_source(&src, &arch_name(&src)?)?;
         let (d, hd) = (cfg.d_model, cfg.head_dim);
         let (q_dim, kv_dim) = (cfg.n_heads * hd, cfg.n_kv_heads * hd);
         let s: &dyn ModelSource = &src;
@@ -219,12 +226,14 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             n_kv_heads: cfg.n_kv_heads,
             head_dim: hd,
             rope_theta: cfg.rope_theta,
-            rope_style: rope_style_for(&cfg.arch),
+            rope_style: rope_style_from_source(s, &cfg.arch)?,
+            scale: scalars.attn_scale,
         };
         Ok(Self {
             src,
             cfg,
             shape,
+            scalars,
             plan,
             be,
             embd,
@@ -272,6 +281,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
     }
 
     /// Runs one chunk of tokens through all layers (layer-major), extending the KV cache.
+    /// Returns the final hidden states of all `toks.len()` positions (`n * d`).
     fn run_chunk(&self, toks: &[u32], cache: &mut KvCache) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         let (d, n) = (c.d_model, toks.len());
@@ -291,6 +301,11 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 &mut x[t * d..(t + 1) * d],
             );
         }
+        if self.scalars.embedding_scale != 1.0 {
+            x.iter_mut()
+                .for_each(|v| *v *= self.scalars.embedding_scale);
+        }
+        let rs = self.scalars.residual_scale;
         let (mut h, mut q, mut k, mut v) = (
             vec![0f32; d],
             vec![0f32; q_dim],
@@ -378,18 +393,18 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                         self.mv(&la.out, &ctx[..sh.value_dim()], &mut o)?;
                     }
                 }
-                xt.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+                xt.iter_mut().zip(&o).for_each(|(a, b)| *a += b * rs);
 
                 self.be.rmsnorm(xt, &l.ffn_norm, c.norm_eps, &mut h);
                 self.mv(&l.gate, &h, &mut g)?;
                 self.mv(&l.up, &h, &mut u)?;
                 self.be.silu_mul(&mut g, &u);
                 self.mv(&l.down, &g, &mut f)?;
-                xt.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+                xt.iter_mut().zip(&f).for_each(|(a, b)| *a += b * rs);
             }
         }
         cache.len += n;
-        Ok(x[(n - 1) * d..].to_vec())
+        Ok(x)
     }
 
     fn logits(&self, last: &[f32]) -> Result<Vec<f32>, String> {
@@ -398,15 +413,64 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             .rmsnorm(last, &self.out_norm, self.cfg.norm_eps, &mut h);
         let mut out = vec![0f32; self.cfg.vocab];
         self.mv(self.output.as_ref().unwrap_or(&self.embd), &h, &mut out)?;
+        if self.scalars.logit_scale != 1.0 {
+            out.iter_mut().for_each(|v| *v /= self.scalars.logit_scale);
+        }
         Ok(out)
     }
 
-    fn run(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>, String> {
-        let mut last = Vec::new();
+    /// Runs all tokens; with `each`, logits of EVERY position are produced and passed to it
+    /// (`index within tokens`, logits); the return value is always the last position's logits.
+    fn run(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        mut each: Option<&mut EachFn>,
+    ) -> Result<Vec<f32>, String> {
+        let d = self.cfg.d_model;
+        let (mut last, mut base) = (Vec::new(), 0);
         for chunk in tokens.chunks(self.prefill_batch) {
-            last = self.run_chunk(chunk, cache)?;
+            let x = self.run_chunk(chunk, cache)?;
+            if let Some(f) = each.as_mut() {
+                for (i, row) in x.chunks_exact(d).enumerate() {
+                    let l = self.logits(row)?;
+                    f(base + i, &l);
+                    if base + i + 1 == tokens.len() {
+                        last = l;
+                    }
+                }
+            } else {
+                last = x[x.len() - d..].to_vec();
+            }
+            base += chunk.len();
         }
-        self.logits(&last)
+        if each.is_some() {
+            Ok(last)
+        } else {
+            self.logits(&last)
+        }
+    }
+
+    /// Like `Model::forward` but returns logits for every input position (`tokens.len()` vectors
+    /// of `vocab` floats). Allocates `tokens.len() * vocab` floats; use `forward_each` to stream.
+    pub fn forward_all(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let mut all = Vec::with_capacity(tokens.len());
+        self.forward_each(tokens, state, &mut |_, l| all.push(l.to_vec()))?;
+        Ok(all)
+    }
+
+    /// Streams the logits of every input position to `each(index, logits)`.
+    pub fn forward_each(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+        each: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), String> {
+        self.forward_impl(tokens, state, Some(each)).map(|_| ())
     }
 }
 
@@ -442,6 +506,17 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
     }
 
     fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String> {
+        self.forward_impl(tokens, state, None)
+    }
+}
+
+impl<S: ModelSource + Send + Sync> DecoderModel<S> {
+    fn forward_impl(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+        each: Option<&mut EachFn>,
+    ) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
             return Err("forward called with no tokens".into());
         }
@@ -463,7 +538,7 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
                 self.cfg.max_ctx
             ))
         } else {
-            self.run(tokens, &mut cache)
+            self.run(tokens, &mut cache, each)
         };
         if res.is_err() {
             // Roll the cache back to the last consistent position.
@@ -821,6 +896,205 @@ mod tests {
             "rel err {}",
             rel_err(&got, &want)
         );
+    }
+
+    /// Naive f64 reference of a 1-layer llama-style model with all config scalars.
+    fn naive_scaled(
+        src: &SynthModel,
+        spec: &SynthSpec,
+        neox: bool,
+        sc: (Option<f64>, f64, f64, f64),
+    ) -> Vec<f32> {
+        let (attn_scale, emb_s, res_s, log_s) = sc;
+        let t = |n: &str| src.tensor_f32(n);
+        let (d, hd) = (spec.d_model, spec.head_dim);
+        let (nh, nkv) = (spec.n_heads, spec.n_kv_heads);
+        let mv = |w: &[f32], rows: usize, x: &[f64]| -> Vec<f64> {
+            (0..rows)
+                .map(|r| (0..x.len()).map(|c| w[r * x.len() + c] as f64 * x[c]).sum())
+                .collect()
+        };
+        let rms = |x: &[f64], w: &[f32]| -> Vec<f64> {
+            let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-5).sqrt();
+            x.iter().zip(w).map(|(v, w)| v * r * *w as f64).collect()
+        };
+        let rot = |v: &[f64], pos: usize| -> Vec<f64> {
+            let mut r = v.to_vec();
+            for h in 0..v.len() / hd {
+                for i in 0..hd / 2 {
+                    let ang = pos as f64 * 10000f64.powf(-2.0 * i as f64 / hd as f64);
+                    let (sn, cs) = ang.sin_cos();
+                    let (ia, ib) = if neox {
+                        (i, i + hd / 2)
+                    } else {
+                        (2 * i, 2 * i + 1)
+                    };
+                    let (a, b) = (v[h * hd + ia], v[h * hd + ib]);
+                    r[h * hd + ia] = a * cs - b * sn;
+                    r[h * hd + ib] = a * sn + b * cs;
+                }
+            }
+            r
+        };
+        let emb = t("token_embd.weight");
+        let sm = attn_scale.unwrap_or(1.0 / (hd as f64).sqrt());
+        let mut xs: Vec<Vec<f64>> = PROMPT
+            .iter()
+            .map(|tok| {
+                let o = *tok as usize * d;
+                emb[o..o + d].iter().map(|v| *v as f64 * emb_s).collect()
+            })
+            .collect();
+        let (mut ks, mut vs): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (vec![], vec![]);
+        let mut qs: Vec<Vec<f64>> = vec![];
+        for (pos, x) in xs.iter().enumerate() {
+            let h = rms(x, &t("blk.0.attn_norm.weight"));
+            qs.push(rot(&mv(&t("blk.0.attn_q.weight"), nh * hd, &h), pos));
+            ks.push(rot(&mv(&t("blk.0.attn_k.weight"), nkv * hd, &h), pos));
+            vs.push(mv(&t("blk.0.attn_v.weight"), nkv * hd, &h));
+        }
+        for pos in 0..xs.len() {
+            let mut ctx = vec![0f64; nh * hd];
+            for h in 0..nh {
+                let kvh = h * nkv / nh;
+                let lg: Vec<f64> = (0..=pos)
+                    .map(|p| {
+                        (0..hd)
+                            .map(|i| qs[pos][h * hd + i] * ks[p][kvh * hd + i])
+                            .sum::<f64>()
+                            * sm
+                    })
+                    .collect();
+                let m = lg.iter().cloned().fold(f64::MIN, f64::max);
+                let ex: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+                let z: f64 = ex.iter().sum();
+                for (p, e) in ex.iter().enumerate() {
+                    for i in 0..hd {
+                        ctx[h * hd + i] += e / z * vs[p][kvh * hd + i];
+                    }
+                }
+            }
+            let o = mv(&t("blk.0.attn_output.weight"), d, &ctx);
+            xs[pos]
+                .iter_mut()
+                .zip(&o)
+                .for_each(|(a, b)| *a += b * res_s);
+        }
+        let x = xs.last_mut().unwrap();
+        let h = rms(x, &t("blk.0.ffn_norm.weight"));
+        let g = mv(&t("blk.0.ffn_gate.weight"), spec.ffn_dim, &h);
+        let u = mv(&t("blk.0.ffn_up.weight"), spec.ffn_dim, &h);
+        let act: Vec<f64> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        let f = mv(&t("blk.0.ffn_down.weight"), d, &act);
+        x.iter_mut().zip(&f).for_each(|(a, b)| *a += b * res_s);
+        mv(
+            &t("output.weight"),
+            spec.vocab,
+            &rms(x, &t("output_norm.weight")),
+        )
+        .iter()
+        .map(|v| (*v / log_s) as f32)
+        .collect()
+    }
+
+    #[test]
+    fn config_scalars_match_naive_reference() {
+        use cautreo_formats::MetaValue as M;
+        let mut spec = SynthSpec::tiny("llama");
+        spec.n_layers = 1;
+        let cases: [(&str, Option<f64>, f64, f64, f64); 6] = [
+            ("defaults", None, 1.0, 1.0, 1.0),
+            ("attn", Some(0.3), 1.0, 1.0, 1.0),
+            ("emb", None, 2.5, 1.0, 1.0),
+            ("res", None, 1.0, 0.4, 1.0),
+            ("logit", None, 1.0, 1.0, 8.0),
+            ("all", Some(0.125), 3.0, 0.22, 4.0),
+        ];
+        for neox in [false, true] {
+            for (name, a, e, r, l) in cases {
+                let mut src = SynthModel::build(&spec);
+                if let Some(a) = a {
+                    src.set_meta("llama.attention.scale", M::Float(a));
+                }
+                src.set_meta("llama.embedding_scale", M::Float(e));
+                src.set_meta("llama.residual_scale", M::Float(r));
+                src.set_meta("llama.logit_scale", M::Float(l));
+                if neox {
+                    src.set_meta("cautreo.rope_layout", M::Str("neox".into()));
+                }
+                let want = naive_scaled(&src, &spec, neox, (a, e, r, l));
+                let m = DecoderModel::load(src).unwrap();
+                let got = m.forward(&PROMPT, m.new_state().as_mut()).unwrap();
+                let err = rel_err(&got, &want);
+                assert!(err <= 1e-4, "{name} neox={neox}: rel err {err}");
+            }
+        }
+        // The scalars actually matter (guards against a reference that ignores them).
+        let base = DecoderModel::load(SynthModel::build(&spec)).unwrap();
+        let mut s2 = SynthModel::build(&spec);
+        s2.set_meta("llama.attention.scale", M::Float(0.9));
+        let scaled = DecoderModel::load(s2).unwrap();
+        let a = base.forward(&PROMPT, base.new_state().as_mut()).unwrap();
+        let b = scaled
+            .forward(&PROMPT, scaled.new_state().as_mut())
+            .unwrap();
+        assert!(rel_err(&a, &b) > 1e-3);
+    }
+
+    #[test]
+    fn rope_layout_override_and_bad_values() {
+        use cautreo_formats::MetaValue as M;
+        let spec = SynthSpec::tiny("llama");
+        let mut m = SynthModel::build(&spec);
+        m.set_meta("cautreo.rope_layout", M::Str("neox".into()));
+        assert_eq!(load(&spec).shape.rope_style, crate::RopeStyle::Interleaved);
+        assert_eq!(
+            DecoderModel::load(m).unwrap().shape.rope_style,
+            crate::RopeStyle::NeoX
+        );
+        let mut m = SynthModel::build(&spec);
+        m.set_meta("cautreo.rope_layout", M::Str("zigzag".into()));
+        assert!(DecoderModel::load(m).err().unwrap().contains("rope_layout"));
+        let mut m = SynthModel::build(&spec);
+        m.set_meta("llama.logit_scale", M::Float(0.0));
+        assert!(DecoderModel::load(m).err().unwrap().contains("logit_scale"));
+    }
+
+    #[test]
+    fn granite_arch_loads_like_llama() {
+        let g = load(&SynthSpec::tiny("granite"));
+        assert_eq!(g.config().arch, crate::Arch::Granite);
+        assert_eq!(g.shape.rope_style, crate::RopeStyle::Interleaved);
+        let l = load(&SynthSpec::tiny("llama"));
+        let a = g.forward(&PROMPT, g.new_state().as_mut()).unwrap();
+        let b = l.forward(&PROMPT, l.new_state().as_mut()).unwrap();
+        assert!(rel_err(&a, &b) <= 1e-6);
+    }
+
+    #[test]
+    fn forward_all_matches_incremental_and_batches() {
+        let m = model("llama", |_| {});
+        let mut inc = m.new_state();
+        let want: Vec<Vec<f32>> = PROMPT
+            .iter()
+            .map(|t| m.forward(&[*t], inc.as_mut()).unwrap())
+            .collect();
+        for b in [1, 4, 64] {
+            let m = DecoderModel::load(SynthModel::build(&SynthSpec::tiny("llama")))
+                .unwrap()
+                .with_prefill_batch(b);
+            let mut st = m.new_state();
+            let got = m.forward_all(&PROMPT, st.as_mut()).unwrap();
+            assert_eq!(got.len(), PROMPT.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!(rel_err(g, w) <= 1e-5, "batch {b}");
+            }
+            assert_eq!(m.state_len(st.as_ref()), Some(PROMPT.len()));
+        }
     }
 
     #[test]

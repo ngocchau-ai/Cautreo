@@ -15,9 +15,12 @@ dependencies = [
 name = "cautreo-cli"
 version = "0.0.1"
 dependencies = [
+ "cautreo-formats",
  "cautreo-kernels",
  "cautreo-models",
  "cautreo-runtime",
+ "cautreo-tensor",
+ "serde_json",
 ]
 
 [[package]]

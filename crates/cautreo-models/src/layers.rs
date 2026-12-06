@@ -572,6 +572,7 @@ pub(crate) mod tests {
             head_dim: 8,
             rope_theta: 10000.0,
             rope_style: RopeStyle::NeoX,
+            scale: None,
         };
         let n = 14;
         let mut rng = SplitMix(77);
@@ -606,6 +607,7 @@ pub(crate) mod tests {
             head_dim: 2,
             rope_theta: 10000.0,
             rope_style: RopeStyle::NeoX,
+            scale: None,
         };
         let (kc, vc) = (vec![0.0, 0.0, 0.0, 0.0], vec![1.0, 1.0, 5.0, 5.0]);
         let mut out = vec![0f32; 2];
