@@ -1,6 +1,8 @@
 //! Learning rounds (goal A). Owner: WS10.
 //! Pure numeric core, no external deps. See docs/specs/LEARN_R1.md and bench/sets/README.md.
 
+pub mod linalg;
+pub mod r1;
 pub mod rng;
 pub mod split;
 pub mod stats;
