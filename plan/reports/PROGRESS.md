@@ -12,3 +12,5 @@
 2026-12-06 | W4-1 | DONE | sonnet | notebooks/quant/qg_reference.py, bench/vectors/quant/qg_ref.json
 2026-12-06 | W5-1 | DONE | sonnet | crates/cautreo-pager replay (EMA beats LRU on hot+scan synthetic)
 2026-12-06 | W5-2 | DONE | sonnet | crates/cautreo-pager coact link keys
+2026-12-06 | W10-1 | DONE | sonnet | crates/cautreo-learn split + guard, bench/sets/README.md
+2026-12-06 | W10-2 | DONE | sonnet | crates/cautreo-learn Stats merge (1e-9)
