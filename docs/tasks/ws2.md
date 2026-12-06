@@ -6,7 +6,7 @@
 - [x] W2-5: QG bits 3 and 2 kernels (AVX2 + AVX-512)
 - [x] W2-6: row-parallel matvec with std scoped threads (thread count from CLI), verified identical to single-thread
 - [x] W2-7: `cautreo cpu` prints detected features and the chosen backend; CI fails if AVX2 path is not exercised (`cautreo cpu`; AVX2 CI exercise not verified here)
-- [ ] W2-8: run the AVX-512 test set under Intel SDE in CI when the runner lacks AVX-512
+- [x] W2-8: run the AVX-512 test set under Intel SDE in CI when the runner lacks AVX-512 (`ci` job `avx512`; verified on GitHub Actions after push: PENDING)
 - [x] W2-9: matvec bandwidth: persistent thread pool, 4-row tiles, hardware f16 scale/zero, shared sum(x). Target (>= 85% of `membw` read, ~38 of 44.7 GB/s) is NOT met for QG; see numbers.
   - Profile (inferred from code + before/after): QG/Q8_0 per-block software `f16_to_f32` (2 per 32 weights) dominated; `std::thread::scope` spawn per matvec capped 12 threads at ~1.2x of 1 thread; each row re-loaded `x` and recomputed `sum(x)`.
   - Changes: `ThreadPool` + `matvec_parallel` on a global persistent pool (bit-identical, panic-safe, spin-then-park); 4-row tile kernels (AVX2 + AVX-512) for F32/F16/BF16/Q8_0/QG{2,3,4} with F16C scale/zero, one reduction per row, `sum(x)` shared; per-row arithmetic independent of tile (new tests `row_grouping_is_bit_identical`, `no_f16c_legacy_paths_match_scalar`); `CAUTREO_BACKEND=scalar|avx2|avx512` override. Legacy per-row kernels kept for CPUs without F16C.

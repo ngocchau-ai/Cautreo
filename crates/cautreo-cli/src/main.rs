@@ -233,6 +233,23 @@ fn cmd_cpu() {
     println!("cpu: {}", cpu_name());
     println!("features: {}", cpu_features().join(" "));
     println!("backend: {}", be.name());
+    // CI guard: when CAUTREO_BACKEND forces a backend, the chosen one must match, otherwise the
+    // forced path was silently not exercised (unsupported CPU or typo).
+    if let Err(m) =
+        check_backend_override(std::env::var("CAUTREO_BACKEND").ok().as_deref(), be.name())
+    {
+        eprintln!("error: {m}");
+        std::process::exit(1);
+    }
+}
+
+fn check_backend_override(forced: Option<&str>, chosen: &str) -> Result<(), String> {
+    match forced {
+        Some(f) if !f.is_empty() && f != chosen => Err(format!(
+            "CAUTREO_BACKEND={f} but chosen backend is `{chosen}` (override not honoured)"
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn cmd_run(o: &Opts) -> Result<(), String> {
@@ -573,5 +590,18 @@ mod tests {
     #[test]
     fn missing_model_is_an_error() {
         assert!(source::open_source(Path::new("definitely/not/here.gguf")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::check_backend_override;
+
+    #[test]
+    fn override_must_match_chosen_backend() {
+        assert!(check_backend_override(None, "avx2").is_ok());
+        assert!(check_backend_override(Some(""), "avx2").is_ok());
+        assert!(check_backend_override(Some("avx2"), "avx2").is_ok());
+        assert!(check_backend_override(Some("avx512"), "avx2").is_err());
     }
 }
