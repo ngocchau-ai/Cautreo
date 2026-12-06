@@ -5,7 +5,7 @@ use cautreo_quant::tool::{pack_model, Calib, PackOptions, Sensitivity};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: cautreo-quant pack <in.gguf|hf_dir> <out.gguf> --target-bpw 3.5 \
-[--lo 2] [--hi 4|5|8] [--group 64|128] [--block-rows 32] [--keep-f16 pattern...] \
+[--linear-bpw 3.0] [--lo 2] [--hi 4|5|8] [--group 64|128] [--block-rows 32] [--keep-f16 pattern...] \
 [--sensitivity weight|act <calib.bin>] [--report out.json]
   An HF directory (config.json + safetensors) is packed directly; the output GGUF has no
   tokenizer, so pass the HF directory to `cautreo ppl --tokenizer <hf_dir>`.";
@@ -32,6 +32,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--target-bpw" => {
                 o.target_bpw = val()?.parse().map_err(|e| format!("{flag}: {e}"))?;
                 have_target = true;
+                i += 2;
+            }
+            "--linear-bpw" => {
+                o.linear_payload_bpw =
+                    Some(val()?.parse().map_err(|e| format!("{flag}: {e}"))?);
                 i += 2;
             }
             "--lo" => {

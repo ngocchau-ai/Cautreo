@@ -7,7 +7,7 @@ A killed job resumes: shards already listed in the manifest with an existing out
 
 Env: MODEL, NAME, TARGETS ("3.0 3.5 4.25"), QUANT (path to cautreo-quant), OUT (default ./shard_out),
      [UPLOAD_CMD "rclone copy {path} gdrive:cautreo/{name}/{target}"] [REVISION] [WORK=/tmp/shards]
-Allocation is per shard: each shard hits the target true bpw on its own tensors, so the model total
+Allocation is per shard (linear layers get target - 0.5 payload bits, fixed tensors such as embeddings stay F16/Q8_0, so the model total is above target by their share; report the aggregate true bpw): each shard hits the target true bpw on its own tensors, so the model total
 is a weighted mean (see `aggregate`). This differs from the global allocation of a single pack;
 report it as such. `python shard_pack.py --selftest` checks the pure helpers without network.
 """
@@ -75,6 +75,7 @@ def run(model, name, targets, quant, out, work, upload_cmd=None, revision=None):
             gguf = tdir / (shard.replace(".safetensors", "") + ".gguf")
             rep = tdir / (gguf.stem + ".report.json")
             subprocess.run([quant, "pack", str(stage), str(gguf), "--target-bpw", target,
+                            "--linear-bpw", str(round(float(target) - 32 / 64, 4)),  # payload; group 64 adds 0.5
                             "--report", str(rep)], check=True)
             man["done"][shard] = {"file": gguf.name, "sha256": sha256(gguf),
                                   "report": rep.name, "bytes": gguf.stat().st_size}

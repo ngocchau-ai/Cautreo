@@ -265,6 +265,10 @@ pub struct PackOptions {
     pub block_rows: usize,
     pub keep_f16: Vec<String>,
     pub sensitivity: Sensitivity,
+    /// If set, the payload bits per weight of the linear layers (scale overhead excluded), instead
+    /// of deriving them from `target_bpw` minus the fixed tensors. Used by shard-by-shard packing,
+    /// where one shard (e.g. the embeddings) cannot meet a model-wide target on its own.
+    pub linear_payload_bpw: Option<f64>,
 }
 
 impl Default for PackOptions {
@@ -277,6 +281,7 @@ impl Default for PackOptions {
             block_rows: 32,
             keep_f16: Vec::new(),
             sensitivity: Sensitivity::Weight,
+            linear_payload_bpw: None,
         }
     }
 }
@@ -618,7 +623,9 @@ pub fn pack_model(src: &dyn WeightSource, o: &PackOptions) -> Result<(Vec<u8>, R
         Vec::new()
     } else {
         let overhead = 32.0 / o.group as f64;
-        let lin_target = (o.target_bpw * n_all as f64 - fixed_bits) / n_mixed as f64 - overhead;
+        let lin_target = o.linear_payload_bpw.unwrap_or_else(|| {
+            (o.target_bpw * n_all as f64 - fixed_bits) / n_mixed as f64 - overhead
+        });
         if lin_target < o.lo as f64 {
             return Err(bad(format!(
                 "target {} bpw unreachable: fixed tensors take {:.3} bpw of the budget, linear layers \
@@ -939,6 +946,10 @@ mod tests {
         let mut tight = opts();
         tight.target_bpw = 2.5; // fixed Q8_0 + overhead make this impossible
         assert!(pack_model(&model(), &tight).is_err());
+        // shard mode: an explicit linear payload budget does not depend on the fixed tensors
+        tight.linear_payload_bpw = Some(3.0);
+        let (_, rep) = pack_model(&model(), &tight).unwrap();
+        assert!((rep.linear_bpw() - 3.5).abs() < 0.1, "{}", rep.linear_bpw());
     }
 
     #[test]
