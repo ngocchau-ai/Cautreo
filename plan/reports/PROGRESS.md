@@ -37,3 +37,4 @@
 2026-12-06 | W8-2 | Qwen3.5-0.8B reference vectors | opus | bench/vectors/qwen3.5-0.8b
 2026-12-06 | W2-9 | DONE partial: F16/Q8_0 avx2 12t ~84% of local membw; QG4 47%, QG3 33%, QG2 28% (compute-bound) [MEASURED local, noisy] | sonnet | crates/cautreo-kernels
 2026-12-06 | W2-8, W11-3 | DONE locally; pending first Actions run | sonnet | .github/workflows/ci.yml, release.yml
+2026-12-06 | W2-10 | DONE: QG4 1t +45%, QG2 1t +60% (12t numbers noisy, machine loaded) [MEASURED local]; detect() autoselects avx2/avx512 | sonnet | crates/cautreo-kernels
