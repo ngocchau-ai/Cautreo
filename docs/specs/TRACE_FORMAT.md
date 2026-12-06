@@ -58,3 +58,25 @@ to improve other models; only Apache/MIT teachers are shared).
 equal the local ones (and the header is valid). After that, the verifier
 (`verify_sample`, W7-2) replays a seeded random sample of positions on local weights and
 `passes(report, min_top1, min_overlap)` decides acceptance.
+
+## Document index sidecar `<trace>.docs` (W7-3)
+
+The binary step format above is unchanged. Document boundaries live in a sidecar file next to the
+trace, named `<trace>.docs`. All integers little-endian.
+
+```
+file  = magic "CTRD" (4), version u32 (= 1), trace_crc u32, n u64, entry * n, crc u32
+entry = id_len u16 (<= 1024), id (UTF-8), start_step u64, len u64, first_token u32
+crc   = CRC-32 (same polynomial as the trace) over all bytes before it
+```
+
+- `trace_crc` is the CRC stored at the end of the trace file, so a sidecar cannot be paired with a different trace.
+- Entries are contiguous: the first starts at step 0, `start_step` of entry i+1 = `start_step + len` of entry i,
+  and the lengths sum to the trace `step_count` (`DocIndex::validate`). Doc ids are unique and non-empty.
+- Step semantics: step `p` of a document stores `token = tokens[p]` and the teacher top-k of the
+  distribution after `tokens[..p]` (the convention `verify_sample` replays). A document of `n` tokens
+  yields `n - 1` steps (`len = n - 1`); `tokens[0]` is kept as `first_token`, so the document is
+  `[first_token] ++ step tokens` (`DocIndex::documents`). Documents shorter than 2 tokens have no step and are skipped.
+- Recorder: `record_trace(model, docs, top_k, header, path)` (and the model-free `record_trace_with`) runs
+  `forward_all` per document, takes the log-softmax (f64 accumulation) of each position, keeps the top-k sorted
+  descending (ties by id ascending) and writes both files. Status: [IMPLEMENTED] (synthetic tests only).
