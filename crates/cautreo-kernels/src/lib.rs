@@ -5,6 +5,9 @@ use cautreo_tensor::{f16_to_f32, DType, WeightView};
 
 pub mod scalar;
 
+#[cfg(test)]
+mod testkit;
+
 /// One compute backend. All functions are single-threaded; threading is the caller's job.
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
