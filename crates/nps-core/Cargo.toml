@@ -12,4 +12,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+sha2 = "0.10"
+cautreo-tensor = { path = "../cautreo-tensor" }
 
