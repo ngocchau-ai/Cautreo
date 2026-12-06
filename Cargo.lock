@@ -53,6 +53,11 @@ dependencies = [
 [[package]]
 name = "cautreo-learn"
 version = "0.0.1"
+dependencies = [
+ "cautreo-formats",
+ "cautreo-models",
+ "cautreo-teach",
+]
 
 [[package]]
 name = "cautreo-memory"
@@ -106,6 +111,10 @@ dependencies = [
 [[package]]
 name = "cautreo-teach"
 version = "0.0.1"
+dependencies = [
+ "cautreo-formats",
+ "cautreo-models",
+]
 
 [[package]]
 name = "cautreo-tensor"

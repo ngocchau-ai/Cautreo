@@ -1,7 +1,8 @@
 # R1: closed-form low-rank logit corrector
 
-Status: pure math implemented in `crates/cautreo-learn` (`stats`, `linalg`, `r1`). Model integration
-(hidden-state capture, vocab subset choice, report JSON) is open under W10-3.
+Status: pure math in `crates/cautreo-learn` (`stats`, `linalg`, `r1`) and the integration in `round.rs`
+(`r1_round`: student hidden states via `DecoderModel::forward_all_with_hidden`, teacher trace + doc index, subset
+choice, report JSON) are [IMPLEMENTED] and tested on synthetic models. The real-model run is pending.
 
 ## Design
 
@@ -35,7 +36,26 @@ corrected logits.
 Held-out G: rank 2 = 0.9999, rank 1 = 0.758, full rank = 0.9999. Pure-noise targets with strong lambda: |G| < 0.02.
 These are synthetic and say nothing about real models: [HYPOTHESIS] stays open until measured on real traces.
 
-## Open (needs model integration)
+## Round integration (`round.rs`) [IMPLEMENTED, synthetic]
 
-Capture hidden states in the runtime, build Y from WS7 trace files, write the report JSON, wire the rollback
+- Documents come from the trace + `<trace>.docs` sidecar (TRACE_FORMAT.md). H = ids in the committed H list;
+  the rest are L or V by `assign_default`. L documents only reach the statistics through `GuardedLearner`.
+- Subset S: teacher top-k ids over L ranked by total teacher probability mass, capped at `k_vocab_subset`, sorted.
+- X = student final hidden state (after output norm) at position p-1; target for step p:
+  `d_i = lp_T(i) - s_i` for ids in the teacher top-k, `d_i = lp_T(k-th) - s_i` for other ids of S (the k-th logprob
+  is an upper bound of the unseen value; the spec default of 0 would bias the slope toward 0), then centred:
+  `y_i = d_i - mean_S d` (a shift common to all ids does not change a softmax).
+- Metric M = mean over positions of KL(q_T || q_S), q_T = teacher top-k logprobs renormalised over the k ids,
+  q_S = softmax of the (corrected) student logits at the same ids. M_teacher = 0, so
+  G = (M_before - M_after) / M_before. (rank, lambda) are selected on V by the same M; if no candidate beats
+  M_V_before the round is rolled back (no corrector, G = 0). H is evaluated once, after selection.
+- Report: bench-schema JSON (`R1Report::to_json`), label MEASURED only for real runs; `examples/r1_round.rs` is the CLI.
+- Synthetic evidence [IMPLEMENTED]: teacher = synthetic llama A (d=32, vocab 48, top-k 8), student = A with a rank-2
+  perturbed lm head; G on H = 0.992 (M 2.69 -> 0.022, rank 2). Test `heldout_documents_never_reach_the_learner`
+  shows that corrupting every H document leaves subset, corrector, rank and lambda unchanged.
+  Real-model number: [HYPOTHESIS] until `notebooks/learn/r1_round_kaggle.py` has run.
+
+## Open
+
+Run on a real teacher/student pair, wire the rollback
 decision into nps-core.

@@ -21,8 +21,9 @@ use cautreo_tensor::WeightView;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Per-position logits callback: (index within the call's tokens, logits).
-type EachFn<'a> = dyn FnMut(usize, &[f32]) + 'a;
+/// Per-position callback: (index within the call's tokens, logits, final hidden state after the
+/// output norm and before the lm head).
+type EachHFn<'a> = dyn FnMut(usize, &[f32], &[f32]) + 'a;
 
 const DEFAULT_PREFILL_BATCH: usize = 64;
 
@@ -465,6 +466,11 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
     }
 
     fn logits(&self, last: &[f32]) -> Result<Vec<f32>, String> {
+        self.logits_hidden(last).map(|(l, _)| l)
+    }
+
+    /// Logits plus the normed final hidden state that feeds the lm head.
+    fn logits_hidden(&self, last: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         let mut h = vec![0f32; self.cfg.d_model];
         self.be
             .rmsnorm(last, &self.out_norm, self.cfg.norm_eps, &mut h);
@@ -473,7 +479,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         if self.scalars.logit_scale != 1.0 {
             out.iter_mut().for_each(|v| *v /= self.scalars.logit_scale);
         }
-        Ok(out)
+        Ok((out, h))
     }
 
     /// Runs all tokens; with `each`, logits of EVERY position are produced and passed to it
@@ -482,7 +488,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         &self,
         tokens: &[u32],
         cache: &mut KvCache,
-        mut each: Option<&mut EachFn>,
+        mut each: Option<&mut EachHFn>,
     ) -> Result<Vec<f32>, String> {
         let d = self.cfg.d_model;
         let (mut last, mut base) = (Vec::new(), 0);
@@ -490,8 +496,8 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             let x = self.run_chunk(chunk, cache)?;
             if let Some(f) = each.as_mut() {
                 for (i, row) in x.chunks_exact(d).enumerate() {
-                    let l = self.logits(row)?;
-                    f(base + i, &l);
+                    let (l, h) = self.logits_hidden(row)?;
+                    f(base + i, &l, &h);
                     if base + i + 1 == tokens.len() {
                         last = l;
                     }
@@ -527,7 +533,30 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         state: &mut dyn State,
         each: &mut dyn FnMut(usize, &[f32]),
     ) -> Result<(), String> {
-        self.forward_impl(tokens, state, Some(each)).map(|_| ())
+        self.forward_impl(tokens, state, Some(&mut |i, l, _| each(i, l)))
+            .map(|_| ())
+    }
+
+    /// Like `forward_all`, additionally returns the final hidden state of every position (after
+    /// the output norm, before the lm head; `tokens.len()` vectors of `d_model` floats). The
+    /// logits are bit-identical to `forward_all` (same code path).
+    #[allow(clippy::type_complexity)]
+    pub fn forward_all_with_hidden(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let mut logits = Vec::with_capacity(tokens.len());
+        let mut hidden = Vec::with_capacity(tokens.len());
+        self.forward_impl(
+            tokens,
+            state,
+            Some(&mut |_, l, h| {
+                logits.push(l.to_vec());
+                hidden.push(h.to_vec());
+            }),
+        )?;
+        Ok((logits, hidden))
     }
 }
 
@@ -572,7 +601,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         &self,
         tokens: &[u32],
         state: &mut dyn State,
-        each: Option<&mut EachFn>,
+        each: Option<&mut EachHFn>,
     ) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
             return Err("forward called with no tokens".into());
@@ -1151,6 +1180,27 @@ mod tests {
                 assert!(rel_err(g, w) <= 1e-5, "batch {b}");
             }
             assert_eq!(m.state_len(st.as_ref()), Some(PROMPT.len()));
+        }
+    }
+
+    #[test]
+    fn forward_all_with_hidden_logits_identical_and_hidden_is_head_input() {
+        let m = model("llama", |s| s.tie_embeddings = false);
+        let a = m.forward_all(&PROMPT, m.new_state().as_mut()).unwrap();
+        let (l, h) = m
+            .forward_all_with_hidden(&PROMPT, m.new_state().as_mut())
+            .unwrap();
+        assert_eq!(a, l);
+        assert_eq!(h.len(), PROMPT.len());
+        assert!(h.iter().all(|r| r.len() == m.config().d_model));
+        // logits == head(hidden): recompute with the dequantised output matrix.
+        let w = SynthModel::build(&SynthSpec::tiny("llama")).tensor_f32("output.weight");
+        let (d, v) = (m.config().d_model, m.config().vocab);
+        for (hr, lr) in h.iter().zip(&l) {
+            let want: Vec<f32> = (0..v)
+                .map(|j| (0..d).map(|i| w[j * d + i] * hr[i]).sum())
+                .collect();
+            assert!(rel_err(lr, &want) <= 1e-5);
         }
     }
 

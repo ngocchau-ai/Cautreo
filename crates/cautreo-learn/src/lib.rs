@@ -5,6 +5,7 @@ pub mod linalg;
 pub mod r1;
 pub mod r2;
 pub mod rng;
+pub mod round;
 pub mod split;
 pub mod stats;
 
