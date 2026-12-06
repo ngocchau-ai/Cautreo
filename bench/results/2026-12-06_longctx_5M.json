@@ -1,0 +1,5 @@
+{"schema":1,"name":"longctx_5000000","date":"2026-12-06","commit":"65508cd50ed61406f732626ec976f249f11432a2",
+ "runner":{"kind":"local-dev","os":"windows","cpu":"AMD64 Family 26 Model 96 Stepping 0, AuthenticAMD","features":[],"threads":12,"ram_gb":0},
+ "model":{"id":"none","weights_sha256":"","dtype":"","true_bpw":0.0},
+ "metrics":{"peak_rss_gb":0.074608,"rss_source":"store_proxy","vm_hwm_kb":null,"memory_proxy_bytes":74608463,"recall":0.993333,"single_hop_recall":1.000000,"single_hop_questions":200,"single_hop_recalled":200,"multi_hop_recall":0.980000,"multi_hop_questions":100,"multi_hop_recalled":98,"overflow_count":0,"tokens":5000000,"facts":200,"hop_pairs":100,"chunks":44643,"max_ctx":1024,"compose_calls":787,"eviction_events":14097,"summaries_on":true,"summary_nodes":6381,"summary_levels":6,"summary_write_events":6381,"summary_tokens_in_ctx":24885,"elapsed_s":8.290},
+ "command":"cargo run --release -p cautreo-memory --example longctx -- --tokens 5000000 --seed 1 --out bench/results/2026-12-06_longctx_5M.json","label":"MEASURED"}
