@@ -4,4 +4,5 @@
 pub mod bm25;
 pub mod chunk;
 pub mod compose;
+pub mod longctx;
 pub mod snapshot;
