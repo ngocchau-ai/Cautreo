@@ -23,11 +23,14 @@ Coordinator and reviewer: Fable (WS0). Owner: Anh Vĩ, 91sLab.
 Only WS1 -> WS3 -> bench is a chain. WS2 tests against scalar; WS4, WS5, WS6, WS7 are pure
 crates with synthetic-data tests and start on day 1. Integration happens on D5-D6.
 
-## Cut order if the week slips (drop from the bottom)
-MUST: GGUF + safetensors load, generic decoder, AVX2, 3 model families, mixed-bit pack with a
-measured PPL, context guard, heat pager on one MoE, ledger, trace recorder.
-STRETCH: AVX-512, 5+ families, 0.8x llama.cpp speed, HF Space demo.
-RESEARCH (not in v0.1): teacher learning, dense->MoE, deep expert splitting.
+## Priorities (owner, 2026-12-06) and cut order
+Main goal is accuracy that keeps improving, not speed. See `docs/HANDOFF.md` goals A-E.
+MUST (week 1, models <= 8B): GGUF + safetensors load, generic decoder, AVX2, 3 model families,
+mixed-bit pack with measured PPL at true bpw, teacher trace recorder + learning round 1 judged on a
+held-out set, context guard + memory v0, heat pager on one MoE, ledger.
+WEEK 2: ~3xB models from 2 families, learning rounds 2-3, desktop app, multi-million-token test.
+STRETCH: AVX-512, 5+ families, HF Space demo. RESEARCH: dense->MoE, deep expert splitting.
+Speed gate: >= 85% of the measured memory-bandwidth ceiling of the machine; llama.cpp is reference only.
 
 ## Never stop silently
 Agents run under `tools/agent_loop.sh`. A task ends only as DONE (gate green, pushed) or BLOCKED
