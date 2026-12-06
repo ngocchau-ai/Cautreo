@@ -16,3 +16,4 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo run -p cautreo-cli
+      - run: python bench/check_results.py
