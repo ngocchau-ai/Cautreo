@@ -22,3 +22,4 @@
 2026-12-06 | WS0 | MSRV 1.89 + newer clippy lints | opus | Cargo.toml
 2026-12-06 | W3-6 | DONE (Gated DeltaNet formula [HYPOTHESIS until HF parity]) | sonnet | crates/cautreo-models/src/layers.rs
 2026-12-06 | W11-1 | DONE | sonnet | crates/cautreo-server (13 contract tests)
+2026-12-06 | W1-9 | DONE | sonnet | crates/cautreo-formats/src/hf.rs (HfDir)
