@@ -21,3 +21,15 @@
     | QG2 | 0.9 / 2.4 | 2.4 / 16.6 | 1.5 / 12.7 | 28% |
 
   - Remaining gap: QG is ALU-bound (bit unpack + int->float + FMA, ~25-30 cycles per 32-weight block per row), not bandwidth-bound. On this CPU AVX-512 (half-rate datapath) is slower than AVX2 for matvec; `detect()` still prefers AVX-512 (use `CAUTREO_BACKEND=avx2`). Next ideas: x deinterleave + byte-wise nibble unpack for QG4, VNNI int8 path with quantised x (changes numerics, needs owner decision), auto-pick backend by micro-benchmark at startup.
+
+- [x] W2-10: QG4/QG2 byte-wise kernels + backend autoselect.
+  - Changes: (1) AVX2 `tile_qg4_bytes` / `tile_qg2_bytes`: `y_r = sum_g (s_g * sum q_i x_i + z_g * sum x_i)`; per-group `sum(x)` and a per-group deinterleaved copy of `x` (QG4: even|odd halves matching low/high nibble; QG2: 4 streams) are computed once per matvec call (thread-local scratch) and shared by all rows. Codes are zero-extended a byte at a time (`vpmovzxbd` from memory), split with one `and`/`srli` per code lane and converted exactly with `cvtepi32_ps` (no quantised x; numerics differ only in summation order). About 7 (QG4, per 16 weights) / 15 (QG2, per 32 weights) vector uops per row vs about 12 / 24 before. QG3 unchanged (3-bit codes straddle bytes). `CAUTREO_QG_BYTEWISE=0` switches back to the per-u32 kernels for A/B. (2) `detect()`: when AVX2 and AVX-512 are both usable, a cached (`OnceLock`) ~1 ms micro-benchmark (QG4 + F16 matvec, 128x2048, L2-resident, best of 3) picks AVX-512 only if >5% faster; `CAUTREO_BACKEND` still wins. On this Zen 5 mobile CPU it selects avx2. (3) `crates/cautreo-kernels/examples/matvec_bench.rs` (GB/s of weight bytes, 4096x4096, best of 15x10). Existing testkit unchanged and green; new test `detect_picks_a_working_backend_and_is_stable`.
+  - [MEASURED local, not published] Machine fully loaded by other processes (two `vivy` processes, CPU load 100%), so 12-thread numbers are very noisy and sometimes exceed `membw` (45 GB/s; 10 MB working set partly cached). Typical of 6 alternating A/B runs, avx2, `1t / 12t` GB/s:
+
+    | dtype | before (per-u32) | after (byte-wise) | 1t gain |
+    |---|---|---|---|
+    | QG4 | 4.0 / 24-38 | 5.5-6.1 / 21-61 (about 60 when quiet) | +45% |
+    | QG2 | 2.2 / 20 | 3.5-4.3 / 33 | +60% |
+    | QG3, Q8_0, F16 | unchanged | unchanged | - |
+
+  - Next: re-run on a quiet machine for stable 12-thread numbers; QG3 byte-wise split; AVX-512 QG kernels with the same layout (AVX-512 still loses on this CPU).

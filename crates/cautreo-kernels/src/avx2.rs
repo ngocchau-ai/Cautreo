@@ -11,6 +11,9 @@ use core::arch::x86_64::*;
 /// AVX2+FMA backend. Construct with [`Avx2::new`], which checks the CPU.
 pub struct Avx2 {
     f16c: bool,
+    /// Use the byte-wise QG4/QG2 tiles (`CAUTREO_QG_BYTEWISE=0` disables them to A/B against
+    /// the per-u32 kernels).
+    bytewise: bool,
 }
 
 impl Avx2 {
@@ -19,6 +22,7 @@ impl Avx2 {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             Some(Self {
                 f16c: is_x86_feature_detected!("f16c"),
+                bytewise: std::env::var("CAUTREO_QG_BYTEWISE").as_deref() != Ok("0"),
             })
         } else {
             None
@@ -456,6 +460,223 @@ unsafe fn tile_qg<const BITS: usize, const R: usize>(
     out
 }
 
+// ------------------------------------------------------------ QG4 / QG2 byte-wise tiles
+//
+// Algebra: row dot = sum_g (s_g * sum_i q_i x_i + z_g * sum_i x_i). The per-group `sum(x)` is
+// computed once per matvec call (shared by all rows). Codes are zero-extended a byte at a time
+// (`vpmovzxbd` straight from memory) and split into code lanes with one mask/shift each, so a
+// 16-weight (QG4) or 32-weight (QG2) step costs ~7 / ~15 vector uops per row instead of ~12 / ~24
+// for the per-u32 broadcast + variable-shift path. For that, `x` is deinterleaved once per call
+// within each group: QG4 stores [even-index | odd-index] halves (low / high nibble streams), QG2
+// stores 4 streams x[4m+i]. Codes are converted to f32 exactly (no quantised x), so numerics only
+// differ from the per-u32 kernels by summation order.
+
+thread_local! {
+    /// Scratch for the deinterleaved x and per-group sums (reused across calls).
+    static XSCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Deinterleaves `x` per group into `xd` ([even | odd] halves) and writes per-group sums.
+///
+/// # Safety
+/// Requires AVX2+FMA. Shapes are asserted: `group` multiple of 32, `x.len()` multiple of `group`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn deint4(x: &[f32], group: usize, xd: &mut [f32], xsum: &mut [f32]) {
+    assert!(group.is_multiple_of(32) && x.len().is_multiple_of(group));
+    assert!(xd.len() == x.len() && xsum.len() == x.len() / group);
+    let h = group / 2;
+    // SAFETY: for group k and i < group/16, reads x[k*group + 16i .. +16] and writes
+    // xd[k*group + 8i .. +8] and xd[k*group + h + 8i .. +8], all inside the asserted lengths.
+    unsafe {
+        for k in 0..x.len() / group {
+            let (xp, dp) = (x.as_ptr().add(k * group), xd.as_mut_ptr().add(k * group));
+            let mut s = _mm256_setzero_ps();
+            for i in 0..group / 16 {
+                let a = _mm256_loadu_ps(xp.add(16 * i));
+                let b = _mm256_loadu_ps(xp.add(16 * i + 8));
+                let ev = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                    _mm256_shuffle_ps::<0x88>(a, b),
+                )));
+                let od = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(
+                    _mm256_shuffle_ps::<0xDD>(a, b),
+                )));
+                _mm256_storeu_ps(dp.add(8 * i), ev);
+                _mm256_storeu_ps(dp.add(h + 8 * i), od);
+                s = _mm256_add_ps(s, _mm256_add_ps(ev, od));
+            }
+            xsum[k] = hsum(s);
+        }
+    }
+}
+
+/// Deinterleaves `x` per group into 4 streams x[4m+i] (QG2) and writes per-group sums.
+fn deint2(x: &[f32], group: usize, xd: &mut [f32], xsum: &mut [f32]) {
+    let q = group / 4;
+    for (k, (xg, dg)) in x
+        .chunks_exact(group)
+        .zip(xd.chunks_exact_mut(group))
+        .enumerate()
+    {
+        let mut s = [0f32; 4];
+        for m in 0..q {
+            for i in 0..4 {
+                dg[i * q + m] = xg[4 * m + i];
+                s[i] += xg[4 * m + i];
+            }
+        }
+        xsum[k] = (s[0] + s[1]) + (s[2] + s[3]);
+    }
+}
+
+/// Runs `f(xd, xsum)` with the per-call prepared x for `bits` in {2, 4}. Caller must have
+/// detected AVX2+FMA.
+fn with_deint<T>(bits: usize, x: &[f32], group: usize, f: impl FnOnce(&[f32], &[f32]) -> T) -> T {
+    assert!(group.is_multiple_of(32) && x.len().is_multiple_of(group));
+    XSCRATCH.with(|c| {
+        let mut guard = c.borrow_mut();
+        let (xd, xsum) = &mut *guard;
+        xd.resize(x.len(), 0.0);
+        xsum.resize(x.len() / group, 0.0);
+        if bits == 4 {
+            // SAFETY: only called from `Avx2::matvec`, i.e. AVX2+FMA were detected; shapes are
+            // asserted above and inside `deint4`.
+            unsafe { deint4(x, group, xd, xsum) };
+        } else {
+            deint2(x, group, xd, xsum);
+        }
+        f(xd, xsum)
+    })
+}
+
+/// QG4 tile: 8 code bytes = 16 weights; low nibbles pair with the even-index x half, high
+/// nibbles with the odd-index half.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn tile_qg4_bytes<const R: usize>(
+    rows: [*const u8; R],
+    rb: usize,
+    xd: &[f32],
+    xsum: &[f32],
+    group: usize,
+) -> [f32; R] {
+    let n = xd.len();
+    let bb = 4 + group / 2;
+    assert!(
+        group.is_multiple_of(32)
+            && n.is_multiple_of(group)
+            && xsum.len() == n / group
+            && rb >= n / group * bb,
+        "bad QG4 row"
+    );
+    let m0f = _mm256_set1_epi32(0x0F);
+    let mut acc = [_mm256_setzero_ps(); R];
+    let mut zacc = [0f32; R];
+    // SAFETY: block k of each row spans [bb*k, bb*k+bb) <= rb (asserted). For j < group/16 the
+    // 8-byte code load covers [4+8j, 12+8j) <= bb; the header read is the first 4 bytes; xd reads
+    // touch [k*group+8j, +8) and [k*group+group/2+8j, +8) <= n.
+    unsafe {
+        for k in 0..n / group {
+            let xb = xd.as_ptr().add(k * group);
+            let xs = xsum[k];
+            let mut qs = [[_mm256_setzero_ps(); 2]; R];
+            for j in 0..group / 16 {
+                let xe = _mm256_loadu_ps(xb.add(8 * j));
+                let xo = _mm256_loadu_ps(xb.add(group / 2 + 8 * j));
+                for r in 0..R {
+                    let b = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        rows[r].add(k * bb + 4 + 8 * j) as *const __m128i
+                    ));
+                    let lo = _mm256_and_si256(b, m0f);
+                    let hi = _mm256_srli_epi32::<4>(b);
+                    qs[r][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), xe, qs[r][0]);
+                    qs[r][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), xo, qs[r][1]);
+                }
+            }
+            for r in 0..R {
+                let hdr = rows[r].add(k * bb);
+                let sz = _mm_cvtph_ps(_mm_cvtsi32_si128((hdr as *const i32).read_unaligned()));
+                let s = _mm256_broadcastss_ps(sz);
+                let z = _mm_cvtss_f32(_mm_shuffle_ps::<1>(sz, sz));
+                acc[r] = _mm256_fmadd_ps(s, _mm256_add_ps(qs[r][0], qs[r][1]), acc[r]);
+                zacc[r] += z * xs;
+            }
+        }
+    }
+    let mut out = [0f32; R];
+    for r in 0..R {
+        out[r] = hsum(acc[r]) + zacc[r];
+    }
+    out
+}
+
+/// QG2 tile: 8 code bytes = 32 weights = 4 streams of 8 (x deinterleaved by 4).
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn tile_qg2_bytes<const R: usize>(
+    rows: [*const u8; R],
+    rb: usize,
+    xd: &[f32],
+    xsum: &[f32],
+    group: usize,
+) -> [f32; R] {
+    let n = xd.len();
+    let bb = 4 + group / 4;
+    assert!(
+        group.is_multiple_of(32)
+            && n.is_multiple_of(group)
+            && xsum.len() == n / group
+            && rb >= n / group * bb,
+        "bad QG2 row"
+    );
+    let m3 = _mm256_set1_epi32(3);
+    let q = group / 4;
+    let mut acc = [_mm256_setzero_ps(); R];
+    let mut zacc = [0f32; R];
+    // SAFETY: block k of each row spans [bb*k, bb*k+bb) <= rb (asserted). For j < group/32 the
+    // 8-byte code load covers [4+8j, 12+8j) <= bb; xd stream i reads [k*group+i*q+8j, +8) <= n.
+    unsafe {
+        for k in 0..n / group {
+            let xb = xd.as_ptr().add(k * group);
+            let xs = xsum[k];
+            let mut qs = [[_mm256_setzero_ps(); 2]; R];
+            for j in 0..group / 32 {
+                let x0 = _mm256_loadu_ps(xb.add(8 * j));
+                let x1 = _mm256_loadu_ps(xb.add(q + 8 * j));
+                let x2 = _mm256_loadu_ps(xb.add(2 * q + 8 * j));
+                let x3 = _mm256_loadu_ps(xb.add(3 * q + 8 * j));
+                for r in 0..R {
+                    let b = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        rows[r].add(k * bb + 4 + 8 * j) as *const __m128i
+                    ));
+                    let c0 = _mm256_and_si256(b, m3);
+                    let c1 = _mm256_and_si256(_mm256_srli_epi32::<2>(b), m3);
+                    let c2 = _mm256_and_si256(_mm256_srli_epi32::<4>(b), m3);
+                    let c3 = _mm256_srli_epi32::<6>(b);
+                    qs[r][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(c0), x0, qs[r][0]);
+                    qs[r][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(c1), x1, qs[r][1]);
+                    qs[r][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(c2), x2, qs[r][0]);
+                    qs[r][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(c3), x3, qs[r][1]);
+                }
+            }
+            for r in 0..R {
+                let hdr = rows[r].add(k * bb);
+                let sz = _mm_cvtph_ps(_mm_cvtsi32_si128((hdr as *const i32).read_unaligned()));
+                let s = _mm256_broadcastss_ps(sz);
+                let z = _mm_cvtss_f32(_mm_shuffle_ps::<1>(sz, sz));
+                acc[r] = _mm256_fmadd_ps(s, _mm256_add_ps(qs[r][0], qs[r][1]), acc[r]);
+                zacc[r] += z * xs;
+            }
+        }
+    }
+    let mut out = [0f32; R];
+    for r in 0..R {
+        out[r] = hsum(acc[r]) + zacc[r];
+    }
+    out
+}
+
 // ------------------------------------------------------------ element-wise kernels
 
 #[target_feature(enable = "avx2,fma")]
@@ -633,6 +854,31 @@ impl Backend for Avx2 {
             DType::F16 => rows!(row => dot_f16_soft(row, x)),
             DType::BF16 => tiles!(tile_bf16),
             DType::Q8_0 if self.f16c => tiles!(tile_q8_0),
+            DType::QG { bits: 4, group } if self.f16c && self.bytewise => {
+                let g = group as usize;
+                with_deint(4, x, g, |xd, xs| {
+                    // SAFETY: avx2+fma+f16c detected (self.f16c); kernel asserts shapes and
+                    // `drive_tiles` supplies rows with `rb` readable bytes.
+                    drive_tiles(
+                        w,
+                        y,
+                        |p| unsafe { tile_qg4_bytes::<4>(p, rb, xd, xs, g) },
+                        |p| unsafe { tile_qg4_bytes::<1>(p, rb, xd, xs, g) },
+                    )
+                })
+            }
+            DType::QG { bits: 2, group } if self.f16c && self.bytewise => {
+                let g = group as usize;
+                with_deint(2, x, g, |xd, xs| {
+                    // SAFETY: as for QG4.
+                    drive_tiles(
+                        w,
+                        y,
+                        |p| unsafe { tile_qg2_bytes::<4>(p, rb, xd, xs, g) },
+                        |p| unsafe { tile_qg2_bytes::<1>(p, rb, xd, xs, g) },
+                    )
+                })
+            }
             DType::QG { bits: 4, group } if self.f16c => tiles!(tile_qg::<4>, group as usize),
             DType::QG { bits: 3, group } if self.f16c => tiles!(tile_qg::<3>, group as usize),
             DType::QG { bits: 2, group } if self.f16c => tiles!(tile_qg::<2>, group as usize),
