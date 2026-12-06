@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 cautreo-models = { path = "../cautreo-models" }
+nps-core = { path = "../nps-core" }
 
 [dev-dependencies]
 cautreo-models = { path = "../cautreo-models", features = ["testutil"] }
