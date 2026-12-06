@@ -1,0 +1,33 @@
+{
+  "command": "cautreo parity /root/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17 --vectors /tmp/Cautreo/bench/vectors/qwen3.5-0.8b --threads 4 --out /kaggle/working/2026-12-06_parity_qwen3.5-0.8b.json",
+  "commit": "dfab334",
+  "date": "2026-12-06",
+  "label": "MEASURED",
+  "metrics": {
+    "max_abs_logprob_diff": 0.000025655079863184937,
+    "positions": 512,
+    "top1_agree": 1.0,
+    "topk_overlap": 1.0
+  },
+  "model": {
+    "dtype": "BF16",
+    "id": "2fc06364715b967f1860aea9cf38778875588b17",
+    "true_bpw": 16.00005512012828,
+    "weights_sha256": "503187fddb5c0df9d8dda0c179ce1cad38b9a1ea0dae8ce107830e477ebae52c"
+  },
+  "name": "parity_2fc06364715b967f1860aea9cf38778875588b17",
+  "runner": {
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "features": [
+      "sse4.2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c"
+    ],
+    "os": "linux",
+    "ram_gb": 31.3,
+    "threads": 4
+  },
+  "schema": 1
+}

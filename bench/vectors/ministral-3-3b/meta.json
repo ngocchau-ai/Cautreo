@@ -1,0 +1,14 @@
+{
+ "model": "mistralai/Ministral-3-3B-Instruct-2512-BF16",
+ "local_snapshot": "ef287ce8b4b5f858eaf679e9d6402265beb8624f",
+ "n_tokens": 512,
+ "topk": 20,
+ "weights_sha256": {
+  "consolidated.safetensors": "722430146632596c6c41137b2e582095ed01a50342932b035cb8662f7855a340",
+  "model-00001-of-00002.safetensors": "b3821ebc30884f66e3d26d339e161641f34b91ed916627011e7b08e5f1edd884",
+  "model-00002-of-00002.safetensors": "718d087fa591fd4356b7241f293c24219399d86f092d46cf36f765051498033a"
+ },
+ "torch": "2.11.0+cpu",
+ "transformers": "5.26.0",
+ "dtype": "f32"
+}

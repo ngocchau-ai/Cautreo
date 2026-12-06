@@ -38,3 +38,5 @@
 2026-12-06 | W2-9 | DONE partial: F16/Q8_0 avx2 12t ~84% of local membw; QG4 47%, QG3 33%, QG2 28% (compute-bound) [MEASURED local, noisy] | sonnet | crates/cautreo-kernels
 2026-12-06 | W2-8, W11-3 | DONE locally; pending first Actions run | sonnet | .github/workflows/ci.yml, release.yml
 2026-12-06 | W2-10 | DONE: QG4 1t +45%, QG2 1t +60% (12t numbers noisy, machine loaded) [MEASURED local]; detect() autoselects avx2/avx512 | sonnet | crates/cautreo-kernels
+2026-12-06 | W3-8 gate | HF parity Qwen3.5-0.8B BF16, 512 pos: top1 1.0, max |dlogprob| 2.6e-5 [MEASURED, Kaggle CPU] (Gated DeltaNet hypothesis confirmed) | sonnet | bench/results/2026-12-06_parity_qwen3.5-0.8b_512pos.json
+2026-12-06 | W8-2 | Ministral-3-3B reference vectors | opus | bench/vectors/ministral-3-3b
