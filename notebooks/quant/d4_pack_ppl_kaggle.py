@@ -4,7 +4,7 @@ Env:
   MODEL    HF repo id, e.g. ibm-granite/granite-4.2-3b
   NAME     short label used in file names, e.g. granite-4.2-3b
   TARGETS  space separated true-bpw targets, default "3.5 4.25"
-  [BRANCH=dev] [THREADS=4] [CTX=512] [MAX_TOKENS=32768] [GROUP=] [LO=] [HI=] [LLAMACPP=0]
+  [LINEAR_BPW=] [BRANCH=dev] [THREADS=4] [CTX=512] [MAX_TOKENS=32768] [GROUP=] [LO=] [HI=] [LLAMACPP=0]
 
 Steps: install rust, clone Cautreo (BRANCH), build release cautreo-cli + cautreo-quant,
 download MODEL and the wikitext-2-raw-v1 test split (one text file), then
@@ -83,7 +83,7 @@ def main():
         pack = pathlib.Path("/tmp") / f"{NAME}_{t}.gguf"
         report = WORK / f"{DATE}_pack_{NAME}_{t}.json"
         cmd = [quant, "pack", model_dir, str(pack), "--target-bpw", t, "--report", str(report)]
-        for flag, var in (("--group", "GROUP"), ("--lo", "LO"), ("--hi", "HI")):
+        for flag, var in (("--group", "GROUP"), ("--lo", "LO"), ("--hi", "HI"), ("--linear-bpw", "LINEAR_BPW")):
             if os.environ.get(var):
                 cmd += [flag, os.environ[var]]
         sh(cmd, cwd=src, env=env)
