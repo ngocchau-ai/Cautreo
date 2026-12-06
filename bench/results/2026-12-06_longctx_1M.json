@@ -1,5 +1,5 @@
-{"schema":1,"name":"longctx_1000000","date":"2026-12-06","commit":"baa7ab638b039791d96d7f10f50cc8d2a4302d05",
- "runner":{"os":"windows","cpu":"AMD64 Family 26 Model 96 Stepping 0, AuthenticAMD","features":[],"threads":12,"ram_gb":0},
+{"schema":1,"name":"longctx_1000000","date":"2026-12-06","commit":"65508cd50ed61406f732626ec976f249f11432a2",
+ "runner":{"kind":"local-dev","os":"windows","cpu":"AMD64 Family 26 Model 96 Stepping 0, AuthenticAMD","features":[],"threads":12,"ram_gb":0},
  "model":{"id":"none","weights_sha256":"","dtype":"","true_bpw":0.0},
- "metrics":{"peak_rss_gb":0.014166,"rss_source":"store_proxy","memory_proxy_bytes":14166188,"recall":1.000000,"overflow_count":0,"tokens":1000000,"facts":200,"questions":200,"recalled":200,"chunks":8929,"max_ctx":1024,"compose_calls":300,"eviction_events":698,"elapsed_s":0.463},
+ "metrics":{"peak_rss_gb":0.015056,"rss_source":"store_proxy","vm_hwm_kb":null,"memory_proxy_bytes":15055518,"recall":1.000000,"single_hop_recall":1.000000,"single_hop_questions":200,"single_hop_recalled":200,"multi_hop_recall":1.000000,"multi_hop_questions":100,"multi_hop_recalled":100,"overflow_count":0,"tokens":1000000,"facts":200,"hop_pairs":100,"chunks":8929,"max_ctx":1024,"compose_calls":398,"eviction_events":5478,"summaries_on":true,"summary_nodes":1278,"summary_levels":5,"summary_write_events":1278,"summary_tokens_in_ctx":24735,"elapsed_s":1.920},
  "command":"cargo run --release -p cautreo-memory --example longctx -- --tokens 1000000 --seed 1 --out bench/results/2026-12-06_longctx_1M.json","label":"MEASURED"}
