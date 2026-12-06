@@ -1153,4 +1153,133 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(g.tensor_f32("a").unwrap(), vec![1.0]);
     }
+
+    /// Tiny deterministic generator for synthetic block contents.
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    fn pack_scales(sc: &[u8; 8], mn: &[u8; 8]) -> [u8; 12] {
+        let mut q = [0u8; 12];
+        for j in 0..4 {
+            q[j] = sc[j] | ((sc[j + 4] >> 4) << 6);
+            q[j + 4] = mn[j] | ((mn[j + 4] >> 4) << 6);
+            q[j + 8] = (sc[j + 4] & 0xf) | ((mn[j + 4] & 0xf) << 4);
+        }
+        q
+    }
+
+    #[test]
+    fn dequant_q4_0() {
+        let mut blk = vec![0x00, 0x38]; // d = 0.5
+        let nib: Vec<u8> = (0..32).map(|i| (i * 5 % 16) as u8).collect();
+        blk.extend((0..16).map(|j| nib[j] | (nib[j + 16] << 4)));
+        let out = dequantize(GgmlType::Q4_0, &blk, 32).unwrap();
+        for i in 0..32 {
+            assert_eq!(out[i], (nib[i] as f32 - 8.0) * 0.5, "i={i}");
+        }
+    }
+
+    #[test]
+    fn dequant_q4_k_and_q5_k() {
+        let mut seed = 7u64;
+        let d = 1.5f32;
+        let dmin = 0.25f32;
+        for five in [false, true] {
+            let sc: [u8; 8] = std::array::from_fn(|_| (lcg(&mut seed) % 64) as u8);
+            let mn: [u8; 8] = std::array::from_fn(|_| (lcg(&mut seed) % 64) as u8);
+            let top = if five { 32 } else { 16 };
+            let v: Vec<u8> = (0..256).map(|_| (lcg(&mut seed) % top) as u8).collect();
+            let mut blk = Vec::new();
+            blk.extend(f32_to_f16(d).to_le_bytes());
+            blk.extend(f32_to_f16(dmin).to_le_bytes());
+            blk.extend(pack_scales(&sc, &mn));
+            if five {
+                let mut qh = [0u8; 32];
+                for (e, &x) in v.iter().enumerate() {
+                    if x >= 16 {
+                        qh[e % 32] |= 1 << (e / 32);
+                    }
+                }
+                blk.extend(qh);
+            }
+            for j in 0..4 {
+                for l in 0..32 {
+                    blk.push((v[64 * j + l] & 15) | ((v[64 * j + 32 + l] & 15) << 4));
+                }
+            }
+            let (ty, size) = if five {
+                (GgmlType::Q5K, 176)
+            } else {
+                (GgmlType::Q4K, 144)
+            };
+            assert_eq!(blk.len(), size);
+            let out = dequantize(ty, &blk, 256).unwrap();
+            for e in 0..256 {
+                let k = e / 32;
+                let want = d * sc[k] as f32 * v[e] as f32 - dmin * mn[k] as f32;
+                assert_eq!(out[e], want, "{ty:?} e={e}");
+            }
+        }
+    }
+
+    #[test]
+    fn dequant_q6_k() {
+        let mut seed = 99u64;
+        let v: Vec<u8> = (0..256).map(|_| (lcg(&mut seed) % 64) as u8).collect();
+        let sc: Vec<i8> = (0..16).map(|_| (lcg(&mut seed) % 41) as i8 - 20).collect();
+        let (mut ql, mut qh) = ([0u8; 128], [0u8; 64]);
+        for h in 0..2 {
+            for l in 0..32 {
+                let e = |g: usize| v[128 * h + l + 32 * g];
+                ql[64 * h + l] = (e(0) & 15) | ((e(2) & 15) << 4);
+                ql[64 * h + l + 32] = (e(1) & 15) | ((e(3) & 15) << 4);
+                qh[32 * h + l] =
+                    (e(0) >> 4) | ((e(1) >> 4) << 2) | ((e(2) >> 4) << 4) | ((e(3) >> 4) << 6);
+            }
+        }
+        let d = 0.125f32;
+        let mut blk = Vec::new();
+        blk.extend(ql);
+        blk.extend(qh);
+        blk.extend(sc.iter().map(|&x| x as u8));
+        blk.extend(f32_to_f16(d).to_le_bytes());
+        assert_eq!(blk.len(), 210);
+        let out = dequantize(GgmlType::Q6K, &blk, 256).unwrap();
+        for e in 0..256 {
+            let want = d * sc[e / 16] as f32 * (v[e] as i32 - 32) as f32;
+            assert_eq!(out[e], want, "e={e}");
+        }
+    }
+
+    #[test]
+    fn dequant_rejects_wrong_sizes_and_types() {
+        assert!(dequantize(GgmlType::Q6K, &[0; 209], 256).is_err());
+        assert!(dequantize(GgmlType::Q4K, &[0; 144], 255).is_err());
+        assert!(dequantize(GgmlType::Other(3), &[], 0).is_err());
+        assert!(dequantize(GgmlType::Qg { bits: 4, group: 32 }, &[0; 32], 32).is_err());
+    }
+
+    #[test]
+    fn kquant_tensor_in_file_transcodes_to_f16_and_f32() {
+        let mut blk = vec![0x00, 0x3c]; // Q4_0, d = 1.0
+        blk.extend([0x98u8; 16]); // lo nibble 8 -> 0.0, hi nibble 9 -> 1.0
+        let g = GgufFile::parse(raw_file(None, &[("k", vec![32], 2, blk)])).unwrap();
+        assert!(g.tensors().is_empty(), "k-quants are not in ModelSource");
+        assert_eq!(g.all_tensors()[0].ggml_type, GgmlType::Q4_0);
+        let f = g.tensor_f32("k").unwrap();
+        assert_eq!(f[..16], [0.0; 16]);
+        assert_eq!(f[16..], [1.0; 16]);
+        let h = g.transcode("k", DType::F16).unwrap();
+        assert_eq!(h.len(), 64);
+        assert_eq!(&h[..2], &[0, 0]);
+        assert_eq!(&h[32..34], &[0x00, 0x3c]);
+        let b = g.transcode("k", DType::F32).unwrap();
+        assert_eq!(&b[64..68], &1.0f32.to_le_bytes());
+        assert!(g.transcode("k", DType::Q8_0).is_err());
+        assert!(g.transcode("missing", DType::F32).is_err());
+    }
 }
