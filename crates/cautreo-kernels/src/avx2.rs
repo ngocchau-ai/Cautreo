@@ -197,6 +197,22 @@ unsafe fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     hsum(acc)
 }
 
+/// Reads the BITS bytes (8 packed codes) at `p` as a little-endian u32.
+///
+/// # Safety
+/// `p` must be valid for reading BITS bytes (BITS in {2,3,4}).
+#[inline(always)]
+pub(crate) unsafe fn read_codes<const BITS: usize>(p: *const u8) -> u32 {
+    // SAFETY: caller guarantees BITS readable bytes; unaligned reads; x86 is little-endian.
+    unsafe {
+        match BITS {
+            4 => (p as *const u32).read_unaligned(),
+            2 => (p as *const u16).read_unaligned() as u32,
+            _ => (p as *const u16).read_unaligned() as u32 | (*p.add(2) as u32) << 16,
+        }
+    }
+}
+
 /// QG row dot for `BITS` in {2,3,4}: blocks of `group` weights = f16 scale, f16 zero, then
 /// little-endian bit-packed codes (code i at bit i*BITS). w = s*q + z, so
 /// dot = s * sum(q*x) + z * sum(x) per block. `group` is a multiple of 32.
@@ -228,14 +244,7 @@ unsafe fn dot_qg<const BITS: usize>(row: &[u8], x: &[f32], group: usize) -> f32 
             let mut qa = [_mm256_setzero_ps(); 4];
             let mut xa = [_mm256_setzero_ps(); 4];
             for j in 0..group / 8 {
-                let word: u32 = match BITS {
-                    4 => (codes.add(4 * j) as *const u32).read_unaligned(),
-                    2 => (codes.add(2 * j) as *const u16).read_unaligned() as u32,
-                    _ => {
-                        let c = codes.add(3 * j);
-                        (c as *const u16).read_unaligned() as u32 | (*c.add(2) as u32) << 16
-                    }
-                };
+                let word = read_codes::<BITS>(codes.add(BITS * j));
                 let q = _mm256_and_si256(
                     _mm256_srlv_epi32(_mm256_set1_epi32(word as i32), shifts),
                     mask,

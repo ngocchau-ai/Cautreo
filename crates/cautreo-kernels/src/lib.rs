@@ -8,6 +8,8 @@ pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+#[cfg(target_arch = "x86_64")]
+pub mod avx512;
 
 #[cfg(test)]
 mod testkit;
@@ -30,8 +32,13 @@ pub trait Backend: Send + Sync {
 /// Picks the fastest backend this CPU supports (runtime feature detection).
 pub fn detect() -> Box<dyn Backend> {
     #[cfg(target_arch = "x86_64")]
-    if let Some(b) = avx2::Avx2::new() {
-        return Box::new(b);
+    {
+        if let Some(b) = avx512::Avx512::new() {
+            return Box::new(b);
+        }
+        if let Some(b) = avx2::Avx2::new() {
+            return Box::new(b);
+        }
     }
     Box::new(scalar::Scalar)
 }
