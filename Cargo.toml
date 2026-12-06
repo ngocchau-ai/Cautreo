@@ -10,6 +10,7 @@ members = [
     "crates/cautreo-quant",
     "crates/nps-core",
     "crates/cautreo-teach",
+    "crates/cautreo-learn",
     "crates/cautreo-cli",
 ]
 
