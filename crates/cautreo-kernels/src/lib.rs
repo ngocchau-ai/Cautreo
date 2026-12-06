@@ -51,6 +51,14 @@ pub fn detect() -> Box<dyn Backend> {
             }
             _ => {}
         }
+        if let (Some(b5), Some(b2)) = (avx512::Avx512::new(), avx2::Avx2::new()) {
+            // Both usable: a one-time micro-benchmark (cached) picks the faster one.
+            return if avx512_is_faster(&b5, &b2) {
+                Box::new(b5)
+            } else {
+                Box::new(b2)
+            };
+        }
         if let Some(b) = avx512::Avx512::new() {
             return Box::new(b);
         }
@@ -59,6 +67,66 @@ pub fn detect() -> Box<dyn Backend> {
         }
     }
     Box::new(scalar::Scalar)
+}
+
+/// One-time (cached, ~1-2 ms) comparison of AVX2 vs AVX-512 on a QG4 + F16 matvec that fits in
+/// L2, so the result reflects ALU throughput (the part that differs between the backends; on
+/// CPUs that run 512-bit ops as two 256-bit halves AVX2 wins). AVX-512 must win by > 5%.
+#[cfg(target_arch = "x86_64")]
+fn avx512_is_faster(b5: &dyn Backend, b2: &dyn Backend) -> bool {
+    use std::sync::OnceLock;
+    static CHOICE: OnceLock<bool> = OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        use std::time::Instant;
+        const ROWS: usize = 128;
+        const COLS: usize = 2048;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let qg4 = DType::QG { bits: 4, group: 32 };
+        let one = cautreo_tensor::f32_to_f16(0.05).to_le_bytes();
+        let mut qbytes = vec![0u8; qg4.bytes_for(COLS).unwrap_or(0) * ROWS];
+        for blk in qbytes.chunks_exact_mut(qg4.block_bytes()) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+            for c in &mut blk[4..] {
+                *c = next() as u8;
+            }
+        }
+        let mut fbytes = Vec::with_capacity(ROWS * COLS * 2);
+        for _ in 0..ROWS * COLS {
+            let v = ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+            fbytes.extend_from_slice(&cautreo_tensor::f32_to_f16(v).to_le_bytes());
+        }
+        let (Ok(wq), Ok(wf)) = (
+            WeightView::new(qg4, ROWS, COLS, &qbytes),
+            WeightView::new(DType::F16, ROWS, COLS, &fbytes),
+        ) else {
+            return false;
+        };
+        let x: Vec<f32> = (0..COLS).map(|i| (i % 13) as f32 * 0.1 - 0.6).collect();
+        let mut y = vec![0f32; ROWS];
+        let mut time = |b: &dyn Backend| -> f64 {
+            let mut best = f64::MAX;
+            for rep in 0..4 {
+                let t = Instant::now();
+                b.matvec(&wq, &x, &mut y);
+                b.matvec(&wf, &x, &mut y);
+                // First repetition is warm-up (page faults, scratch allocation).
+                if rep > 0 {
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+            }
+            best
+        };
+        let (t2, t5) = (time(b2), time(b5));
+        std::hint::black_box(&y);
+        t5 < t2 * 0.95
+    })
 }
 
 /// Dequantise one row to f32 (reference path, used by tests and the scalar backend).
@@ -124,4 +192,19 @@ pub fn max_err(a: &[f32], b: &[f32]) -> (f32, f32) {
         rel = rel.max(d / y.abs().max(1e-6));
     }
     (abs, rel)
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::*;
+
+    #[test]
+    fn detect_picks_a_working_backend_and_is_stable() {
+        let a = detect();
+        let b = detect();
+        assert!(["scalar", "avx2", "avx512"].contains(&a.name()));
+        // The micro-benchmark result is cached, so repeated calls agree.
+        assert_eq!(a.name(), b.name());
+        testkit::check_matvec(a.as_ref(), 41, 20).unwrap();
+    }
 }
