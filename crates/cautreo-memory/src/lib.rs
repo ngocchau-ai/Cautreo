@@ -3,3 +3,4 @@
 
 pub mod bm25;
 pub mod chunk;
+pub mod compose;
