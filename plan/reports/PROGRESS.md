@@ -41,3 +41,4 @@
 2026-12-06 | W3-8 gate | HF parity Qwen3.5-0.8B BF16, 512 pos: top1 1.0, max |dlogprob| 2.6e-5 [MEASURED, Kaggle CPU] (Gated DeltaNet hypothesis confirmed) | sonnet | bench/results/2026-12-06_parity_qwen3.5-0.8b_512pos.json
 2026-12-06 | W8-2 | Ministral-3-3B reference vectors | opus | bench/vectors/ministral-3-3b
 2026-12-06 | W12-1, W8-3 | DONE code (shard_pack selftest ok; llamacpp baseline script ready); cloud runs pending | sonnet | notebooks/big/shard_pack.py, notebooks/ref/llamacpp_baseline.sh
+2026-12-06 | W10-4, W10-5 | BLOCKED (dependency, see ws10.md); W12-2..4 open pending cloud runs | sonnet | plan/reports/FINAL.md
