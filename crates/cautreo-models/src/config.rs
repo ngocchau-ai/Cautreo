@@ -16,8 +16,8 @@ pub fn arch_from_name(name: &str) -> Arch {
     match name {
         "llama" => Arch::Llama,
         "qwen2" | "qwen2moe" => Arch::Qwen2,
-        "qwen3" | "qwen3moe" => Arch::Qwen3,
-        "mistral" | "mistral3" => Arch::Mistral,
+        "qwen3" | "qwen3moe" | "qwen35" => Arch::Qwen3,
+        "mistral" | "mistral3" | "ministral3" => Arch::Mistral,
         n if n.starts_with("gemma") => Arch::Gemma,
         "phi3" => Arch::Phi3,
         "granite" => Arch::Granite,

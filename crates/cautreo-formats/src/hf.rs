@@ -63,6 +63,8 @@ const SKIP_PREFIXES: &[&str] = &[
     "model.embed_vision.",
     "embed_audio.",
     "model.embed_audio.",
+    // multi-token-prediction head of Qwen3.5 (`mtp.fc`, `mtp.layers.N.*`, `mtp.norm`, ...): unused
+    "mtp.",
 ];
 
 /// HF -> GGUF tensor name table.
@@ -98,6 +100,12 @@ pub fn map_name(hf: &str) -> NameMap {
     if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
         return NameMap::Unmapped;
     }
+    // Gated DeltaNet tensors without a `.weight` suffix.
+    match tail {
+        "linear_attn.A_log" => return NameMap::Mapped(format!("blk.{idx}.ssm_a_log")),
+        "linear_attn.dt_bias" => return NameMap::Mapped(format!("blk.{idx}.ssm_dt.bias")),
+        _ => {}
+    }
     let (module, kind) = match tail.rsplit_once('.') {
         Some((m, k @ ("weight" | "bias"))) => (m, k),
         _ => return NameMap::Unmapped,
@@ -114,6 +122,13 @@ pub fn map_name(hf: &str) -> NameMap {
         "mlp.gate_proj" => "ffn_gate",
         "mlp.up_proj" => "ffn_up",
         "mlp.down_proj" => "ffn_down",
+        "linear_attn.in_proj_qkv" => "attn_qkv",
+        "linear_attn.in_proj_z" => "attn_gate",
+        "linear_attn.in_proj_a" => "ssm_alpha",
+        "linear_attn.in_proj_b" => "ssm_beta",
+        "linear_attn.conv1d" => "ssm_conv1d",
+        "linear_attn.norm" => "ssm_norm",
+        "linear_attn.out_proj" => "ssm_out",
         _ => return NameMap::Unmapped,
     };
     NameMap::Mapped(format!("blk.{idx}.{base}.{kind}"))
@@ -241,10 +256,17 @@ impl HfDir {
                 if !seen.insert(name.clone()) {
                     return Err(bad(format!("duplicate tensor name {name}")));
                 }
+                // depthwise conv weight `[channels, 1, kernel]` -> `[channels, kernel]`
+                let mut shape = t.shape.clone();
+                if name.ends_with(".ssm_conv1d.weight") {
+                    if let [c, 1, k] = shape[..] {
+                        shape = vec![c, k];
+                    }
+                }
                 infos.push(TensorInfo {
                     name,
                     dtype: t.dtype,
-                    shape: t.shape.clone(),
+                    shape,
                     offset: s.base + t.offset,
                     len: t.len,
                 });
@@ -415,6 +437,10 @@ fn config_meta(cfg: &Value) -> Result<Vec<(String, MetaValue)>> {
             }
         }
     }
+    let head_dim = int("head_dim").unwrap_or(hidden / heads);
+    for (key, v) in rope_and_variant_meta(&get, &arch, head_dim, model_type)? {
+        put(key, v);
+    }
     if let Some(w) = int("sliding_window") {
         put(k("attention.sliding_window"), MetaValue::Int(w));
     }
@@ -439,6 +465,118 @@ fn config_meta(cfg: &Value) -> Result<Vec<(String, MetaValue)>> {
     }
     if let Some(e) = tok_id("eos_token_id") {
         put("tokenizer.ggml.eos_token_id".into(), MetaValue::Int(e));
+    }
+    Ok(m)
+}
+
+/// Rope scaling / partial rotary / output gate / norm offset / linear-attention dims.
+/// Keys are documented in `cautreo-models` (`rope.rs`, `layers.rs`).
+fn rope_and_variant_meta<'a>(
+    get: &dyn Fn(&str) -> Option<&'a Value>,
+    arch: &str,
+    head_dim: i64,
+    model_type: &str,
+) -> Result<Vec<(String, MetaValue)>> {
+    let k = |s: &str| format!("{arch}.{s}");
+    let mut m = Vec::new();
+    let rp = get("rope_parameters")
+        .or_else(|| get("rope_scaling"))
+        .filter(|v| v.is_object());
+    let rf = |name: &str| rp.and_then(|r| r.get(name)).and_then(Value::as_f64);
+    let rtype = rp
+        .and_then(|r| r.get("rope_type").or_else(|| r.get("type")))
+        .and_then(Value::as_str);
+    // partial rotary: top level (older) or inside rope_parameters (v5)
+    let prf = get("partial_rotary_factor")
+        .and_then(Value::as_f64)
+        .or_else(|| rf("partial_rotary_factor"));
+    if let Some(f) = prf.filter(|f| *f > 0.0 && *f < 1.0) {
+        let rot = (head_dim as f64 * f) as i64;
+        if rot < 2 || rot % 2 != 0 {
+            return Err(bad(format!(
+                "config.json: partial_rotary_factor {f} gives odd/empty rotary dim {rot}"
+            )));
+        }
+        m.push((k("rope.dimension_count"), MetaValue::Int(rot)));
+    }
+    if let Some(sec) = rp
+        .and_then(|r| r.get("mrope_section"))
+        .and_then(Value::as_array)
+    {
+        let ints = sec
+            .iter()
+            .map(|v| v.as_i64().map(MetaValue::Int))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("config.json: mrope_section must be integers"))?;
+        m.push((k("rope.mrope_section"), MetaValue::Array(ints)));
+    }
+    if rtype == Some("yarn") {
+        let need = |n: &str| {
+            rf(n).ok_or_else(|| bad(format!("config.json: yarn rope_parameters.{n} missing")))
+        };
+        m.push((k("rope.scaling.type"), MetaValue::Str("yarn".into())));
+        m.push((k("rope.scaling.factor"), MetaValue::Float(need("factor")?)));
+        let orig = rf("original_max_position_embeddings")
+            .or_else(|| get("max_position_embeddings").and_then(Value::as_f64))
+            .ok_or_else(|| bad("config.json: yarn needs original_max_position_embeddings"))?;
+        m.push((
+            k("rope.scaling.original_context_length"),
+            MetaValue::Float(orig),
+        ));
+        for (src, key) in [
+            ("beta_fast", "yarn_beta_fast"),
+            ("beta_slow", "yarn_beta_slow"),
+            ("mscale", "yarn_mscale"),
+            ("mscale_all_dim", "yarn_mscale_all_dim"),
+            ("attention_factor", "yarn_attention_factor"),
+        ] {
+            if let Some(v) = rf(src) {
+                m.push((k(&format!("rope.scaling.{key}")), MetaValue::Float(v)));
+            }
+        }
+        if let Some(t) = rp.and_then(|r| r.get("truncate")).and_then(Value::as_bool) {
+            m.push((k("rope.scaling.yarn_truncate"), MetaValue::Bool(t)));
+        }
+    }
+    if let Some(b) = rf("llama_4_scaling_beta") {
+        m.push((k("rope.llama4_scaling_beta"), MetaValue::Float(b)));
+        // llama-4 scaling divides by original_max_position_embeddings even without yarn
+        if rtype != Some("yarn") {
+            let orig = rf("original_max_position_embeddings").ok_or_else(|| {
+                bad("config.json: llama_4_scaling_beta needs original_max_position_embeddings")
+            })?;
+            m.push((
+                k("rope.scaling.original_context_length"),
+                MetaValue::Float(orig),
+            ));
+        }
+    }
+    if get("attn_output_gate").and_then(Value::as_bool) == Some(true) {
+        m.push((k("attention.output_gate"), MetaValue::Bool(true)));
+    }
+    // Qwen3-Next / Qwen3.5 zero-centred RMSNorm: (1 + w) * x_normed
+    if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "qwen3_next") {
+        m.push(("cautreo.norm_weight_offset".into(), MetaValue::Float(1.0)));
+    }
+    // Gated DeltaNet dims
+    if let Some(ck) = get("linear_conv_kernel_dim").and_then(Value::as_i64) {
+        let gi = |n: &str| {
+            get(n)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| bad(format!("config.json: missing integer {n}")))
+        };
+        let (nk, nv) = (gi("linear_num_key_heads")?, gi("linear_num_value_heads")?);
+        let (dk, dv) = (gi("linear_key_head_dim")?, gi("linear_value_head_dim")?);
+        m.push((k("ssm.conv_kernel"), MetaValue::Int(ck)));
+        m.push((k("ssm.state_size"), MetaValue::Int(dk)));
+        m.push((k("ssm.group_count"), MetaValue::Int(nk)));
+        m.push((k("ssm.time_step_rank"), MetaValue::Int(nv)));
+        m.push((k("ssm.inner_size"), MetaValue::Int(nv * dv)));
+    }
+    if get("layer_types").is_none() {
+        if let Some(n) = get("full_attention_interval").and_then(Value::as_i64) {
+            m.push((k("full_attention_interval"), MetaValue::Int(n)));
+        }
     }
     Ok(m)
 }
@@ -880,5 +1018,49 @@ mod tests {
         j["model"]["merges"] = json!(["a zz"]);
         assert!(bpe_from_tokenizer_json(&j).is_err());
         assert!(bpe_from_tokenizer_json(&json!({})).is_err());
+    }
+
+    #[test]
+    fn qwen35_and_ministral3_names() {
+        let m = |n: &str| match map_name(n) {
+            NameMap::Mapped(x) => x,
+            o => panic!("{n}: {o:?}"),
+        };
+        let q = "model.language_model.layers.7.";
+        for (hf, want) in [
+            ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight"),
+            ("linear_attn.in_proj_z.weight", "attn_gate.weight"),
+            ("linear_attn.in_proj_a.weight", "ssm_alpha.weight"),
+            ("linear_attn.in_proj_b.weight", "ssm_beta.weight"),
+            ("linear_attn.conv1d.weight", "ssm_conv1d.weight"),
+            ("linear_attn.A_log", "ssm_a_log"),
+            ("linear_attn.dt_bias", "ssm_dt.bias"),
+            ("linear_attn.norm.weight", "ssm_norm.weight"),
+            ("linear_attn.out_proj.weight", "ssm_out.weight"),
+            ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+            ("post_attention_layernorm.weight", "ffn_norm.weight"),
+        ] {
+            assert_eq!(m(&format!("{q}{hf}")), format!("blk.7.{want}"), "{hf}");
+        }
+        assert_eq!(
+            m("model.language_model.embed_tokens.weight"),
+            "token_embd.weight"
+        );
+        assert_eq!(m("model.language_model.norm.weight"), "output_norm.weight");
+        assert_eq!(
+            m("language_model.model.layers.3.self_attn.o_proj.weight"),
+            "blk.3.attn_output.weight"
+        );
+        assert_eq!(m("language_model.model.norm.weight"), "output_norm.weight");
+        for skip in [
+            "mtp.fc.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "mtp.norm.weight",
+            "model.visual.blocks.0.attn.qkv.weight",
+            "vision_tower.transformer.layers.0.ffn_norm.weight",
+            "multi_modal_projector.patch_merger.merging_layer.weight",
+        ] {
+            assert_eq!(map_name(skip), NameMap::Skipped, "{skip}");
+        }
     }
 }

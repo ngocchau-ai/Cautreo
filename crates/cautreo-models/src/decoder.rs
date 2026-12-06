@@ -14,6 +14,7 @@ use crate::layers::{
     attend_window, linear_step, AttnKind, LayerPlan, LinearParams, LinearShape, LinearState,
 };
 use crate::moe::{moe_ffn, ExpertStore, MoeLayer};
+use crate::rope::{rope_heads_ext, RopeParams};
 use crate::{Model, ModelConfig, State};
 use cautreo_formats::{ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
@@ -37,6 +38,8 @@ struct FullAttn {
     bv: Option<Vec<f32>>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
+    /// `wq` has `2 * q_dim` rows, per head `[q (head_dim), gate (head_dim)]` (Qwen3.5 output gate).
+    out_gate: bool,
 }
 
 /// Gated DeltaNet weights (tensor names: see `layers` module docs).
@@ -103,6 +106,7 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
     src: S,
     cfg: ModelConfig,
     shape: AttnShape,
+    rope: RopeParams,
     scalars: Scalars,
     plan: LayerPlan,
     be: Box<dyn Backend>,
@@ -117,6 +121,26 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
 
 pub(crate) fn find<'a>(src: &'a dyn ModelSource, name: &str) -> Option<&'a TensorInfo> {
     src.tensors().iter().find(|t| t.name == name)
+}
+
+/// `cautreo.norm_weight_offset`: added to the stored weight of the model-level RMSNorms
+/// (input / post-attention / final / q / k). Qwen3-Next style zero-centred norms use 1.0
+/// (`(1 + w) * x_normed`). The linear-attention gated norm is NOT offset.
+fn norm_weight_offset(src: &dyn ModelSource) -> Result<f32, String> {
+    match src.meta("cautreo.norm_weight_offset") {
+        None => Ok(0.0),
+        Some(cautreo_formats::MetaValue::Float(v)) => Ok(*v as f32),
+        Some(cautreo_formats::MetaValue::Int(v)) => Ok(*v as f32),
+        Some(o) => Err(format!(
+            "`cautreo.norm_weight_offset` is not a number: {o:?}"
+        )),
+    }
+}
+
+fn add_offset(w: &mut [f32], off: f32) {
+    if off != 0.0 {
+        w.iter_mut().for_each(|v| *v += off);
+    }
 }
 
 fn load_vec(src: &dyn ModelSource, name: &str, n: usize) -> Result<Vec<f32>, String> {
@@ -172,7 +196,13 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
         } else {
             Some(load_mat(s, "output.weight", cfg.vocab, d)?)
         };
-        let out_norm = load_vec(s, "output_norm.weight", d)?;
+        let norm_off = norm_weight_offset(s)?;
+        let out_gate = matches!(
+            s.meta(&format!("{}.attention.output_gate", arch_name(s)?)),
+            Some(cautreo_formats::MetaValue::Bool(true))
+        );
+        let mut out_norm = load_vec(s, "output_norm.weight", d)?;
+        add_offset(&mut out_norm, norm_off);
         let opt = |name: &str, n: usize| -> Result<Option<Vec<f32>>, String> {
             if find(s, name).is_some() {
                 load_vec(s, name, n).map(Some)
@@ -196,27 +226,40 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                     out: load_mat(s, &p("ssm_out.weight"), d, vd)?,
                     params: LinearParams {
                         conv: load_vec(s, &p("ssm_conv1d.weight"), cd * sh.conv_kernel)?,
-                        ssm_a: load_vec(s, &p("ssm_a"), nv)?,
+                        ssm_a: if find(s, &p("ssm_a")).is_some() {
+                            load_vec(s, &p("ssm_a"), nv)?
+                        } else {
+                            // HF stores `A_log`; the recurrence wants `-exp(A_log)`.
+                            let mut a = load_vec(s, &p("ssm_a_log"), nv)?;
+                            a.iter_mut().for_each(|v| *v = -v.exp());
+                            a
+                        },
                         dt_bias: load_vec(s, &p("ssm_dt.bias"), nv)?,
                         norm: load_vec(s, &p("ssm_norm.weight"), sh.d_v)?,
                     },
                 })
             } else {
+                let q_rows = if out_gate { 2 * q_dim } else { q_dim };
                 Attn::Full(FullAttn {
-                    wq: load_mat(s, &p("attn_q.weight"), q_dim, d)?,
+                    out_gate,
+                    wq: load_mat(s, &p("attn_q.weight"), q_rows, d)?,
                     wk: load_mat(s, &p("attn_k.weight"), kv_dim, d)?,
                     wv: load_mat(s, &p("attn_v.weight"), kv_dim, d)?,
                     wo: load_mat(s, &p("attn_output.weight"), d, q_dim)?,
-                    bq: opt(&p("attn_q.bias"), q_dim)?,
+                    bq: opt(&p("attn_q.bias"), q_rows)?,
                     bk: opt(&p("attn_k.bias"), kv_dim)?,
                     bv: opt(&p("attn_v.bias"), kv_dim)?,
                     q_norm: if cfg.qk_norm {
-                        Some(load_vec(s, &p("attn_q_norm.weight"), hd)?)
+                        let mut w = load_vec(s, &p("attn_q_norm.weight"), hd)?;
+                        add_offset(&mut w, norm_off);
+                        Some(w)
                     } else {
                         None
                     },
                     k_norm: if cfg.qk_norm {
-                        Some(load_vec(s, &p("attn_k_norm.weight"), hd)?)
+                        let mut w = load_vec(s, &p("attn_k_norm.weight"), hd)?;
+                        add_offset(&mut w, norm_off);
+                        Some(w)
                     } else {
                         None
                     },
@@ -232,11 +275,15 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                     down: load_mat(s, &p("ffn_down.weight"), d, cfg.ffn_dim)?,
                 },
             };
+            let mut attn_norm = load_vec(s, &p("attn_norm.weight"), d)?;
+            add_offset(&mut attn_norm, norm_off);
+            let mut ffn_norm = load_vec(s, &p("ffn_norm.weight"), d)?;
+            add_offset(&mut ffn_norm, norm_off);
             layers.push(Layer {
-                attn_norm: load_vec(s, &p("attn_norm.weight"), d)?,
+                attn_norm,
                 kind,
                 attn,
-                ffn_norm: load_vec(s, &p("ffn_norm.weight"), d)?,
+                ffn_norm,
                 ffn,
             });
         }
@@ -248,10 +295,12 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             rope_style: rope_style_from_source(s, &cfg.arch)?,
             scale: scalars.attn_scale,
         };
+        let rope = RopeParams::from_source(s, hd, cfg.rope_theta)?;
         Ok(Self {
             src,
             cfg,
             shape,
+            rope,
             scalars,
             plan,
             be,
@@ -353,6 +402,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             vec![0f32; kv_dim],
             vec![0f32; kv_dim],
         );
+        let (mut qraw, mut gate) = (Vec::<f32>::new(), vec![0f32; q_dim]);
         let lin_sh = self.plan.linear.unwrap_or(LinearShape {
             n_k_heads: 0,
             n_v_heads: 0,
@@ -374,10 +424,28 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 self.be.rmsnorm(xt, &l.attn_norm, c.norm_eps, &mut h);
                 match &l.attn {
                     Attn::Full(fa) => {
-                        self.mv(&fa.wq, &h, &mut q)?;
+                        if fa.out_gate {
+                            // wq rows per head: [q (hd), gate (hd)] (HF `chunk(2, dim=-1)`).
+                            let hd = c.head_dim;
+                            qraw.resize(2 * q_dim, 0.0);
+                            self.mv(&fa.wq, &h, &mut qraw)?;
+                            if let Some(b) = &fa.bq {
+                                qraw.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                            }
+                            for hh in 0..c.n_heads {
+                                q[hh * hd..(hh + 1) * hd]
+                                    .copy_from_slice(&qraw[2 * hh * hd..(2 * hh + 1) * hd]);
+                                gate[hh * hd..(hh + 1) * hd]
+                                    .copy_from_slice(&qraw[(2 * hh + 1) * hd..(2 * hh + 2) * hd]);
+                            }
+                        } else {
+                            self.mv(&fa.wq, &h, &mut q)?;
+                        }
                         self.mv(&fa.wk, &h, &mut k)?;
                         self.mv(&fa.wv, &h, &mut v)?;
-                        for (buf, bias) in [(&mut q, &fa.bq), (&mut k, &fa.bk), (&mut v, &fa.bv)] {
+                        // with the output gate the q bias was already added to the doubled projection
+                        let bq = if fa.out_gate { &None } else { &fa.bq };
+                        for (buf, bias) in [(&mut q, bq), (&mut k, &fa.bk), (&mut v, &fa.bv)] {
                             if let Some(b) = bias {
                                 buf.iter_mut().zip(b).for_each(|(a, b)| *a += b);
                             }
@@ -386,8 +454,33 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                             self.head_norm(&mut q, qn);
                             self.head_norm(&mut k, kn);
                         }
-                        rope_heads(self.be.as_ref(), &self.shape, &mut q, c.n_heads, pos);
-                        rope_heads(self.be.as_ref(), &self.shape, &mut k, c.n_kv_heads, pos);
+                        if self.rope.is_plain(c.head_dim) {
+                            rope_heads(self.be.as_ref(), &self.shape, &mut q, c.n_heads, pos);
+                            rope_heads(self.be.as_ref(), &self.shape, &mut k, c.n_kv_heads, pos);
+                        } else {
+                            let (st, th) = (self.shape.rope_style, self.shape.rope_theta);
+                            let hd = c.head_dim;
+                            rope_heads_ext(
+                                self.be.as_ref(),
+                                st,
+                                th,
+                                &self.rope,
+                                hd,
+                                &mut q,
+                                pos,
+                                true,
+                            );
+                            rope_heads_ext(
+                                self.be.as_ref(),
+                                st,
+                                th,
+                                &self.rope,
+                                hd,
+                                &mut k,
+                                pos,
+                                false,
+                            );
+                        }
                         cache.k[li].extend_from_slice(&k);
                         cache.v[li].extend_from_slice(&v);
                         match l.kind {
@@ -410,6 +503,13 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                                 pos + 1,
                                 &mut ctx[..q_dim],
                             ),
+                        }
+                        if fa.out_gate {
+                            // attention output * sigmoid(gate) before o_proj
+                            ctx[..q_dim]
+                                .iter_mut()
+                                .zip(&gate)
+                                .for_each(|(a, g)| *a *= 1.0 / (1.0 + (-g).exp()));
                         }
                         self.mv(&fa.wo, &ctx[..q_dim], &mut o)?;
                     }
@@ -1085,6 +1185,252 @@ mod tests {
         .iter()
         .map(|v| (*v / log_s) as f32)
         .collect()
+    }
+
+    /// Naive f64 1-layer full-attention reference with the W3-8 variants: output gate, zero-centred
+    /// norms (`off`), partial rotary (`rot`), explicit inverse-frequency table + cos/sin factor,
+    /// llama-4 query scale. Qwen3-style q/k head norms are always on (arch "qwen3").
+    struct Variant {
+        gate: bool,
+        off: f64,
+        rot: usize,
+        inv: Option<Vec<f64>>,
+        fac: f64,
+        llama4: Option<(f64, usize)>,
+    }
+
+    fn naive_variant(src: &SynthModel, spec: &SynthSpec, v: &Variant) -> Vec<f32> {
+        let t = |n: &str| src.tensor_f32(n);
+        let (d, hd, nh, nkv) = (spec.d_model, spec.head_dim, spec.n_heads, spec.n_kv_heads);
+        let mv = |w: &[f32], rows: usize, x: &[f64]| -> Vec<f64> {
+            (0..rows)
+                .map(|r| (0..x.len()).map(|c| w[r * x.len() + c] as f64 * x[c]).sum())
+                .collect()
+        };
+        let rms = |x: &[f64], w: &[f32]| -> Vec<f64> {
+            let r = 1.0 / (x.iter().map(|a| a * a).sum::<f64>() / x.len() as f64 + 1e-5).sqrt();
+            x.iter()
+                .zip(w)
+                .map(|(a, w)| a * r * (*w as f64 + v.off))
+                .collect()
+        };
+        let inv: Vec<f64> = v.inv.clone().unwrap_or_else(|| {
+            (0..v.rot / 2)
+                .map(|i| 10000f64.powf(-2.0 * i as f64 / v.rot as f64))
+                .collect()
+        });
+        let rot = |x: &[f64], pos: usize| -> Vec<f64> {
+            let mut r = x.to_vec();
+            for h in 0..x.len() / hd {
+                for (i, f) in inv.iter().enumerate() {
+                    let (sn, cs) = (pos as f64 * f).sin_cos();
+                    let (a, b) = (x[h * hd + i], x[h * hd + i + v.rot / 2]);
+                    r[h * hd + i] = (a * cs - b * sn) * v.fac;
+                    r[h * hd + i + v.rot / 2] = (a * sn + b * cs) * v.fac;
+                }
+            }
+            r
+        };
+        let (emb, qn, kn) = (
+            t("token_embd.weight"),
+            t("blk.0.attn_q_norm.weight"),
+            t("blk.0.attn_k_norm.weight"),
+        );
+        let mut xs: Vec<Vec<f64>> = PROMPT
+            .iter()
+            .map(|tok| {
+                let o = *tok as usize * d;
+                emb[o..o + d].iter().map(|a| *a as f64).collect()
+            })
+            .collect();
+        let (mut qs, mut ks, mut vs, mut gs) = (vec![], vec![], vec![], vec![]);
+        for (pos, x) in xs.iter().enumerate() {
+            let h = rms(x, &t("blk.0.attn_norm.weight"));
+            let qrows = if v.gate { 2 * nh * hd } else { nh * hd };
+            let qr = mv(&t("blk.0.attn_q.weight"), qrows, &h);
+            let (mut q, mut g) = (vec![], vec![]);
+            for hh in 0..nh {
+                let base = if v.gate { 2 * hh * hd } else { hh * hd };
+                q.extend(rms(&qr[base..base + hd], &qn));
+                if v.gate {
+                    g.extend_from_slice(&qr[base + hd..base + 2 * hd]);
+                }
+            }
+            let mut k = vec![];
+            let kr = mv(&t("blk.0.attn_k.weight"), nkv * hd, &h);
+            for hh in 0..nkv {
+                k.extend(rms(&kr[hh * hd..(hh + 1) * hd], &kn));
+            }
+            let mut q = rot(&q, pos);
+            if let Some((b, o)) = v.llama4 {
+                let s = 1.0 + b * (1.0 + (pos / o) as f64).ln();
+                q.iter_mut().for_each(|a| *a *= s);
+            }
+            qs.push(q);
+            ks.push(rot(&k, pos));
+            vs.push(mv(&t("blk.0.attn_v.weight"), nkv * hd, &h));
+            gs.push(g);
+        }
+        let sm = 1.0 / (hd as f64).sqrt();
+        let last = xs.len() - 1;
+        for pos in 0..xs.len() {
+            let mut ctx = vec![0f64; nh * hd];
+            for h in 0..nh {
+                let kvh = h * nkv / nh;
+                let lg: Vec<f64> = (0..=pos)
+                    .map(|p| {
+                        (0..hd)
+                            .map(|i| qs[pos][h * hd + i] * ks[p][kvh * hd + i])
+                            .sum::<f64>()
+                            * sm
+                    })
+                    .collect();
+                let m = lg.iter().cloned().fold(f64::MIN, f64::max);
+                let ex: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+                let z: f64 = ex.iter().sum();
+                for (p, e) in ex.iter().enumerate() {
+                    for i in 0..hd {
+                        ctx[h * hd + i] += e / z * vs[p][kvh * hd + i];
+                    }
+                }
+            }
+            if v.gate {
+                ctx.iter_mut()
+                    .zip(&gs[pos])
+                    .for_each(|(a, g)| *a /= 1.0 + (-g).exp());
+            }
+            let o = mv(&t("blk.0.attn_output.weight"), d, &ctx);
+            xs[pos].iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        }
+        let x = &mut xs[last];
+        let h = rms(x, &t("blk.0.ffn_norm.weight"));
+        let g = mv(&t("blk.0.ffn_gate.weight"), spec.ffn_dim, &h);
+        let u = mv(&t("blk.0.ffn_up.weight"), spec.ffn_dim, &h);
+        let act: Vec<f64> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        let f = mv(&t("blk.0.ffn_down.weight"), d, &act);
+        x.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+        mv(
+            &t("output.weight"),
+            spec.vocab,
+            &rms(x, &t("output_norm.weight")),
+        )
+        .iter()
+        .map(|a| *a as f32)
+        .collect()
+    }
+
+    #[test]
+    fn w3_8_variants_match_naive_reference() {
+        use cautreo_formats::MetaValue as M;
+        let mut spec = SynthSpec::tiny("qwen3");
+        spec.n_layers = 1;
+        // (name, gate, offset, rot_dim, yarn(factor, orig), llama4 beta)
+        type Case = (
+            &'static str,
+            bool,
+            f64,
+            usize,
+            Option<(f64, f64)>,
+            Option<f64>,
+        );
+        let cases: [Case; 7] = [
+            ("baseline", false, 0.0, 8, None, None),
+            ("gate", true, 0.0, 8, None, None),
+            ("offset", false, 1.0, 8, None, None),
+            ("partial", false, 0.0, 4, None, None),
+            ("yarn", false, 0.0, 8, Some((4.0, 4.0)), None),
+            ("llama4", false, 0.0, 8, None, Some(0.5)),
+            ("all", true, 1.0, 4, Some((8.0, 4.0)), Some(0.3)),
+        ];
+        let mut outs = Vec::new();
+        for (name, gate, off, rot, yarn, l4) in cases {
+            spec.output_gate = gate;
+            let mut src = SynthModel::build(&spec);
+            if off != 0.0 {
+                src.set_meta("cautreo.norm_weight_offset", M::Float(off));
+            }
+            src.set_meta("qwen3.rope.dimension_count", M::Int(rot as i64));
+            let (mut inv, mut fac) = (None, 1.0);
+            let mut orig = 4usize;
+            if let Some((factor, o)) = yarn {
+                orig = o as usize;
+                src.set_meta("qwen3.rope.scaling.type", M::Str("yarn".into()));
+                src.set_meta("qwen3.rope.scaling.factor", M::Float(factor));
+                src.set_meta("qwen3.rope.scaling.original_context_length", M::Float(o));
+                src.set_meta("qwen3.rope.scaling.yarn_mscale", M::Float(1.0));
+                src.set_meta("qwen3.rope.scaling.yarn_mscale_all_dim", M::Float(0.5));
+                fac = (0.1 * factor.ln() + 1.0) / (0.05 * factor.ln() + 1.0);
+                // definition-based table: extrapolate above beta_fast rotations, interpolate
+                // below beta_slow, linear in the dim index in between (floor/ceil, clamped).
+                let (r, th) = (rot as f64, 10000f64);
+                let pi2 = 2.0 * std::f64::consts::PI;
+                let idx = |b: f64| -(r / 2.0) * (b * pi2 / o).ln() / th.ln();
+                let lo = idx(32.0).floor().max(0.0);
+                let mut hi = idx(1.0).ceil().min(r - 1.0);
+                if lo == hi {
+                    hi += 0.001;
+                }
+                inv = Some(
+                    (0..rot / 2)
+                        .map(|i| {
+                            let e = th.powf(-2.0 * i as f64 / r);
+                            let t = ((i as f64 - lo) / (hi - lo)).clamp(0.0, 1.0);
+                            e / factor * t + e * (1.0 - t)
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(b) = l4 {
+                src.set_meta("qwen3.rope.llama4_scaling_beta", M::Float(b));
+                src.set_meta(
+                    "qwen3.rope.scaling.original_context_length",
+                    M::Float(orig as f64),
+                );
+            }
+            let v = Variant {
+                gate,
+                off,
+                rot,
+                inv,
+                fac,
+                llama4: l4.map(|b| (b, orig)),
+            };
+            let want = naive_variant(&src, &spec, &v);
+            let m = DecoderModel::load(src).unwrap();
+            let got = m.forward(&PROMPT, m.new_state().as_mut()).unwrap();
+            let err = rel_err(&got, &want);
+            assert!(err <= 1e-4, "{name}: rel err {err}");
+            // incremental decode agrees with recompute for every variant
+            incremental_matches_recompute(&m);
+            outs.push(got);
+        }
+        // every variant really changes the output (the reference is not vacuous)
+        for (i, o) in outs.iter().enumerate().skip(1) {
+            assert!(rel_err(o, &outs[0]) > 1e-3, "case {i} equals baseline");
+        }
+    }
+
+    #[test]
+    fn bad_rope_metadata_is_rejected() {
+        use cautreo_formats::MetaValue as M;
+        let spec = SynthSpec::tiny("qwen3");
+        let mut s = SynthModel::build(&spec);
+        s.set_meta("qwen3.rope.dimension_count", M::Int(3));
+        assert!(DecoderModel::load(s).is_err());
+        let mut s = SynthModel::build(&spec);
+        s.set_meta("qwen3.rope.scaling.type", M::Str("yarn".into()));
+        assert!(DecoderModel::load(s).is_err()); // no factor
+        let mut s = SynthModel::build(&spec);
+        let sec = |v: [i64; 3]| M::Array(v.iter().map(|i| M::Int(*i)).collect());
+        s.set_meta("qwen3.rope.mrope_section", sec([1, 1, 1]));
+        assert!(DecoderModel::load(s).is_err()); // 3*2 != 8
+        let mut s = SynthModel::build(&spec);
+        s.set_meta("qwen3.rope.mrope_section", sec([2, 1, 1]));
+        assert!(DecoderModel::load(s).is_ok());
     }
 
     #[test]
