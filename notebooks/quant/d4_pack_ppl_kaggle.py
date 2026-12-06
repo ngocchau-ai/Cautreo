@@ -51,7 +51,7 @@ def main():
     env = dict(os.environ, PATH=f"{CARGO}{os.pathsep}{os.environ['PATH']}")
     if not (CARGO / "cargo").exists():
         sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable", shell=True)
-    src = WORK / "Cautreo"
+    src = pathlib.Path("/tmp/Cautreo")
     if not src.exists():
         sh(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO, str(src)])
     sh(["cargo", "build", "--release", "-p", "cautreo-cli", "-p", "cautreo-quant"], cwd=src, env=env)
@@ -65,7 +65,7 @@ def main():
     model_dir = snapshot_download(MODEL, allow_patterns=["*.json", "*.safetensors", "*.txt"])
     text = WORK / "wiki.test.raw"
     if not text.exists():
-        d = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+        d = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
         text.write_text("".join(d["text"]), encoding="utf-8")
 
     results = []
@@ -80,7 +80,7 @@ def main():
 
     ppl(model_dir, "bf16")
     for t in TARGETS:
-        pack = WORK / f"{NAME}_{t}.gguf"
+        pack = pathlib.Path("/tmp") / f"{NAME}_{t}.gguf"
         report = WORK / f"{DATE}_pack_{NAME}_{t}.json"
         cmd = [quant, "pack", model_dir, str(pack), "--target-bpw", t, "--report", str(report)]
         for flag, var in (("--group", "GROUP"), ("--lo", "LO"), ("--hi", "HI")):

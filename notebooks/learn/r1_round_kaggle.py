@@ -14,7 +14,7 @@ import subprocess
 REPO = "https://github.com/ngocchau-ai/Cautreo"
 BRANCH = "dev"
 WORK = pathlib.Path("/kaggle/working")
-SRC = WORK / "Cautreo"
+SRC = pathlib.Path("/tmp/Cautreo")
 
 # Filled in by the owner before the run (no weights or traces are committed to git).
 TEACHER_GGUF = os.environ.get("TEACHER_GGUF", "/kaggle/input/teacher/model-f16.gguf")

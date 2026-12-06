@@ -13,7 +13,7 @@ python -c "from huggingface_hub import snapshot_download as s; print(s('$MODEL',
 python "$WORK/llama.cpp/convert_hf_to_gguf.py" "$WORK/hf" --outtype f16 --outfile "$WORK/f16.gguf"
 [[ -f "$WORK/wiki.test.raw" ]] || python - "$WORK" <<'PY'
 import sys; from datasets import load_dataset
-d = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+d = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
 open(sys.argv[1] + "/wiki.test.raw", "w").write("\n".join(d["text"]))
 PY
 CPU=$(lscpu | sed -n 's/^Model name:\s*//p'); FEAT=$(grep -o -w -E 'avx2|avx512f|avx512bw|avx512vnni|f16c|fma' /proc/cpuinfo | sort -u | python -c "import json,sys; print(json.dumps(sys.stdin.read().split()))")

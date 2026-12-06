@@ -25,7 +25,7 @@ def main():
     env = dict(os.environ, PATH=f"{CARGO}{os.pathsep}{os.environ['PATH']}")
     if not (CARGO / "cargo").exists():
         sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable", shell=True)
-    src = WORK / "Cautreo"
+    src = pathlib.Path("/tmp/Cautreo")
     if not src.exists():
         sh(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO, str(src)])
     sh(["cargo", "build", "--release", "-p", "cautreo-cli"], cwd=src, env=env)
