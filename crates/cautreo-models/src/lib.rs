@@ -58,6 +58,6 @@ pub mod layers;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 
-pub use config::{config_from_source, RopeStyle};
+pub use config::{config_from_source, RopeStyle, Scalars};
 pub use decoder::DecoderModel;
 pub use layers::{AttnKind, LayerPlan, LinearShape};

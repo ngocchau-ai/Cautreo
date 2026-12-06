@@ -10,6 +10,8 @@ pub struct AttnShape {
     pub head_dim: usize,
     pub rope_theta: f32,
     pub rope_style: RopeStyle,
+    /// Score multiplier; `None` = 1/sqrt(head_dim). Granite: `<arch>.attention.scale`.
+    pub scale: Option<f32>,
 }
 
 impl AttnShape {
@@ -18,6 +20,13 @@ impl AttnShape {
     }
     pub fn kv_dim(&self) -> usize {
         self.n_kv_heads * self.head_dim
+    }
+    /// Effective attention score scale.
+    pub fn score_scale(&self) -> f64 {
+        match self.scale {
+            Some(s) => s as f64,
+            None => 1.0 / (self.head_dim as f64).sqrt(),
+        }
     }
 }
 
@@ -58,7 +67,7 @@ pub fn attend(
 ) {
     let (hd, kvd) = (s.head_dim, s.kv_dim());
     let group = s.n_heads / s.n_kv_heads;
-    let scale = 1.0 / (hd as f64).sqrt();
+    let scale = s.score_scale();
     let mut scores = vec![0f32; n_ctx];
     for h in 0..s.n_heads {
         let kvh = h / group;
@@ -141,6 +150,7 @@ mod tests {
             head_dim: 16,
             rope_theta: 10000.0,
             rope_style: style,
+            scale: None,
         };
         let n = 9;
         let mut rng = SplitMix(42);
@@ -194,6 +204,7 @@ mod tests {
             head_dim: 4,
             rope_theta: 10000.0,
             rope_style: RopeStyle::NeoX,
+            scale: None,
         };
         let q = vec![0.3; 8];
         let k = vec![0.1, 0.2, 0.3, 0.4];
