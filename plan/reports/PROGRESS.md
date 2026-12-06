@@ -33,3 +33,4 @@
 2026-12-06 | D2 gate | HF parity granite-4.2-3b BF16, 128 pos: top1 1.0, max |dlogprob| 5.0e-5 [MEASURED, Kaggle CPU] | opus | bench/results/2026-12-06_parity_granite-4.2-3b_128pos.json
 2026-12-06 | W7-3 | DONE | sonnet | crates/cautreo-teach/src/record.rs, .docs sidecar
 2026-12-06 | W10-3 | DONE synthetic (G on H = 0.992, KL metric); real-model round pending | sonnet | crates/cautreo-learn/src/round.rs
+2026-12-06 | W4-5 | DONE code; real pack+PPL running on Kaggle | sonnet | notebooks/quant/d4_pack_ppl_kaggle.py
