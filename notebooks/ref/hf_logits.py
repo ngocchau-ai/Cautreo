@@ -42,7 +42,12 @@ def main():
     ids = tok(text, add_special_tokens=True)["input_ids"][: a.tokens]
     if len(ids) < a.tokens:
         sys.exit(f"text too short: {len(ids)} tokens")
-    model = AutoModelForCausalLM.from_pretrained(local, torch_dtype=torch.float32)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(local, torch_dtype=torch.float32)
+    except ValueError:
+        # multimodal wrappers (e.g. Mistral3ForConditionalGeneration): text-only input_ids still give LM logits
+        from transformers import AutoModelForImageTextToText
+        model = AutoModelForImageTextToText.from_pretrained(local, torch_dtype=torch.float32)
     model.eval()
     with torch.no_grad():
         logits = model(torch.tensor([ids])).logits[0].float()  # [T, V]
