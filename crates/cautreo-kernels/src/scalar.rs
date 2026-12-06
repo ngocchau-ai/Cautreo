@@ -125,7 +125,7 @@ mod tests {
         blk.extend_from_slice(&f32_to_f16(-1.0).to_le_bytes());
         blk.extend(std::iter::repeat(0b11_10_01_00u8).take(8));
         let mut out = [0f32; 32];
-        crate::dequant_row(DType::QG32 { bits: 2 }, &blk, &mut out);
+        crate::dequant_row(DType::QG { bits: 2, group: 32 }, &blk, &mut out);
         assert_eq!(&out[..4], &[-1.0, -0.5, 0.0, 0.5]);
     }
 }

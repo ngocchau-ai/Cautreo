@@ -51,9 +51,12 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
                 }
             }
         }
-        DType::QG32 { bits } => {
+        DType::QG { bits, group } => {
             let bb = dtype.block_bytes();
-            for (blk, o) in row.chunks_exact(bb).zip(out.chunks_exact_mut(32)) {
+            for (blk, o) in row
+                .chunks_exact(bb)
+                .zip(out.chunks_exact_mut(group as usize))
+            {
                 let s = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 let z = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
                 let codes = &blk[4..];

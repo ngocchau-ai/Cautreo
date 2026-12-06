@@ -5,7 +5,9 @@ Coordinator and reviewer: Fable (WS0). Owner: Anh Vĩ, 91sLab.
 ## Hard rules
 1. Work only inside your work stream's crates (see `docs/briefs/`). Shared contracts
    (`pub trait`, `pub struct` marked CONTRACT) change only through a `contract:` PR reviewed by WS0.
-2. Branch `ws<N>/<topic>`; small commits; never push to `main` directly.
+2. Branch `ws<N>/<topic>`; small commits. Agents push to their branch and open a PR into `dev`.
+   `dev` merges automatically when CI is green AND the PR touches only that work stream's paths.
+   `main` moves only when WS0 (Fable) reviews a `dev` batch (at least daily) or a `contract:` PR.
 3. Every change passes `tools/gate.sh` (fmt, clippy -D warnings, tests) before commit.
 4. Every number in docs or PR text carries an evidence label: [MEASURED] with a JSON under
    `bench/results/`, [IMPLEMENTED] (tests pass, no end-to-end number), [DESIGN], [HYPOTHESIS].
@@ -16,6 +18,16 @@ Coordinator and reviewer: Fable (WS0). Owner: Anh Vĩ, 91sLab.
    contracts. Never bring Vivy core, audit keys or hidden eval sets.
 8. Downloads on Anh Vĩ's workstation, pushes to public remotes and deletions need his approval.
 9. New dependencies need WS0 approval (licence must be Apache-2.0/MIT/BSD compatible).
+
+## Independence (why work streams do not wait for each other)
+Only WS1 -> WS3 -> bench is a chain. WS2 tests against scalar; WS4, WS5, WS6, WS7 are pure
+crates with synthetic-data tests and start on day 1. Integration happens on D5-D6.
+
+## Cut order if the week slips (drop from the bottom)
+MUST: GGUF + safetensors load, generic decoder, AVX2, 3 model families, mixed-bit pack with a
+measured PPL, context guard, heat pager on one MoE, ledger, trace recorder.
+STRETCH: AVX-512, 5+ families, 0.8x llama.cpp speed, HF Space demo.
+RESEARCH (not in v0.1): teacher learning, dense->MoE, deep expert splitting.
 
 ## Never stop silently
 Agents run under `tools/agent_loop.sh`. A task ends only as DONE (gate green, pushed) or BLOCKED

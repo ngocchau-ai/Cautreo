@@ -9,9 +9,11 @@ pub enum DType {
     BF16,
     /// 32 int8 values + one f16 scale per block (GGUF Q8_0 compatible layout).
     Q8_0,
-    /// Cautreo group-32 k-bit blocks: packed codes + f16 scale + f16 zero.
-    QG32 {
+    /// Cautreo k-bit blocks of `group` weights: f16 scale + f16 zero + packed codes.
+    /// `group` is 32, 64 or 128; bigger groups cost less overhead (32 bits per group).
+    QG {
         bits: u8,
+        group: u8,
     },
 }
 
@@ -20,7 +22,8 @@ impl DType {
     pub const fn block_elems(self) -> usize {
         match self {
             DType::F32 | DType::F16 | DType::BF16 => 1,
-            DType::Q8_0 | DType::QG32 { .. } => 32,
+            DType::Q8_0 => 32,
+            DType::QG { group, .. } => group as usize,
         }
     }
 
@@ -30,7 +33,7 @@ impl DType {
             DType::F32 => 4,
             DType::F16 | DType::BF16 => 2,
             DType::Q8_0 => 2 + 32,
-            DType::QG32 { bits } => 4 + (32 * bits as usize) / 8,
+            DType::QG { bits, group } => 4 + (group as usize * bits as usize) / 8,
         }
     }
 
@@ -170,8 +173,23 @@ mod tests {
     #[test]
     fn bpw() {
         assert_eq!(DType::Q8_0.bits_per_weight(), 8.5);
-        assert_eq!(DType::QG32 { bits: 4 }.bits_per_weight(), 5.0);
-        assert_eq!(DType::QG32 { bits: 2 }.bits_per_weight(), 3.0);
+        assert_eq!(DType::QG { bits: 4, group: 32 }.bits_per_weight(), 5.0);
+        assert_eq!(
+            DType::QG {
+                bits: 4,
+                group: 128
+            }
+            .bits_per_weight(),
+            4.25
+        );
+        assert_eq!(
+            DType::QG {
+                bits: 2,
+                group: 128
+            }
+            .bits_per_weight(),
+            2.25
+        );
     }
 
     #[test]
