@@ -54,8 +54,11 @@ pub trait Model: Send + Sync {
 pub mod attention;
 pub mod config;
 pub mod decoder;
+#[cfg(test)]
+mod hf_families;
 pub mod layers;
 pub mod moe;
+pub mod rope;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 

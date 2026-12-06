@@ -51,6 +51,8 @@ pub struct SynthSpec {
     /// HF-style `layer_types` ("full_attention" | "sliding_attention" | "linear_attention"),
     /// one per layer. Linear layers get Gated DeltaNet tensors ([`SYNTH_LINEAR`] dims).
     pub layer_types: Option<Vec<String>>,
+    /// Qwen3.5 attention output gate: `attn_q.weight` has `2 * q_dim` rows ([q, gate] per head).
+    pub output_gate: bool,
 }
 
 /// Linear-attention dims of synthetic hybrid models: (k heads, v heads, d_k, d_v, conv kernel).
@@ -76,6 +78,7 @@ impl SynthSpec {
             seed: 7,
             sliding_window: None,
             layer_types: None,
+            output_gate: false,
         }
     }
 }
@@ -212,7 +215,8 @@ impl SynthModel {
                 raws.push(vec1(p("ssm_norm.weight"), dv, 1.0, &mut rng));
                 raws.push(mat(p("ssm_out.weight"), spec.d_model, vd, &mut rng));
             } else {
-                raws.push(mat(p("attn_q.weight"), q_dim, spec.d_model, &mut rng));
+                let q_rows = if spec.output_gate { 2 * q_dim } else { q_dim };
+                raws.push(mat(p("attn_q.weight"), q_rows, spec.d_model, &mut rng));
                 raws.push(mat(p("attn_k.weight"), kv_dim, spec.d_model, &mut rng));
                 raws.push(mat(p("attn_v.weight"), kv_dim, spec.d_model, &mut rng));
                 raws.push(mat(p("attn_output.weight"), spec.d_model, q_dim, &mut rng));
@@ -312,6 +316,9 @@ impl SynthModel {
                 format!("{a}.expert_weights_norm"),
                 MetaValue::Bool(m.norm_topk_prob),
             );
+        }
+        if spec.output_gate {
+            meta.insert(format!("{a}.attention.output_gate"), MetaValue::Bool(true));
         }
         if let Some(w) = spec.sliding_window {
             meta.insert(format!("{a}.attention.sliding_window"), i(w));

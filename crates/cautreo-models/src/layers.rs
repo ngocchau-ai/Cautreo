@@ -48,7 +48,10 @@
 //! 6. Gated RMSNorm per head over d_v: `rmsnorm(o; norm_weight, eps = model norm_eps) * SiLU(z)`
 //!    (norm first, then gate). Then `ssm_out` projection.
 //!
-//! Not covered (documented gaps): Qwen3-Next output-gated / partial-rope full-attention layers, the
+//! HF Qwen3.5 stores `A_log` (`ssm_a_log`, decoder applies `-exp`) and separate `in_proj_qkv`/`in_proj_z`/
+//! `in_proj_a`/`in_proj_b`; the fused Qwen3-Next `in_proj_qkvz`/`in_proj_ba` layout is not mapped.
+//!
+//! Not covered (documented gaps): the
 //! MoE FFN of Qwen3-Next, the chunked (parallel) delta rule (the recurrent form is exact but O(T) serial).
 //!
 //! KV cache note: sliding layers keep the full K/V history and only mask by offset; a ring buffer
