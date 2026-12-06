@@ -17,3 +17,10 @@ pub struct TraceStep {
     pub token: u32,
     pub topk: Vec<(u32, f32)>,
 }
+
+mod format;
+
+pub use format::{
+    accept, crc32, read_trace, size_per_token, write_trace, TraceError, TraceReader, TraceWriter,
+    ALLOWED_LICENSES, MAGIC,
+};
