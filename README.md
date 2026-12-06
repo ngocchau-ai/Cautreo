@@ -1,0 +1,15 @@
+# Cautreo
+
+Rust inference engine for small machines, by **91sLab - Công ty TNHH 199X Ngọc Châu**. Apache-2.0.
+
+Status: **pre-alpha scaffold** (06/12/2026). Nothing below is measured yet unless a bench JSON in `bench/results/` says so.
+
+Goals
+1. Run common model formats (GGUF, safetensors) on common hardware. Windows + Linux x86-64 first.
+2. Mixed-precision compression to ~3.5 bits/weight; dense -> tiny MoE splitting (research).
+3. Deeper MoE splitting with expert link keys to cut RAM.
+4. Heat-based weight loading; NPS auditor core; context-overflow guard; neuron / zero-state freezing.
+5. Teacher traces from 8/16-bit runs, shareable, so compressed copies can improve.
+
+Build: `cargo test --workspace` (no external dependencies yet).
+Contributing and agent rules: `AGENTS.md`.

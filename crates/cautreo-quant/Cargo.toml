@@ -1,0 +1,16 @@
+[package]
+name = "cautreo-quant"
+description = "Mixed-precision (avg 3.5 bit) quantization tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cautreo-tensor = { path = "../cautreo-tensor" }
+cautreo-formats = { path = "../cautreo-formats" }

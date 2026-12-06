@@ -1,0 +1,52 @@
+//! Generic decoder. CONTRACT (WS0): `ModelConfig` + `Model`; WS3 owns implementations.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Arch {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Mistral,
+    Gemma,
+    Phi3,
+    Granite,
+    Olmo2,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeConfig {
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub expert_ffn_dim: usize,
+    pub n_shared_experts: usize,
+    pub norm_topk_prob: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelConfig {
+    pub arch: Arch,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub ffn_dim: usize,
+    pub vocab: usize,
+    pub max_ctx: usize,
+    pub rope_theta: f32,
+    pub norm_eps: f32,
+    pub tie_embeddings: bool,
+    /// Qwen3/OLMo2-style per-head q/k RMSNorm.
+    pub qk_norm: bool,
+    pub moe: Option<MoeConfig>,
+}
+
+/// Per-sequence mutable state (KV cache lives here).
+pub trait State: Send {}
+
+pub trait Model: Send + Sync {
+    fn config(&self) -> &ModelConfig;
+    fn new_state(&self) -> Box<dyn State>;
+    /// Runs `tokens` at positions continuing `state`; returns logits for the last token.
+    fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String>;
+}

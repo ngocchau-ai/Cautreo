@@ -1,0 +1,8 @@
+/target
+*.gguf
+*.safetensors
+/models
+/traces
+.env
+*.key
+.agent_last.log

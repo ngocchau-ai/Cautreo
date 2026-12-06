@@ -1,0 +1,15 @@
+[package]
+name = "cautreo-runtime"
+description = "Session, KV cache, sampler, context-overflow guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cautreo-models = { path = "../cautreo-models" }

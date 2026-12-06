@@ -1,0 +1,2 @@
+# One model id per line, tried in order; the loop moves on when a model's quota is exhausted.
+# Fill from the Model Studio console (Singapore). Do not put keys here.

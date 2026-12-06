@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cautreo-tensor",
+    "crates/cautreo-kernels",
+    "crates/cautreo-formats",
+    "crates/cautreo-models",
+    "crates/cautreo-runtime",
+    "crates/cautreo-pager",
+    "crates/cautreo-quant",
+    "crates/nps-core",
+    "crates/cautreo-teach",
+    "crates/cautreo-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["91sLab - Cong ty TNHH 199X Ngoc Chau"]
+repository = "https://github.com/91sLab/cautreo"
+rust-version = "1.80"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
