@@ -1,0 +1,40 @@
+{
+  "command": "cautreo ppl /root/.cache/huggingface/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 --text-file /kaggle/working/wiki.test.raw --tokenizer /root/.cache/huggingface/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 --ctx 512 --stride 512 --max-tokens 8192 --threads 4 --set wikitext-2-raw-v1-test --out /kaggle/working/2026-12-06_ppl_granite-4.2-3b_bf16.json",
+  "commit": "6450262",
+  "date": "2026-12-06",
+  "label": "MEASURED",
+  "metrics": {
+    "ctx": 512,
+    "eval_tok_s": 2.1635460283035433,
+    "nll_mean": 3.1359814036618974,
+    "ppl": {
+      "set": "wikitext-2-raw-v1-test",
+      "value": 23.01120804784322
+    },
+    "stride": 512,
+    "tokens_scored": 8176,
+    "tokens_total": 8192,
+    "windows": 16
+  },
+  "model": {
+    "dtype": "BF16",
+    "id": "4e9c275e232f10211ec88644d106a1f6a1b60e06",
+    "true_bpw": 16.0,
+    "weights_sha256": "9bcb9b1e31f6452add1a9c62ee24ab900e881a7dfb5d473149d9c578e628d668"
+  },
+  "name": "ppl_4e9c275e232f10211ec88644d106a1f6a1b60e06",
+  "runner": {
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "features": [
+      "sse4.2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c"
+    ],
+    "os": "linux",
+    "ram_gb": 31.3,
+    "threads": 4
+  },
+  "schema": 1
+}

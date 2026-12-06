@@ -1,0 +1,40 @@
+{
+  "command": "cautreo ppl /tmp/granite-4.2-3b_4.25.gguf --text-file /kaggle/working/wiki.test.raw --tokenizer /root/.cache/huggingface/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 --ctx 512 --stride 512 --max-tokens 8192 --threads 4 --set wikitext-2-raw-v1-test --out /kaggle/working/2026-12-06_ppl_granite-4.2-3b_qg4.25.json",
+  "commit": "6450262",
+  "date": "2026-12-06",
+  "label": "MEASURED",
+  "metrics": {
+    "ctx": 512,
+    "eval_tok_s": 1.4774288936754318,
+    "nll_mean": 4.162473917462895,
+    "ppl": {
+      "set": "wikitext-2-raw-v1-test",
+      "value": 64.23022648778819
+    },
+    "stride": 512,
+    "tokens_scored": 8176,
+    "tokens_total": 8192,
+    "windows": 16
+  },
+  "model": {
+    "dtype": "QG { bits: 3, group: 64 }+Q8_0+QG { bits: 4, group: 64 }+F32",
+    "id": "granite-4.2-3b_4.25",
+    "true_bpw": 4.249983037035223,
+    "weights_sha256": "ab52b1f644fb3569e88cb733b7f6aa35267d13efbf0ca1169e0225641208d4b2"
+  },
+  "name": "ppl_granite-4.2-3b_4.25",
+  "runner": {
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "features": [
+      "sse4.2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c"
+    ],
+    "os": "linux",
+    "ram_gb": 31.3,
+    "threads": 4
+  },
+  "schema": 1
+}

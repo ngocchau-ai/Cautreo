@@ -1,0 +1,5 @@
+{"schema":1,"name":"llamacpp_granite-4.2-3b_Q4_K_M","date":"2026-12-06","commit":"6450262",
+ "runner":{"os":"Linux 6.18.55+","cpu":"Intel(R) Xeon(R) CPU @ 2.20GHz","features":["avx2", "f16c", "fma"],"threads":4,"ram_gb":31.3,"kind":"cloud"},
+ "model":{"id":"ibm-granite/granite-4.2-3b","weights_sha256":"","dtype":"Q4_K_M","true_bpw":4.9053},
+ "metrics":{"tok_s":6.921678,"ppl":{"set":"wikitext-2-raw test, ctx 512, 64 chunks","value":17.7635}},
+ "command":"MODEL=ibm-granite/granite-4.2-3b THREADS=4 QUANTS=Q4_K_M notebooks/ref/llamacpp_baseline.sh","label":"MEASURED","reference":"llama.cpp"}
