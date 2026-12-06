@@ -146,6 +146,11 @@ impl SafetensorsFile {
         Self::parse(data)
     }
 
+    /// Length of the data region (bytes after the JSON header).
+    pub(crate) fn data_len(&self) -> u64 {
+        (self.data.len() - self.data_start) as u64
+    }
+
     pub fn find(&self, name: &str) -> Option<&TensorInfo> {
         self.infos.iter().find(|t| t.name == name)
     }

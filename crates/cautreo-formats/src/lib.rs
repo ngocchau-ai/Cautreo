@@ -4,6 +4,7 @@ use cautreo_tensor::DType;
 pub mod chat;
 pub mod error;
 pub mod gguf;
+pub mod hf;
 pub mod safetensors;
 pub mod spm;
 pub mod tokenizer;
