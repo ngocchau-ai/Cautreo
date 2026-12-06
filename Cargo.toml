@@ -14,6 +14,7 @@ members = [
     "crates/cautreo-cli",
     "crates/cautreo-memory",
     "crates/cautreo-server",
+    "apps/desktop",
 ]
 
 [workspace.package]

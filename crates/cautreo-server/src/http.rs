@@ -6,6 +6,8 @@ pub struct Request {
     pub method: String,
     /// Path without the query string.
     pub path: String,
+    /// Raw query string (after `?`, without fragment); empty when absent.
+    pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -91,10 +93,13 @@ pub fn read_request<R: Read>(
         }
         headers.push((k.to_string(), v.trim().to_string()));
     }
-    let path = target.split(['?', '#']).next().unwrap_or("").to_string();
+    let no_frag = target.split('#').next().unwrap_or("");
+    let (path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let mut req = Request {
         method: method.to_string(),
         path,
+        query,
         headers,
         body: Vec::new(),
     };
@@ -138,6 +143,7 @@ pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
@@ -195,6 +201,7 @@ mod tests {
     fn parses_get_and_post() {
         let r = rd(b"GET /health?x=1 HTTP/1.1\r\nHost: a\r\n\r\n", 1024, 1024).unwrap();
         assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/health"));
+        assert_eq!(r.query, "x=1");
         let r = rd(
             b"POST /x HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcdef",
             1024,

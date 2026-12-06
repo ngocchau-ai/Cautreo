@@ -556,3 +556,61 @@ fn concurrent_requests_agree() {
     };
     assert!(bodies.iter().all(|b| text(b) == text(&bodies[0])));
 }
+
+#[test]
+fn models_ledger_tail_and_admin_without_provider() {
+    let fx = start();
+    let r = get(&fx, "/v1/models");
+    assert_eq!(r.status, 200);
+    let j = Json::parse(&r.body).unwrap();
+    assert_eq!(j.get("active").and_then(Json::as_str), Some("synth-test"));
+    assert_eq!(
+        j.get("data").and_then(Json::as_arr).map(<[_]>::len),
+        Some(1)
+    );
+    // No UI configured and no provider: clean errors, not panics.
+    assert_eq!(get(&fx, "/").status, 404);
+    let body = r#"{"id":"x"}"#;
+    let req = format!(
+        "POST /admin/load HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    assert_eq!(raw(&fx, req.as_bytes()).status, 501);
+    // The MemorySink keeps events, so the tail shows the requests; `n` bounds it.
+    let chat = r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":1}"#;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{chat}",
+        chat.len()
+    );
+    for _ in 0..3 {
+        assert_eq!(raw(&fx, req.as_bytes()).status, 200);
+    }
+    let all = Json::parse(&get(&fx, "/ledger/tail?n=50").body).unwrap();
+    assert_eq!(
+        all.get("events").and_then(Json::as_arr).map(<[_]>::len),
+        Some(3)
+    );
+    let one = Json::parse(&get(&fx, "/ledger/tail?n=1").body).unwrap();
+    assert_eq!(
+        one.get("events").and_then(Json::as_arr).map(<[_]>::len),
+        Some(1)
+    );
+    assert_eq!(get(&fx, "/ledger/tail?n=oops").status, 200);
+}
+
+#[test]
+fn ring_sink_is_bounded() {
+    use cautreo_server::{EventSink, RingSink};
+    let ring = RingSink::new(3);
+    for i in 0..5 {
+        ring.record(nps_core::Event {
+            kind: "t",
+            model_sha256: String::new(),
+            verdict: Verdict::Allow,
+            detail: i.to_string(),
+        });
+    }
+    let t: Vec<String> = ring.tail(10).into_iter().map(|e| e.detail).collect();
+    assert_eq!(t, ["2", "3", "4"]);
+    assert_eq!(ring.tail(1)[0].detail, "4");
+}
