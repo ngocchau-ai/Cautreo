@@ -27,7 +27,8 @@ heat-based weight loading, context-overflow guard, neuron / zero-state freezing.
 ## Decisions already made by the owner
 - Timeline in days/weeks, many agents in parallel; coordinator reviews, does not build alone.
 - Windows + Linux x86-64 first; own kernels; other devices via community PRs.
-- Agent/model priority: Alibaba Model Studio models first, then Sonnet, then Hydro (Antigravity).
+- No vendor model APIs for building Cautreo (owner, 2026-12-06 16:12). Agents: Claude Code (Sonnet),
+  Antigravity (Hydro) and their sub-agents.
   ECC workflow for Claude Code agents. No agent stops until its queue is empty.
 - Heavy work on cloud runners (GitHub Actions, Kaggle, Colab, Hugging Face); model data and results
   on Google Drive, not on the workstation. Downloading open models <= 8B on cloud runners: approved.
@@ -35,7 +36,7 @@ heat-based weight loading, context-overflow guard, neuron / zero-state freezing.
 - Licence: MIT OR Apache-2.0 (owner chose to stay permissive, 2026-12-06), same family as the C11 `main` (MIT).
 
 ## Open items for the owner
-1. Repository secrets for agents on Actions (keys live in the owner's vault; never in git).
+1. Repository secret `HF_TOKEN` for model downloads on Actions (value from the owner's vault).
 2. Which ~3xB models (2 families) for goal E.
 
 ## Gates (short)

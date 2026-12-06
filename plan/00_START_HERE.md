@@ -22,7 +22,7 @@ Then write `plan/reports/FINAL.md`. You do not stop for confirmation between tas
 ## Parallelism
 Run independent work streams as parallel subagents (one subagent = one work stream = one branch).
 Chain that must stay serial: WS1 -> WS3 -> WS8 bench. Everything else is parallel from day 1.
-Routing: see `plan/05_AGENTS_AND_MODELS.md` (Alibaba models first, Sonnet for kernels and model
+Routing: see `plan/05_AGENTS_AND_MODELS.md` (no vendor model APIs; Sonnet for kernels and model
 code, Haiku-class for bulk/simple work).
 
 ## Hard limits (never cross; mark BLOCKED instead)
@@ -39,7 +39,7 @@ code, Haiku-class for bulk/simple work).
 ## When to stop and report to the owner (the only cases)
 1. A week-level gate in `plan/01_GOALS_AND_GATES.md` fails twice with different approaches.
 2. A hard limit above blocks the critical chain.
-3. Money would be spent (paid API beyond free quota, paid runners).
+3. Money would be spent (paid runners), or a task seems to need a vendor model API (not allowed).
 Write the question in `plan/reports/NEEDS_OWNER.md` and continue with other work streams.
 
 ## Files
