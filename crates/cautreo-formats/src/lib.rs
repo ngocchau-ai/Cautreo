@@ -1,6 +1,7 @@
 //! Model file formats. CONTRACT (WS0): `ModelSource` is shared; WS1 owns gguf/safetensors.
 use cautreo_tensor::DType;
 
+pub mod chat;
 pub mod error;
 pub mod gguf;
 pub mod safetensors;
