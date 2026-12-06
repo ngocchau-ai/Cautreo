@@ -2,9 +2,11 @@
 
 pub mod generate;
 pub mod sampler;
+pub mod session;
 
 pub use generate::generate;
 pub use sampler::{Sampler, SamplerConfig};
+pub use session::{ledger_sink, EventSink, LedgerSink, Session, SessionConfig, SessionError};
 
 /// What to do when a request would exceed the context window. Never silently truncate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

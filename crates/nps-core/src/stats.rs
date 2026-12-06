@@ -160,9 +160,146 @@ pub fn frozen_rows(
     })
 }
 
+/// One tensor handed to `weight_report` (a `ModelSource`-like view: name, dtype, raw bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct TensorBytes<'a> {
+    pub name: &'a str,
+    pub dtype: DType,
+    /// Row length in elements; `Some` enables the frozen-row count (rows = elements / cols).
+    pub cols: Option<usize>,
+    pub bytes: &'a [u8],
+}
+
+/// Per-tensor line of a `WeightReport`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorReport {
+    pub name: String,
+    pub dtype: String,
+    pub groups: usize,
+    pub zero_groups: usize,
+    /// Rows examined / frozen rows; 0 when `cols` was not given.
+    pub rows: usize,
+    pub frozen_rows: usize,
+}
+
+/// Summary over a whole model (measurement only).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WeightReport {
+    pub tensors: Vec<TensorReport>,
+    pub total_groups: usize,
+    pub total_zero_groups: usize,
+    pub total_rows: usize,
+    pub total_frozen_rows: usize,
+}
+
+fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl WeightReport {
+    /// Dependency-free JSON rendering (stable key order).
+    pub fn to_json(&self) -> String {
+        let mut o = String::from("{\"tensors\":[");
+        for (i, t) in self.tensors.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("{\"name\":");
+            json_str(&mut o, &t.name);
+            o.push_str(",\"dtype\":");
+            json_str(&mut o, &t.dtype);
+            o.push_str(&format!(
+                ",\"groups\":{},\"zero_groups\":{},\"rows\":{},\"frozen_rows\":{}}}",
+                t.groups, t.zero_groups, t.rows, t.frozen_rows
+            ));
+        }
+        o.push_str(&format!(
+            "],\"total_groups\":{},\"total_zero_groups\":{},\"total_rows\":{},\"total_frozen_rows\":{}}}",
+            self.total_groups, self.total_zero_groups, self.total_rows, self.total_frozen_rows
+        ));
+        o
+    }
+}
+
+/// Runs `zero_block_stats` (and `frozen_rows` where `cols` is known) over a tensor list.
+pub fn weight_report(
+    tensors: &[TensorBytes<'_>],
+    float_group: usize,
+    eps: f32,
+) -> Result<WeightReport, StatsError> {
+    let mut rep = WeightReport::default();
+    for t in tensors {
+        let z = zero_block_stats(t.dtype, t.bytes, float_group)?;
+        let (rows, frozen) = match t.cols {
+            Some(cols) if cols > 0 => {
+                let elems = t.bytes.len() / t.dtype.block_bytes() * t.dtype.block_elems();
+                let f = frozen_rows(t.dtype, elems / cols, cols, t.bytes, eps)?;
+                (f.rows, f.frozen_rows)
+            }
+            _ => (0, 0),
+        };
+        rep.total_groups += z.groups;
+        rep.total_zero_groups += z.zero_groups;
+        rep.total_rows += rows;
+        rep.total_frozen_rows += frozen;
+        rep.tensors.push(TensorReport {
+            name: t.name.to_string(),
+            dtype: format!("{:?}", t.dtype),
+            groups: z.groups,
+            zero_groups: z.zero_groups,
+            rows,
+            frozen_rows: frozen,
+        });
+    }
+    Ok(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_report_summarises_and_renders_json() {
+        let a: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let b: Vec<u8> = [0.0f32, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let r = weight_report(
+            &[
+                TensorBytes {
+                    name: "a\"x",
+                    dtype: DType::F32,
+                    cols: Some(4),
+                    bytes: &a,
+                },
+                TensorBytes {
+                    name: "b",
+                    dtype: DType::F32,
+                    cols: None,
+                    bytes: &b,
+                },
+            ],
+            2,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!((r.total_groups, r.total_zero_groups), (5, 4));
+        assert_eq!((r.total_rows, r.total_frozen_rows), (2, 1));
+        let j = r.to_json();
+        assert!(j.starts_with("{\"tensors\":[{\"name\":\"a\\\"x\",\"dtype\":\"F32\",\"groups\":4,"));
+        assert!(j.ends_with("\"total_frozen_rows\":1}"));
+    }
+
     use cautreo_tensor::f32_to_f16;
 
     fn f32_bytes(v: &[f32]) -> Vec<u8> {
