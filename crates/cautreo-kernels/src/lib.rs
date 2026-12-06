@@ -3,6 +3,7 @@
 
 use cautreo_tensor::{f16_to_f32, DType, WeightView};
 
+pub mod parallel;
 pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
