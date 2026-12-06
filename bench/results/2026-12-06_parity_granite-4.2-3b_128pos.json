@@ -1,0 +1,33 @@
+{
+  "command": "cautreo parity /root/.cache/huggingface/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 --vectors /kaggle/working/Cautreo/bench/vectors/granite-4.2-3b --threads 4 --out /kaggle/working/2026-12-06_parity_granite-4.2-3b.json --positions 128",
+  "commit": "738e54d",
+  "date": "2026-12-06",
+  "label": "MEASURED",
+  "metrics": {
+    "max_abs_logprob_diff": 0.00005049643072396748,
+    "positions": 128,
+    "top1_agree": 1.0,
+    "topk_overlap": 1.0
+  },
+  "model": {
+    "dtype": "BF16",
+    "id": "4e9c275e232f10211ec88644d106a1f6a1b60e06",
+    "true_bpw": 16.0,
+    "weights_sha256": "9bcb9b1e31f6452add1a9c62ee24ab900e881a7dfb5d473149d9c578e628d668"
+  },
+  "name": "parity_4e9c275e232f10211ec88644d106a1f6a1b60e06",
+  "runner": {
+    "cpu": "AMD EPYC 7B12",
+    "features": [
+      "sse4.2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c"
+    ],
+    "os": "linux",
+    "ram_gb": 31.3,
+    "threads": 4
+  },
+  "schema": 1
+}

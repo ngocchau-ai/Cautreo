@@ -26,3 +26,8 @@
 2026-12-06 | W3-7, W2-7 | DONE (real-model parity pending Kaggle run) | sonnet | crates/cautreo-cli run/parity/cpu
 2026-12-06 | W4-4 | DONE | sonnet | crates/cautreo-quant pack tool
 2026-12-06 | W9-5 | DONE local (5M: single 200/200, multi-hop 98/100, RSS proxy 75MB) | sonnet | bench/results/2026-12-06_longctx_5M.json
+2026-12-06 | W6-4 | DONE | sonnet | crates/cautreo-runtime/src/session.rs
+2026-12-06 | W8-1 | DONE (local membw read 50.2 GB/s, not published) | sonnet | cautreo bench/membw
+2026-12-06 | W11-2 | DONE (zero-dep local web UI) | sonnet | apps/desktop, docs/specs/DESKTOP_UI.md
+2026-12-06 | W5-3,W5-4 | DONE (pager on/off bit-identical, synthetic) | sonnet | crates/cautreo-models/src/moe.rs
+2026-12-06 | D2 gate | HF parity granite-4.2-3b BF16, 128 pos: top1 1.0, max |dlogprob| 5.0e-5 [MEASURED, Kaggle CPU] | opus | bench/results/2026-12-06_parity_granite-4.2-3b_128pos.json
