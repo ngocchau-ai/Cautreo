@@ -11,6 +11,7 @@ members = [
     "crates/nps-core",
     "crates/cautreo-teach",
     "crates/cautreo-cli",
+    "crates/cautreo-memory",
 ]
 
 [workspace.package]
