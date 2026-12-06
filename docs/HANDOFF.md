@@ -32,14 +32,11 @@ heat-based weight loading, context-overflow guard, neuron / zero-state freezing.
 - Heavy work on cloud runners (GitHub Actions, Kaggle, Colab, Hugging Face); model data and results
   on Google Drive, not on the workstation. Downloading open models <= 8B on cloud runners: approved.
 - Public from day one, labelled pre-alpha. Public name: 91sLab - Công ty TNHH 199X Ngọc Châu.
-- Licence: owner wants open NON-COMMERCIAL (use, modify, research, internal use by small
-  businesses; no commercialisation). Exact licence text still to be chosen; until then new code
-  must not be advertised as OSI open source. The two scaffold commits were published as Apache-2.0.
+- Licence: MIT OR Apache-2.0 (owner chose to stay permissive, 2026-12-06), same family as the C11 `main` (MIT).
 
 ## Open items for the owner
-1. Licence text (proposal: PolyForm Noncommercial 1.0.0 + small-business internal-use addendum).
-2. Repository secrets for agents on Actions (keys live in the owner's vault; never in git).
-3. Which ~3xB models (2 families) for goal E.
+1. Repository secrets for agents on Actions (keys live in the owner's vault; never in git).
+2. Which ~3xB models (2 families) for goal E.
 
 ## Gates (short)
 Parity vs Hugging Face logits (top-1 >= 99% on 512 tokens, float weights); SIMD equals scalar within

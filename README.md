@@ -1,6 +1,6 @@
 # Cautreo
 
-Rust inference engine for small machines, by **91sLab - Công ty TNHH 199X Ngọc Châu**. Apache-2.0.
+Rust inference engine for small machines, by **91sLab - Công ty TNHH 199X Ngọc Châu**. Licensed under MIT or Apache-2.0, at your option.
 
 Status: **pre-alpha scaffold** (06/12/2026). Nothing below is measured yet unless a bench JSON in `bench/results/` says so.
 

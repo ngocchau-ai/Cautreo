@@ -17,7 +17,7 @@ Coordinator and reviewer: Fable (WS0). Owner: Anh Vĩ, 91sLab.
 7. Nothing from the private Vivy repo is copied verbatim: read, then rewrite against these
    contracts. Never bring Vivy core, audit keys or hidden eval sets.
 8. Downloads on Anh Vĩ's workstation, pushes to public remotes and deletions need his approval.
-9. New dependencies need WS0 approval (licence must be Apache-2.0/MIT/BSD compatible).
+9. New dependencies need WS0 approval (licence must be MIT/Apache-2.0/BSD compatible).
 
 ## Independence (why work streams do not wait for each other)
 Only WS1 -> WS3 -> bench is a chain. WS2 tests against scalar; WS4, WS5, WS6, WS7 are pure
