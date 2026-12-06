@@ -1,0 +1,78 @@
+//! `cautreo-desktop [--model <gguf|dir>] [--models-dir <folder>] [--synth] [--port N] [--no-open]`
+use cautreo_desktop::{start, Options};
+use std::path::PathBuf;
+
+const USAGE: &str = "usage: cautreo-desktop [--model <file.gguf|hf_dir>] [--models-dir <folder>] [--synth] [--port N] [--no-open]\n\
+  --model       load this model at start\n\
+  --models-dir  folder scanned for *.gguf files and Hugging Face directories (picker)\n\
+  --synth       offer synthetic random-weight demo models\n\
+  --port        loopback port (default: random free port)\n\
+  --no-open     do not open the browser (CI, headless)";
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        open_browser: true,
+        ..Options::default()
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match a.as_str() {
+            "--model" => o.model = Some(PathBuf::from(val("--model")?)),
+            "--models-dir" => o.models_dir = Some(PathBuf::from(val("--models-dir")?)),
+            "--port" => {
+                o.port = val("--port")?
+                    .parse()
+                    .map_err(|_| "--port must be 0..65535".to_string())?
+            }
+            "--synth" => o.synth = true,
+            "--no-open" => o.open_browser = false,
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    Ok(o)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match parse(&args) {
+        Ok(o) => o,
+        Err(m) => {
+            if !m.is_empty() {
+                eprintln!("error: {m}");
+            }
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    match start(&opts) {
+        Ok(d) => {
+            eprintln!("cautreo-desktop: {}  (Ctrl-C to quit)", d.url);
+            loop {
+                std::thread::park();
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_flags() {
+        let o = parse(&a(&["--synth", "--no-open", "--port", "8123"])).unwrap();
+        assert!(o.synth && !o.open_browser && o.port == 8123);
+        assert!(parse(&a(&["--port"])).is_err());
+        assert!(parse(&a(&["--bogus"])).is_err());
+    }
+}

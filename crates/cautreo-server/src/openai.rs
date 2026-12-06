@@ -1,7 +1,7 @@
 //! Request routing, OpenAI request parsing, generation and response shapes.
 use crate::http::{self, ReadError, Request};
 use crate::json::Json;
-use crate::Inner;
+use crate::{Inner, LoadedModel};
 use cautreo_runtime::{plan_context, ContextDecision, OverflowPolicy, Sampler, SamplerConfig};
 use nps_core::{Event, Verdict};
 use std::io::{self, Write};
@@ -82,13 +82,14 @@ pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Res
     inner.metrics.requests.fetch_add(1, Ordering::Relaxed);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let cfg = inner.model.config();
+            let act = inner.active();
+            let cfg = act.model.config();
             json_response(
                 &mut stream,
                 200,
                 &Json::obj(vec![
                     ("status", Json::str("ok")),
-                    ("model", Json::str(&inner.cfg.model_name)),
+                    ("model", Json::str(&act.name)),
                     ("max_ctx", Json::num(cfg.max_ctx)),
                     ("vocab", Json::num(cfg.vocab)),
                 ]),
@@ -104,15 +105,175 @@ pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Res
                 body.as_bytes(),
             )
         }
+        ("GET", "/" | "/index.html") => match inner.ui {
+            Some(html) => http::write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "no-store")],
+                html.as_bytes(),
+            ),
+            None => {
+                inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                error(&mut stream, 404, "not_found", "no UI configured")
+            }
+        },
+        ("GET", "/v1/models") => json_response(&mut stream, 200, &models_json(inner)),
+        ("GET", "/ledger/tail") => {
+            let n = query_param(&req.query, "n")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(1000);
+            json_response(&mut stream, 200, &ledger_json(inner, n))
+        }
+        ("POST", "/admin/load") => admin_load(inner, &req, &mut stream),
         ("POST", "/v1/completions") => inference(inner, &req, &mut stream, false),
         ("POST", "/v1/chat/completions") => inference(inner, &req, &mut stream, true),
-        (_, "/health" | "/metrics") => method_not_allowed(inner, &mut stream, "GET"),
-        (_, "/v1/completions" | "/v1/chat/completions") => {
+        (_, "/health" | "/metrics" | "/v1/models" | "/ledger/tail" | "/" | "/index.html") => {
+            method_not_allowed(inner, &mut stream, "GET")
+        }
+        (_, "/v1/completions" | "/v1/chat/completions" | "/admin/load") => {
             method_not_allowed(inner, &mut stream, "POST")
         }
         _ => {
             inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
             error(&mut stream, 404, "not_found", "unknown route")
+        }
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+fn models_json(inner: &Inner) -> Json {
+    let act = inner.active();
+    let mut entries = inner
+        .provider
+        .as_ref()
+        .map(|p| p.list())
+        .unwrap_or_default();
+    if !entries.iter().any(|e| e.id == act.id) {
+        entries.insert(
+            0,
+            crate::ModelEntry {
+                id: act.id.clone(),
+                name: act.name.clone(),
+                kind: "loaded".into(),
+            },
+        );
+    }
+    let data = entries
+        .iter()
+        .map(|e| {
+            Json::obj(vec![
+                ("id", Json::str(&e.id)),
+                ("object", Json::str("model")),
+                ("owned_by", Json::str("cautreo")),
+                ("name", Json::str(&e.name)),
+                ("kind", Json::str(&e.kind)),
+                ("active", Json::Bool(e.id == act.id)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("object", Json::str("list")),
+        ("active", Json::str(&act.id)),
+        ("data", Json::Arr(data)),
+    ])
+}
+
+fn ledger_json(inner: &Inner, n: usize) -> Json {
+    let events = inner
+        .sink
+        .tail(n)
+        .iter()
+        .map(|e| {
+            Json::obj(vec![
+                ("kind", Json::str(e.kind)),
+                ("model_sha256", Json::str(&e.model_sha256)),
+                (
+                    "verdict",
+                    Json::str(format!("{:?}", e.verdict).to_lowercase()),
+                ),
+                ("detail", Json::str(&e.detail)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![("events", Json::Arr(events))])
+}
+
+/// Browser-origin guard for state-changing admin calls: when an `Origin` header is present its
+/// host must equal the `Host` header (blocks cross-site requests to the loopback server).
+fn same_origin(req: &Request) -> bool {
+    match (req.header("origin"), req.header("host")) {
+        (None, _) => true,
+        (Some(o), Some(h)) => o
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(h)),
+        (Some(_), None) => false,
+    }
+}
+
+fn admin_load(inner: &Inner, req: &Request, w: &mut TcpStream) -> io::Result<()> {
+    if !same_origin(req) {
+        inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        return error(w, 403, "forbidden", "cross-origin request refused");
+    }
+    let Some(provider) = inner.provider.as_ref() else {
+        inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        return error(
+            w,
+            501,
+            "not_implemented",
+            "this server has no model provider",
+        );
+    };
+    let id = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|t| Json::parse(t).ok())
+        .and_then(|j| j.get("id").and_then(Json::as_str).map(str::to_string));
+    let Some(id) = id else {
+        inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        return error(
+            w,
+            400,
+            "invalid_request_error",
+            "body must be {\"id\": \"<model id>\"}",
+        );
+    };
+    match provider.load(&id) {
+        Ok(m) => {
+            let (name, sha) = (m.name.clone(), m.sha256.clone());
+            inner.set_active(m);
+            inner.sink.record(Event {
+                kind: "serve.load",
+                model_sha256: sha,
+                verdict: Verdict::Allow,
+                detail: format!("id={id} name={name}"),
+            });
+            json_response(
+                w,
+                200,
+                &Json::obj(vec![
+                    ("status", Json::str("ok")),
+                    ("active", Json::str(&id)),
+                ]),
+            )
+        }
+        Err(e) => {
+            inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            inner.sink.record(Event {
+                kind: "serve.load",
+                model_sha256: String::new(),
+                verdict: Verdict::Warn,
+                detail: format!("id={id} error={e}"),
+            });
+            error(w, 400, "load_failed", &e)
         }
     }
 }
@@ -144,6 +305,33 @@ fn error(w: &mut impl Write, status: u16, kind: &str, msg: &str) -> io::Result<(
     json_response(w, status, &error_body(kind, msg))
 }
 
+#[cfg(windows)]
+fn rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        rest: [usize; 6],
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(h: isize, c: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
+    let mut c = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set: 0,
+        working_set: 0,
+        rest: [0; 6],
+    };
+    // SAFETY: `c` is a valid, correctly sized PROCESS_MEMORY_COUNTERS for the current process.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (ok != 0).then_some(c.working_set as u64)
+}
+
+#[cfg(not(windows))]
 fn rss_bytes() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
@@ -265,11 +453,11 @@ fn parse_common(inner: &Inner, body: &Json) -> Result<(usize, SamplerConfig, boo
     ))
 }
 
-fn parse_prompt(inner: &Inner, body: &Json) -> Result<Vec<u32>, String> {
+fn parse_prompt(act: &LoadedModel, body: &Json) -> Result<Vec<u32>, String> {
     match body.get("prompt") {
-        Some(Json::Str(s)) => Ok(inner.tokenizer.encode(s)),
+        Some(Json::Str(s)) => Ok(act.tokenizer.encode(s)),
         Some(Json::Arr(a)) => {
-            let vocab = inner.model.config().vocab;
+            let vocab = act.model.config().vocab;
             a.iter()
                 .map(|v| match v {
                     Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < vocab => {
@@ -328,7 +516,12 @@ fn parse_messages(body: &Json) -> Result<Vec<ChatMessage>, String> {
         .collect()
 }
 
-fn parse_inference(inner: &Inner, body: &[u8], chat: bool) -> Result<Params, String> {
+fn parse_inference(
+    inner: &Inner,
+    act: &LoadedModel,
+    body: &[u8],
+    chat: bool,
+) -> Result<Params, String> {
     let text = std::str::from_utf8(body).map_err(|_| "body is not valid UTF-8".to_string())?;
     let json = Json::parse(text).map_err(|e| format!("malformed JSON: {e}"))?;
     if !matches!(json, Json::Obj(_)) {
@@ -337,9 +530,9 @@ fn parse_inference(inner: &Inner, body: &[u8], chat: bool) -> Result<Params, Str
     let (max_tokens, sampler, stream) = parse_common(inner, &json)?;
     let prompt = if chat {
         let msgs = parse_messages(&json)?;
-        inner.tokenizer.encode(&(inner.template)(&msgs))
+        act.tokenizer.encode(&(act.template)(&msgs))
     } else {
-        parse_prompt(inner, &json)?
+        parse_prompt(act, &json)?
     };
     if prompt.is_empty() {
         return Err("prompt is empty".into());
@@ -366,7 +559,8 @@ fn inference(inner: &Inner, req: &Request, w: &mut TcpStream, chat: bool) -> io:
     } else {
         "/v1/completions"
     };
-    let res = run_inference(inner, req, w, chat);
+    let act = inner.active();
+    let res = run_inference(inner, &act, req, w, chat);
     let (out, io_res) = match res {
         Ok(o) => (o, Ok(())),
         Err(e) => (
@@ -385,7 +579,7 @@ fn inference(inner: &Inner, req: &Request, w: &mut TcpStream, chat: bool) -> io:
     }
     inner.sink.record(Event {
         kind: "serve.request",
-        model_sha256: inner.cfg.model_sha256.clone(),
+        model_sha256: act.sha256.clone(),
         verdict: out.verdict,
         detail: format!(
             "route={route} status={} prompt_tokens={} completion_tokens={} note={}",
@@ -397,11 +591,12 @@ fn inference(inner: &Inner, req: &Request, w: &mut TcpStream, chat: bool) -> io:
 
 fn run_inference(
     inner: &Inner,
+    act: &LoadedModel,
     req: &Request,
     w: &mut TcpStream,
     chat: bool,
 ) -> io::Result<Outcome> {
-    let p = match parse_inference(inner, &req.body, chat) {
+    let p = match parse_inference(inner, act, &req.body, chat) {
         Ok(p) => p,
         Err(msg) => {
             error(w, 400, "invalid_request_error", &msg)?;
@@ -414,7 +609,7 @@ fn run_inference(
             });
         }
     };
-    let max_ctx = inner.model.config().max_ctx;
+    let max_ctx = act.model.config().max_ctx;
     if let ContextDecision::Refused { need, max } = plan_context(
         p.prompt.len(),
         p.max_tokens,
@@ -452,7 +647,7 @@ fn run_inference(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let model_name = inner.cfg.model_name.as_str();
+    let model_name = act.name.as_str();
     let n_prompt = p.prompt.len();
 
     let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize)>| {
@@ -505,9 +700,9 @@ fn run_inference(
         if chat {
             http::write_sse_data(w, &chunk("", true, None, None))?;
         }
-        let r = generate(inner, &p, &mut generated, |toks| {
+        let r = generate(act, &p, &mut generated, |toks| {
             // Emit only the text that is final: the decode of all tokens must extend what was sent.
-            let full = inner.tokenizer.decode(toks);
+            let full = act.tokenizer.decode(toks);
             if full.len() > emitted.len() && full.starts_with(&emitted) {
                 let delta = full[emitted.len()..].to_string();
                 emitted = full;
@@ -517,7 +712,7 @@ fn run_inference(
         });
         match &r {
             Ok(finish) => {
-                let full = inner.tokenizer.decode(&generated);
+                let full = act.tokenizer.decode(&generated);
                 if full.len() > emitted.len() && full.starts_with(&emitted) {
                     let delta = full[emitted.len()..].to_string();
                     http::write_sse_data(w, &chunk(&delta, false, None, None))?;
@@ -537,10 +732,10 @@ fn run_inference(
         }
         r
     } else {
-        let r = generate(inner, &p, &mut generated, |_| Ok(()));
+        let r = generate(act, &p, &mut generated, |_| Ok(()));
         match &r {
             Ok(finish) => {
-                let text = inner.tokenizer.decode(&generated);
+                let text = act.tokenizer.decode(&generated);
                 let choice = if chat {
                     Json::obj(vec![
                         ("index", Json::num(0)),
@@ -631,18 +826,18 @@ enum GenError {
 /// Prefill + sampling loop. `on_token` sees all tokens so far after each new (non-EOS) token.
 /// Returns the finish reason. The EOS token is neither stored in `out` nor decoded into text.
 fn generate(
-    inner: &Inner,
+    act: &LoadedModel,
     p: &Params,
     out: &mut Vec<u32>,
     mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
 ) -> Result<&'static str, GenError> {
-    let model = inner.model.as_ref();
+    let model = act.model.as_ref();
     let mut state = model.new_state();
     let mut logits = model
         .forward(&p.prompt, state.as_mut())
         .map_err(GenError::Model)?;
     let mut sampler = Sampler::new(p.sampler.clone());
-    let eos = inner.tokenizer.eos();
+    let eos = act.tokenizer.eos();
     for _ in 0..p.max_tokens {
         let tok = sampler.sample(&logits).map_err(GenError::Model)?;
         if Some(tok) == eos {

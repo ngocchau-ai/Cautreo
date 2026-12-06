@@ -24,6 +24,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cautreo-desktop"
+version = "0.0.1"
+dependencies = [
+ "cautreo-formats",
+ "cautreo-kernels",
+ "cautreo-models",
+ "cautreo-server",
+ "nps-core",
+]
+
+[[package]]
 name = "cautreo-formats"
 version = "0.0.1"
 dependencies = [

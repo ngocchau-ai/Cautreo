@@ -1,6 +1,8 @@
 //! OpenAI-compatible local HTTP server over any `cautreo_models::Model` (std only, no new
 //! dependencies). Endpoints: `GET /health`, `GET /metrics`, `POST /v1/completions`,
-//! `POST /v1/chat/completions` (optionally streamed as Server-Sent Events).
+//! `POST /v1/chat/completions` (optionally streamed as Server-Sent Events), plus the desktop
+//! additions `GET /v1/models`, `POST /admin/load`, `GET /ledger/tail?n=` and an optional
+//! embedded UI page at `GET /`.
 //!
 //! Integration points: `Tokenizer` (text <-> ids, WS1), `ChatTemplate` (messages -> prompt, WS1),
 //! `EventSink` (one nps-core `Event` per inference request, never per token).
@@ -12,16 +14,22 @@ pub use openai::{chatml, ByteTokenizer, ChatMessage, ChatTemplate, Tokenizer};
 
 use cautreo_models::Model;
 use nps_core::Event;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Receives one audit event per inference request.
 pub trait EventSink: Send + Sync {
     fn record(&self, event: Event);
+
+    /// The most recent `n` events, oldest first. Sinks that do not keep events return none.
+    fn tail(&self, _n: usize) -> Vec<Event> {
+        Vec::new()
+    }
 }
 
 /// Discards events.
@@ -45,6 +53,71 @@ impl EventSink for MemorySink {
     fn record(&self, event: Event) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
     }
+
+    fn tail(&self, n: usize) -> Vec<Event> {
+        let v = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        v[v.len().saturating_sub(n)..].to_vec()
+    }
+}
+
+/// Bounded in-memory ring of the latest events (desktop ledger tail).
+pub struct RingSink {
+    cap: usize,
+    buf: Mutex<VecDeque<Event>>,
+}
+
+impl RingSink {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            buf: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl EventSink for RingSink {
+    fn record(&self, event: Event) {
+        let mut b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.len() == self.cap {
+            b.pop_front();
+        }
+        b.push_back(event);
+    }
+
+    fn tail(&self, n: usize) -> Vec<Event> {
+        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        b.iter().skip(b.len().saturating_sub(n)).cloned().collect()
+    }
+}
+
+/// A model ready to serve: weights, tokenizer, chat template and identity.
+#[derive(Clone)]
+pub struct LoadedModel {
+    /// Stable id used by `/v1/models` and `/admin/load`.
+    pub id: String,
+    /// Name reported in responses.
+    pub name: String,
+    /// Recorded in every ledger event.
+    pub sha256: String,
+    pub model: Arc<dyn Model>,
+    pub tokenizer: Arc<dyn Tokenizer>,
+    pub template: ChatTemplate,
+}
+
+/// One selectable model in `/v1/models`.
+#[derive(Clone, Debug)]
+pub struct ModelEntry {
+    pub id: String,
+    pub name: String,
+    /// `gguf`, `hf`, `synth`, ...
+    pub kind: String,
+}
+
+/// Lists and loads models for the desktop picker. Only ids returned by `list` can be loaded, so
+/// the HTTP API never accepts an arbitrary filesystem path.
+pub trait ModelProvider: Send + Sync {
+    fn list(&self) -> Vec<ModelEntry>;
+    fn load(&self, id: &str) -> Result<LoadedModel, String>;
 }
 
 #[derive(Clone, Debug)]
@@ -87,12 +160,25 @@ pub(crate) struct Metrics {
 }
 
 pub(crate) struct Inner {
-    pub model: Arc<dyn Model>,
-    pub tokenizer: Arc<dyn Tokenizer>,
-    pub template: ChatTemplate,
+    pub active: RwLock<Arc<LoadedModel>>,
     pub sink: Arc<dyn EventSink>,
     pub cfg: ServerConfig,
     pub metrics: Metrics,
+    pub provider: Option<Arc<dyn ModelProvider>>,
+    pub ui: Option<&'static str>,
+}
+
+impl Inner {
+    pub fn active(&self) -> Arc<LoadedModel> {
+        self.active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_active(&self, m: LoadedModel) {
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(m);
+    }
 }
 
 /// The server. Cheap to clone (shared state).
@@ -149,16 +235,45 @@ impl Server {
         sink: Arc<dyn EventSink>,
         cfg: ServerConfig,
     ) -> Self {
+        let active = LoadedModel {
+            id: cfg.model_name.clone(),
+            name: cfg.model_name.clone(),
+            sha256: cfg.model_sha256.clone(),
+            model,
+            tokenizer,
+            template,
+        };
+        Self::with_model(active, sink, cfg)
+    }
+
+    /// Like `new`, with an explicit model identity (id/name/sha256) for the picker.
+    pub fn with_model(active: LoadedModel, sink: Arc<dyn EventSink>, cfg: ServerConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
-                model,
-                tokenizer,
-                template,
+                active: RwLock::new(Arc::new(active)),
                 sink,
                 cfg,
                 metrics: Metrics::default(),
+                provider: None,
+                ui: None,
             }),
         }
+    }
+
+    fn inner_mut(&mut self) -> &mut Inner {
+        Arc::get_mut(&mut self.inner).expect("configure the server before cloning or binding it")
+    }
+
+    /// Enables `/admin/load` and the model list of `/v1/models`.
+    pub fn with_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.inner_mut().provider = Some(provider);
+        self
+    }
+
+    /// Serves `html` at `GET /` (a single self-contained page).
+    pub fn with_ui(mut self, html: &'static str) -> Self {
+        self.inner_mut().ui = Some(html);
+        self
     }
 
     /// Binds and serves on a background thread. Use port 0 for an ephemeral port.

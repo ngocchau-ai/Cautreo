@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cautreo</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --fg:#1b1f24; --card:#fff; --line:#d5d9df; --acc:#1f6feb; --mut:#667085; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --fg:#e6e8eb; --card:#1d2025; --line:#33383f; --acc:#58a6ff; --mut:#9aa4b2; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 14px; background:var(--card); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  select, input, button, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+  button { cursor:pointer; background:var(--acc); color:#fff; border-color:var(--acc); }
+  button:disabled { opacity:.5; cursor:default; }
+  button.secondary { background:var(--bg); color:var(--fg); border-color:var(--line); }
+  .stat { color:var(--mut); font-variant-numeric: tabular-nums; }
+  .stat b { color:var(--fg); }
+  main { flex:1; display:grid; grid-template-columns: 1fr 360px; gap:12px; padding:12px; min-height:0; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { display:none; } }
+  section, aside { background:var(--card); border:1px solid var(--line); border-radius:8px; display:flex; flex-direction:column; min-height:0; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0; padding:8px 12px; border-bottom:1px solid var(--line); }
+  #log { flex:1; overflow:auto; padding:12px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:80ch; padding:8px 12px; border-radius:8px; white-space:pre-wrap; word-break:break-word; border:1px solid var(--line); }
+  .msg.user { align-self:flex-end; background:var(--acc); color:#fff; border-color:var(--acc); }
+  .msg.assistant { align-self:flex-start; }
+  .msg.err { align-self:flex-start; color:#d1242f; border-color:#d1242f; }
+  form { display:flex; gap:8px; padding:10px; border-top:1px solid var(--line); align-items:flex-end; }
+  textarea { flex:1; resize:none; height:56px; }
+  #ledger { flex:1; overflow:auto; padding:6px 10px; font:12px/1.4 ui-monospace, Consolas, monospace; }
+  #ledger div { padding:3px 0; border-bottom:1px dashed var(--line); word-break:break-all; }
+  .allow { color:#1a7f37; } .warn { color:#9a6700; } .block { color:#d1242f; }
+  label.small { color:var(--mut); font-size:12px; display:flex; gap:4px; align-items:center; }
+  input[type=number] { width:70px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cautreo</h1>
+  <select id="models" title="Model"></select>
+  <button id="load" class="secondary">Load</button>
+  <span id="status" class="stat"></span>
+  <span style="flex:1"></span>
+  <span class="stat">live <b id="tps">-</b> tok/s</span>
+  <span class="stat">last <b id="ltps">-</b> tok/s</span>
+  <span class="stat">RAM <b id="ram">-</b></span>
+  <span class="stat">tokens <b id="tok">0</b></span>
+</header>
+<main>
+  <section>
+    <h2>Chat</h2>
+    <div id="log"></div>
+    <form id="form">
+      <textarea id="prompt" placeholder="Type a message. Enter to send, Shift+Enter for a new line."></textarea>
+      <label class="small">max <input id="maxtok" type="number" min="1" max="4096" value="64"></label>
+      <label class="small">temp <input id="temp" type="number" min="0" max="2" step="0.1" value="0.8"></label>
+      <button id="send" type="submit">Send</button>
+      <button id="stop" type="button" class="secondary" disabled>Stop</button>
+    </form>
+  </section>
+  <aside>
+    <h2>Ledger tail</h2>
+    <div id="ledger"></div>
+  </aside>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const history = [];
+let controller = null;
+let liveTps = null;
+
+function setStatus(t, bad) { const s = $("status"); s.textContent = t; s.style.color = bad ? "#d1242f" : ""; }
+
+async function refreshModels() {
+  try {
+    const r = await fetch("/v1/models");
+    const j = await r.json();
+    const sel = $("models");
+    sel.textContent = "";
+    for (const m of j.data) {
+      const o = document.createElement("option");
+      o.value = m.id;
+      o.textContent = m.name + " [" + m.kind + "]" + (m.active ? " *" : "");
+      if (m.active) o.selected = true;
+      sel.appendChild(o);
+    }
+    setStatus("active: " + j.active);
+  } catch (e) { setStatus("server unreachable", true); }
+}
+
+$("load").onclick = async () => {
+  const id = $("models").value;
+  if (!id) return;
+  $("load").disabled = true;
+  setStatus("loading " + id + " ...");
+  try {
+    const r = await fetch("/admin/load", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error ? j.error.message : "HTTP " + r.status);
+    history.length = 0;
+    $("log").textContent = "";
+    await refreshModels();
+  } catch (e) { setStatus("load failed: " + e.message, true); }
+  $("load").disabled = false;
+  refreshLedger();
+};
+
+function addMsg(cls, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.textContent = text;
+  $("log").appendChild(d);
+  $("log").scrollTop = $("log").scrollHeight;
+  return d;
+}
+
+async function send(text) {
+  history.push({ role: "user", content: text });
+  addMsg("user", text);
+  const out = addMsg("assistant", "");
+  controller = new AbortController();
+  $("send").disabled = true; $("stop").disabled = false;
+  let n = 0, t0 = performance.now(), reply = "";
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
+      body: JSON.stringify({ messages: history, stream: true, max_tokens: +$("maxtok").value || 64, temperature: +$("temp").value })
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => null);
+      throw new Error(j && j.error ? j.error.message : "HTTP " + r.status);
+    }
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (!ev.startsWith("data: ")) continue;
+        const data = ev.slice(6);
+        if (data === "[DONE]") continue;
+        const j = JSON.parse(data);
+        if (j.error) throw new Error(j.error.message);
+        const c = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+        if (c) {
+          reply += c; n++;
+          out.textContent = reply;
+          $("log").scrollTop = $("log").scrollHeight;
+          const dt = (performance.now() - t0) / 1000;
+          if (dt > 0.2) { liveTps = n / dt; $("tps").textContent = liveTps.toFixed(1); }
+        }
+      }
+    }
+    history.push({ role: "assistant", content: reply });
+  } catch (e) {
+    if (e.name === "AbortError") { history.push({ role: "assistant", content: reply }); }
+    else { out.className = "msg err"; out.textContent = (reply ? reply + "\n" : "") + "error: " + e.message; history.pop(); }
+  }
+  controller = null;
+  $("send").disabled = false; $("stop").disabled = true;
+  pollMetrics(); refreshLedger();
+}
+
+$("stop").onclick = () => { if (controller) controller.abort(); };
+$("form").onsubmit = ev => {
+  ev.preventDefault();
+  const t = $("prompt").value.trim();
+  if (!t || controller) return;
+  $("prompt").value = "";
+  send(t);
+};
+$("prompt").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("form").requestSubmit(); }
+});
+
+function metric(text, name) {
+  const m = text.match(new RegExp("^" + name + " (\\S+)$", "m"));
+  return m ? parseFloat(m[1]) : null;
+}
+
+async function pollMetrics() {
+  try {
+    const t = await (await fetch("/metrics")).text();
+    const ram = metric(t, "cautreo_process_resident_memory_bytes");
+    const ltps = metric(t, "cautreo_last_tokens_per_second");
+    const tok = metric(t, "cautreo_tokens_generated_total");
+    $("ram").textContent = ram == null ? "n/a" : (ram / 1048576).toFixed(0) + " MiB";
+    $("ltps").textContent = ltps ? ltps.toFixed(1) : "-";
+    $("tok").textContent = tok == null ? "0" : String(tok);
+    if (!controller) $("tps").textContent = "-";
+  } catch (e) { /* server gone */ }
+}
+
+async function refreshLedger() {
+  try {
+    const j = await (await fetch("/ledger/tail?n=50")).json();
+    const box = $("ledger");
+    box.textContent = "";
+    for (const e of j.events.slice().reverse()) {
+      const d = document.createElement("div");
+      const v = document.createElement("span");
+      v.className = e.verdict; v.textContent = e.verdict.toUpperCase();
+      d.appendChild(v);
+      d.appendChild(document.createTextNode(" " + e.kind + " " + e.detail));
+      box.appendChild(d);
+    }
+  } catch (e) { /* server gone */ }
+}
+
+refreshModels(); pollMetrics(); refreshLedger();
+setInterval(pollMetrics, 1000);
+setInterval(refreshLedger, 3000);
+</script>
+</body>
+</html>
