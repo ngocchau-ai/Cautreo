@@ -1,3 +1,4 @@
+mod bench;
 mod parity;
 mod source;
 
@@ -15,7 +16,11 @@ const USAGE: &str = "usage:
   cautreo cpu                   detected CPU features and chosen backend
   cautreo synth [arch] [n]      synthetic random-weight model smoke test
   cautreo run <model.gguf|hf_dir> (--prompt-ids 1,2,3 | --prompt TEXT) [-n N] [--threads T]
-  cautreo parity <model.gguf|hf_dir> --vectors <dir> [--positions N] [--out <file>] [--threads T]";
+  cautreo parity <model.gguf|hf_dir> --vectors <dir> [--positions N] [--out <file>] [--threads T]
+  cautreo membw [--threads T] [--mb 1024]
+  cautreo bench <model.gguf|hf_dir|synth[:arch]> [--threads T] [-n 128] [--prompt-len 32]
+                [--out file.json] [--runner-kind cloud|workstation|local-dev]
+                [--mem-bw GB/s] [--mb 512]";
 
 /// Wraps a backend so `matvec` runs row-parallel on `threads` OS threads.
 struct Par {
@@ -138,6 +143,11 @@ struct Opts {
     prompt: Option<String>,
     n: Option<usize>,
     threads: usize,
+    threads_set: bool,
+    prompt_len: Option<usize>,
+    runner_kind: Option<String>,
+    mem_bw: Option<f64>,
+    mb: Option<usize>,
     vectors: Option<String>,
     positions: Option<usize>,
     out: Option<String>,
@@ -170,7 +180,23 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--prompt" => o.prompt = Some(val("--prompt")?),
             "-n" => o.n = Some(num("-n", val("-n")?)?),
-            "--threads" => o.threads = num("--threads", val("--threads")?)?.max(1),
+            "--threads" => {
+                o.threads = num("--threads", val("--threads")?)?.max(1);
+                o.threads_set = true;
+            }
+            "--prompt-len" => o.prompt_len = Some(num("--prompt-len", val("--prompt-len")?)?),
+            "--runner-kind" => o.runner_kind = Some(val("--runner-kind")?),
+            "--mb" => o.mb = Some(num("--mb", val("--mb")?)?.max(1)),
+            "--mem-bw" => {
+                let v = val("--mem-bw")?;
+                let b: f64 = v
+                    .parse()
+                    .map_err(|_| format!("--mem-bw: `{v}` is not a number"))?;
+                if !(b.is_finite() && b > 0.0) {
+                    return Err("--mem-bw must be a positive number".into());
+                }
+                o.mem_bw = Some(b);
+            }
             "--vectors" => o.vectors = Some(val("--vectors")?),
             "--positions" => o.positions = Some(num("--positions", val("--positions")?)?),
             "--out" => o.out = Some(val("--out")?),
@@ -350,6 +376,14 @@ fn main() {
                 eprintln!("parity FAILED: top1_agree < 0.99");
                 std::process::exit(code);
             }
+            Err(e) => fail(&e, 1),
+        },
+        Some("membw") => match parse_opts(&args[1..]).and_then(|o| bench::cmd_membw(&o)) {
+            Ok(()) => {}
+            Err(e) => fail(&e, 1),
+        },
+        Some("bench") => match parse_opts(&args[1..]).and_then(|o| bench::cmd_bench(&o, &args)) {
+            Ok(()) => {}
             Err(e) => fail(&e, 1),
         },
         Some(other) => {
