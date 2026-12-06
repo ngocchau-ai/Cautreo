@@ -13,6 +13,7 @@ use crate::config::{
 use crate::layers::{
     attend_window, linear_step, AttnKind, LayerPlan, LinearParams, LinearShape, LinearState,
 };
+use crate::moe::{moe_ffn, ExpertStore, MoeLayer};
 use crate::{Model, ModelConfig, State};
 use cautreo_formats::{ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
@@ -57,9 +58,17 @@ struct Layer {
     kind: AttnKind,
     attn: Attn,
     ffn_norm: Vec<f32>,
-    gate: TensorInfo,
-    up: TensorInfo,
-    down: TensorInfo,
+    ffn: Ffn,
+}
+
+#[allow(clippy::large_enum_variant)] // a handful of layers; boxing buys nothing
+enum Ffn {
+    Dense {
+        gate: TensorInfo,
+        up: TensorInfo,
+        down: TensorInfo,
+    },
+    Moe(MoeLayer),
 }
 
 #[derive(Default)]
@@ -100,11 +109,12 @@ pub struct DecoderModel<S: ModelSource + Send + Sync> {
     out_norm: Vec<f32>,
     output: Option<TensorInfo>,
     layers: Vec<Layer>,
+    experts: ExpertStore,
     prefill_batch: usize,
     reg: Arc<Registry>,
 }
 
-fn find<'a>(src: &'a dyn ModelSource, name: &str) -> Option<&'a TensorInfo> {
+pub(crate) fn find<'a>(src: &'a dyn ModelSource, name: &str) -> Option<&'a TensorInfo> {
     src.tensors().iter().find(|t| t.name == name)
 }
 
@@ -125,7 +135,7 @@ fn load_vec(src: &dyn ModelSource, name: &str, n: usize) -> Result<Vec<f32>, Str
     Ok(out)
 }
 
-fn load_mat(
+pub(crate) fn load_mat(
     src: &dyn ModelSource,
     name: &str,
     rows: usize,
@@ -211,14 +221,22 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                     },
                 })
             };
+            let ffn = match &cfg.moe {
+                Some(m) if find(s, &p("ffn_gate_inp.weight")).is_some() => {
+                    Ffn::Moe(MoeLayer::load(s, l, m, d)?)
+                }
+                _ => Ffn::Dense {
+                    gate: load_mat(s, &p("ffn_gate.weight"), cfg.ffn_dim, d)?,
+                    up: load_mat(s, &p("ffn_up.weight"), cfg.ffn_dim, d)?,
+                    down: load_mat(s, &p("ffn_down.weight"), d, cfg.ffn_dim)?,
+                },
+            };
             layers.push(Layer {
                 attn_norm: load_vec(s, &p("attn_norm.weight"), d)?,
                 kind,
                 attn,
                 ffn_norm: load_vec(s, &p("ffn_norm.weight"), d)?,
-                gate: load_mat(s, &p("ffn_gate.weight"), cfg.ffn_dim, d)?,
-                up: load_mat(s, &p("ffn_up.weight"), cfg.ffn_dim, d)?,
-                down: load_mat(s, &p("ffn_down.weight"), d, cfg.ffn_dim)?,
+                ffn,
             });
         }
         let shape = AttnShape {
@@ -240,6 +258,7 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             out_norm,
             output,
             layers,
+            experts: ExpertStore::unbounded(),
             prefill_batch: DEFAULT_PREFILL_BATCH,
             reg: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -249,6 +268,27 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
     pub fn with_prefill_batch(mut self, n: usize) -> Self {
         self.prefill_batch = n.max(1);
         self
+    }
+
+    /// Replaces the expert residency store (capacity in experts over all layers, eviction
+    /// policy). Logits do not depend on it. Errors if it cannot hold one token's `top_k` experts.
+    pub fn set_expert_store(&mut self, store: ExpertStore) -> Result<(), String> {
+        if let Some(m) = &self.cfg.moe {
+            if store.capacity() < m.top_k {
+                return Err(format!(
+                    "expert capacity {} < top_k {}",
+                    store.capacity(),
+                    m.top_k
+                ));
+            }
+        }
+        self.experts = store;
+        Ok(())
+    }
+
+    /// Expert residency store (stats, routing trace).
+    pub fn expert_store(&self) -> &ExpertStore {
+        &self.experts
     }
 
     pub fn source(&self) -> &S {
@@ -396,10 +436,27 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 xt.iter_mut().zip(&o).for_each(|(a, b)| *a += b * rs);
 
                 self.be.rmsnorm(xt, &l.ffn_norm, c.norm_eps, &mut h);
-                self.mv(&l.gate, &h, &mut g)?;
-                self.mv(&l.up, &h, &mut u)?;
-                self.be.silu_mul(&mut g, &u);
-                self.mv(&l.down, &g, &mut f)?;
+                match &l.ffn {
+                    Ffn::Dense { gate, up, down } => {
+                        self.mv(gate, &h, &mut g)?;
+                        self.mv(up, &h, &mut u)?;
+                        self.be.silu_mul(&mut g, &u);
+                        self.mv(down, &g, &mut f)?;
+                    }
+                    Ffn::Moe(m) => {
+                        let mc = c.moe.as_ref().ok_or("MoE layer without MoE config")?;
+                        moe_ffn(
+                            self.be.as_ref(),
+                            &self.src,
+                            &self.experts,
+                            mc,
+                            m,
+                            li,
+                            &h,
+                            &mut f,
+                        )?;
+                    }
+                }
                 xt.iter_mut().zip(&f).for_each(|(a, b)| *a += b * rs);
             }
         }

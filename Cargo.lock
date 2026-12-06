@@ -67,6 +67,7 @@ version = "0.0.1"
 dependencies = [
  "cautreo-formats",
  "cautreo-kernels",
+ "cautreo-pager",
  "cautreo-tensor",
 ]
 

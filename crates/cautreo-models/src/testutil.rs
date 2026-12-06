@@ -120,8 +120,44 @@ fn encode(dtype: DType, vals: &[f32], out: &mut Vec<u8>) {
     }
 }
 
+/// Mixture-of-experts FFN layout for [`SynthModel::build_moe`] (every layer is MoE).
+#[derive(Clone, Debug)]
+pub struct SynthMoe {
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub expert_ffn_dim: usize,
+    /// Hidden width of the fused shared expert(s); 0 = no shared expert.
+    pub shared_dim: usize,
+    /// Shared expert has a sigmoid gate (`ffn_gate_inp_shexp`).
+    pub shared_gate: bool,
+    pub norm_topk_prob: bool,
+}
+
+impl SynthMoe {
+    /// 8 experts, top-2, one shared expert with sigmoid gate, renormalised top-k.
+    pub fn tiny() -> Self {
+        Self {
+            n_experts: 8,
+            top_k: 2,
+            expert_ffn_dim: 16,
+            shared_dim: 16,
+            shared_gate: true,
+            norm_topk_prob: true,
+        }
+    }
+}
+
 impl SynthModel {
     pub fn build(spec: &SynthSpec) -> Self {
+        Self::build_with(spec, None)
+    }
+
+    /// Like [`SynthModel::build`] but every FFN is a mixture of experts (GGUF llama.cpp names).
+    pub fn build_moe(spec: &SynthSpec, moe: &SynthMoe) -> Self {
+        Self::build_with(spec, Some(moe))
+    }
+
+    fn build_with(spec: &SynthSpec, moe: Option<&SynthMoe>) -> Self {
         let mut rng = SplitMix(spec.seed);
         let q_dim = spec.n_heads * spec.head_dim;
         let kv_dim = spec.n_kv_heads * spec.head_dim;
@@ -191,24 +227,45 @@ impl SynthModel {
                 raws.push(vec1(p("attn_k_norm.weight"), spec.head_dim, 1.0, &mut rng));
             }
             raws.push(vec1(p("ffn_norm.weight"), spec.d_model, 1.0, &mut rng));
-            raws.push(mat(
-                p("ffn_gate.weight"),
-                spec.ffn_dim,
-                spec.d_model,
-                &mut rng,
-            ));
-            raws.push(mat(
-                p("ffn_up.weight"),
-                spec.ffn_dim,
-                spec.d_model,
-                &mut rng,
-            ));
-            raws.push(mat(
-                p("ffn_down.weight"),
-                spec.d_model,
-                spec.ffn_dim,
-                &mut rng,
-            ));
+            if let Some(m) = moe {
+                let (d, e, f) = (spec.d_model, m.n_experts, m.expert_ffn_dim);
+                raws.push(mat(p("ffn_gate_inp.weight"), e, d, &mut rng));
+                let mut stacked = |name: String, rows: usize, cols: usize, rng: &mut SplitMix| {
+                    let mut r = mat(name, e * rows, cols, rng);
+                    r.shape = vec![e, rows, cols];
+                    raws.push(r);
+                };
+                stacked(p("ffn_gate_exps.weight"), f, d, &mut rng);
+                stacked(p("ffn_up_exps.weight"), f, d, &mut rng);
+                stacked(p("ffn_down_exps.weight"), d, f, &mut rng);
+                if m.shared_dim > 0 {
+                    raws.push(mat(p("ffn_gate_shexp.weight"), m.shared_dim, d, &mut rng));
+                    raws.push(mat(p("ffn_up_shexp.weight"), m.shared_dim, d, &mut rng));
+                    raws.push(mat(p("ffn_down_shexp.weight"), d, m.shared_dim, &mut rng));
+                    if m.shared_gate {
+                        raws.push(mat(p("ffn_gate_inp_shexp.weight"), 1, d, &mut rng));
+                    }
+                }
+            } else {
+                raws.push(mat(
+                    p("ffn_gate.weight"),
+                    spec.ffn_dim,
+                    spec.d_model,
+                    &mut rng,
+                ));
+                raws.push(mat(
+                    p("ffn_up.weight"),
+                    spec.ffn_dim,
+                    spec.d_model,
+                    &mut rng,
+                ));
+                raws.push(mat(
+                    p("ffn_down.weight"),
+                    spec.d_model,
+                    spec.ffn_dim,
+                    &mut rng,
+                ));
+            }
         }
         raws.push(vec1(
             "output_norm.weight".into(),
@@ -240,6 +297,22 @@ impl SynthModel {
             format!("{a}.attention.layer_norm_rms_epsilon"),
             MetaValue::Float(1e-5),
         );
+        if let Some(m) = moe {
+            meta.insert(format!("{a}.expert_count"), i(m.n_experts));
+            meta.insert(format!("{a}.expert_used_count"), i(m.top_k));
+            meta.insert(
+                format!("{a}.expert_feed_forward_length"),
+                i(m.expert_ffn_dim),
+            );
+            meta.insert(
+                format!("{a}.expert_shared_count"),
+                i(usize::from(m.shared_dim > 0)),
+            );
+            meta.insert(
+                format!("{a}.expert_weights_norm"),
+                MetaValue::Bool(m.norm_topk_prob),
+            );
+        }
         if let Some(w) = spec.sliding_window {
             meta.insert(format!("{a}.attention.sliding_window"), i(w));
         }
