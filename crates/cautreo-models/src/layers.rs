@@ -164,7 +164,7 @@ impl LayerPlan {
             let slide = |i: usize| -> Result<bool, String> {
                 match src.meta(&k("attention.sliding_window_pattern")) {
                     None => Ok(true),
-                    Some(MetaValue::Int(n)) if *n > 0 => Ok((i + 1) % (*n as usize) != 0),
+                    Some(MetaValue::Int(n)) if *n > 0 => Ok(!(i + 1).is_multiple_of(*n as usize)),
                     Some(MetaValue::Array(v)) => match v.get(i) {
                         Some(MetaValue::Bool(b)) => Ok(*b),
                         Some(MetaValue::Int(n)) => Ok(*n != 0),
@@ -206,7 +206,7 @@ impl LayerPlan {
                 || sh.d_k == 0
                 || sh.d_v == 0
                 || sh.conv_kernel == 0
-                || sh.n_v_heads % sh.n_k_heads != 0
+                || !sh.n_v_heads.is_multiple_of(sh.n_k_heads)
                 || sh.value_dim() != inner
             {
                 return Err(format!(

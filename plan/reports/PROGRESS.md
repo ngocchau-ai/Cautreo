@@ -20,3 +20,4 @@
 2026-12-06 | W2-1,W2-2,W2-6,W2-3,W2-5,W2-4 | DONE | sonnet | crates/cautreo-kernels (AVX2+AVX-512 parity vs scalar; local matvec far below ceiling, tuning open)
 2026-12-06 | W1-1..W1-8 | DONE | sonnet | crates/cautreo-formats (43 tests; sharded safetensors not yet)
 2026-12-06 | WS0 | MSRV 1.89 + newer clippy lints | opus | Cargo.toml
+2026-12-06 | W3-6 | DONE (Gated DeltaNet formula [HYPOTHESIS until HF parity]) | sonnet | crates/cautreo-models/src/layers.rs
