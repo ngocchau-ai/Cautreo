@@ -7,7 +7,8 @@ DONE with evidence: WS1-WS9, WS11, W12-1, W12-4 (size-only), W8-3 (code). Parity
 - W12-2/3 (BLOCKED, partial): both 3xB models packed at 3.5 linear bpw (sizes MEASURED, see W12_COMPARISON.md). Missing: the 2 other bpw settings and PPL/parity; needs repack + CPU ppl beyond one 12 h session, or a larger runner. W12-4 written size-only.
 - W10-4: pure R2 refit done; model integration blocked on a per-layer activation capture hook in cautreo-models.
 - W10-5: R3 adapter notebook + Rust loader not started; needs GPU runner and an adapter file contract.
-- Pending first cloud runs: W2-8 CI on Actions, W10-3 real-model round (R1/R2 on the real 3.5-bit student).
+- W10-6 (BLOCKED): real-model R1/R2 round on the 3.5-bit student; teacher-record example, corpus and GGUFs not in place.
+- W2-8: AVX-512 verified natively on the Actions runner; the Intel SDE fallback path is not exercised.
 
 ## Measured quality result (important, negative)
 granite-4.2-3b, wikitext-2 test, ctx 512, 8192 tokens (cautreo ppl): BF16 23.01 | QG 4.25 bpw 64.23 | QG 3.5 bpw 12627.9.
