@@ -1,0 +1,40 @@
+{
+  "command": "cautreo ppl /tmp/granite-4.2-3b-lin3_3.5.gguf --text-file /kaggle/working/wiki.test.raw --tokenizer /root/.cache/huggingface/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 --ctx 512 --stride 512 --max-tokens 8192 --threads 4 --set wikitext-2-raw-v1-test --out /kaggle/working/2026-12-06_ppl_granite-4.2-3b-lin3_qg3.5.json",
+  "commit": "9c29469",
+  "date": "2026-12-07",
+  "label": "MEASURED",
+  "metrics": {
+    "ctx": 512,
+    "eval_tok_s": 2.6846893370601874,
+    "nll_mean": 4.70684556063967,
+    "ppl": {
+      "set": "wikitext-2-raw-v1-test",
+      "value": 110.70240453252049
+    },
+    "stride": 512,
+    "tokens_scored": 8176,
+    "tokens_total": 8192,
+    "windows": 16
+  },
+  "model": {
+    "dtype": "QG { bits: 3, group: 64 }+Q8_0+F32",
+    "id": "granite-4.2-3b-lin3_3.5",
+    "true_bpw": 4.203580759451169,
+    "weights_sha256": "05d2c08d34e740518e466e62dfcddfe6e86905aeb3c0e71f37b4547730119ece"
+  },
+  "name": "ppl_granite-4.2-3b-lin3_3.5",
+  "runner": {
+    "cpu": "AMD EPYC 7B12",
+    "features": [
+      "sse4.2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c"
+    ],
+    "os": "linux",
+    "ram_gb": 31.3,
+    "threads": 4
+  },
+  "schema": 1
+}
