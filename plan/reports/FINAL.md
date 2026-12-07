@@ -7,7 +7,7 @@ DONE with evidence: WS1-WS9, WS11, W12-1, W12-4 (size-only), W8-3 (code). Parity
 - W12-2/3 (BLOCKED, partial): both 3xB models packed at 3.5 linear bpw (sizes MEASURED, see W12_COMPARISON.md). Missing: the 2 other bpw settings and PPL/parity; needs repack + CPU ppl beyond one 12 h session, or a larger runner. W12-4 written size-only.
 - W10-4: pure R2 refit done; model integration blocked on a per-layer activation capture hook in cautreo-models.
 - W10-5: R3 adapter notebook + Rust loader not started; needs GPU runner and an adapter file contract.
-- W10-6 (BLOCKED, no result yet): R1 round on the real 3.5-bit student launched on Kaggle (kernel vinguynvn/cautreo-w10-6-r1-granite-3b v2); teacher trace recorded, R1 step unfinished at the time of writing. 3.5-bit quality is therefore unimproved and unproven.
+- W10-6 (BLOCKED, no result): the R1 round on the real 3.5-bit student did not finish. Kaggle run v2 recorded the teacher trace and packed the student, then was cancelled while r1_round was still running. 3.5-bit quality is therefore unimproved and unproven.
 - W2-8: AVX-512 verified natively on the Actions runner; the Intel SDE fallback path is not exercised.
 
 ## Measured quality result (important, negative)
