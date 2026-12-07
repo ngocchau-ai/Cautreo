@@ -1,9 +1,22 @@
 {
+ "schema": 1,
+ "name": "pack_granite-4.2-30b_3.5",
+ "date": "2026-12-06",
+ "commit": "145fb8c",
+ "command": "python notebooks/big/shard_pack.py (MODEL=ibm-granite/granite-4.2-30b TARGETS=3.5) via notebooks/big/w12_kaggle.py; summarised by collect_pack_result.py",
+ "runner": {
+  "os": "linux",
+  "kind": "kaggle cpu kernel",
+  "kernel": "vinguynvn/cautreo-w12-granite-4-2-30b-pack"
+ },
+ "metrics": {
+  "total_bytes": 13324091392,
+  "true_bpw": 3.640863730157986,
+  "shards": 11
+ },
  "label": "MEASURED",
  "what": "pack size only (no PPL, no parity, no decode)",
  "model": "ibm-granite/granite-4.2-30b",
- "commit": "145fb8c",
- "runner": "vinguynvn/cautreo-w12-granite-4-2-30b-pack",
  "allocation": "per-shard (differs from one global pack)",
  "target_bpw": 3.5,
  "aggregate": {

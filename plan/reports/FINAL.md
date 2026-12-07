@@ -15,4 +15,4 @@ llama.cpp reference (different protocol, 32768 tokens): Q4_K_M 17.76 @4.91 bpw, 
 So the current mixed-bit QG pack without learned correction does NOT hold quality at 3.5 bpw (collapse) and is clearly
 behind llama.cpp k-quants at about 4 bpw. This is the case the learned correction (W10 R1/R2) is meant to address; its real-model
 run is not done. No 3.5-bit quality claim can be made. Likely causes to investigate (unverified): weight-only sensitivity,
-2-bit blocks in the mix, RMS-sensitive layers; check per-tensor bits in bench/results/2026-12-06_pack_granite-4.2-3b_3.5.json.
+2-bit blocks in the mix, RMS-sensitive layers; check per-tensor bits in bench/pack_reports/2026-12-06_pack_granite-4.2-3b_3.5.json.
