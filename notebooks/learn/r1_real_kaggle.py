@@ -32,7 +32,7 @@ if not (CARGO / "cargo").exists():
     sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable")
 sh(f"git clone --depth 1 --branch {BRANCH} https://github.com/ngocchau-ai/Cautreo {SRC}")
 commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=SRC, text=True).strip()
-sh("cargo build --release -p cautreo-quant -p cautreo-learn --examples", cwd=SRC)
+sh("cargo build --release -p cautreo-quant && cargo build --release -p cautreo-learn --examples", cwd=SRC)
 sh([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "datasets"])
 from datasets import load_dataset
 from huggingface_hub import snapshot_download
@@ -42,9 +42,15 @@ text.write_text("".join(load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1",
 wsha, tsha = sha(mdir.glob("*.safetensors")), sha([mdir / "tokenizer.json"])
 rel = SRC / "target/release"
 trace, heldout, student = W / "teacher.ctrc", W / "heldout_H.txt", pathlib.Path("/tmp/student.gguf")
-sh([str(rel / "examples/record_text"), "--model", str(mdir), "--tokenizer", str(mdir), "--text-file", str(text),
-    "--out", str(trace), "--heldout-out", str(heldout), "--weights-sha", wsha, "--tokenizer-sha", tsha,
-    "--max-tokens", MAX_TOKENS])
+PRE = pathlib.Path("/kaggle/input/cautreo-w10-6-teacher-trace")  # trace of an earlier run of this same script (record step only)
+if (PRE / "teacher.ctrc").exists():
+    import shutil
+    for n in ("teacher.ctrc", "teacher.ctrc.docs", "heldout_H.txt"):
+        shutil.copy(PRE / n, W / n)
+else:
+    sh([str(rel / "examples/record_text"), "--model", str(mdir), "--tokenizer", str(mdir), "--text-file", str(text),
+        "--out", str(trace), "--heldout-out", str(heldout), "--weights-sha", wsha, "--tokenizer-sha", tsha,
+        "--max-tokens", MAX_TOKENS])
 sh([str(rel / "cautreo-quant"), "pack", str(mdir), str(student), "--target-bpw", "3.5", "--linear-bpw", "3.0",
     "--lo", "3", "--hi", "4", "--report", str(W / f"{DATE}_pack_r1_student.json")])
 out = W / f"{DATE}_r1_round_{MODEL.split('/')[-1]}.json"
@@ -52,4 +58,3 @@ sh([str(rel / "examples/r1_round"), "--student", str(student), "--trace", str(tr
     "--subset", "4096", "--out", str(out), "--runner", "kaggle cpu kernel", "--dtype", "3.5 linear bpw (3-bit g64)",
     "--date", DATE, "--commit", commit, "--bpw", "4.2036"])
 print(out.read_text())
-trace.unlink(); pathlib.Path(str(trace) + ".docs").rename(W / "teacher.ctrc.docs") if False else None
