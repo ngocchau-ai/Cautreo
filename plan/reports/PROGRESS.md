@@ -47,3 +47,4 @@
 2026-12-06 W4-5/W8-3 first real runs: granite-4.2-3b ppl bf16 23.01, qg4.25 64.23, qg3.5 12627.9 (FAILS quality), llama.cpp Q4_K_M 17.76/Q3_K_M 19.46; bench/results/
 2026-12-07 granite-4.2-3b linear-3.5bpw (uniform 3-bit g64): ppl 110.70 vs bf16 23.01; whole-model 3.5 unreachable (fixed embeddings)
 2026-12-08 W10-6: kernel v2 CANCEL_ACKNOWLEDGED during r1_round; no R1 number; stays BLOCKED
+2026-12-11 | Review | DONE: full engine & llama.cpp comparison review (MVP pre-alpha; 309 tests + clippy green; gaps: mmap, GEMM prefill, QG3/4 speed & PPL, K-quant GGUF, server real loader) | antigravity | plan/reports/REVIEW_2026-12-11.md
