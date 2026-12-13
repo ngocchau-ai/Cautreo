@@ -270,6 +270,9 @@ impl Vocab {
 
 pub struct BpeTokenizer {
     pub pre: PreSplit,
+    /// A pre-token that is itself in the vocab is emitted whole, without merges
+    /// (llama.cpp `ignore_merges`, set for the `qwen4` pre-tokenizer).
+    pub ignore_merges: bool,
     vocab: Vocab,
     /// Sorted by key `(left id << 32) | right id`: (key, rank, merged id); the lowest rank wins.
     merges: Vec<(u64, u32, u32)>,
@@ -340,6 +343,7 @@ impl BpeTokenizer {
             bos: None,
             eos: None,
             pre: PreSplit::Generic,
+            ignore_merges: false,
         })
     }
 
@@ -356,9 +360,10 @@ impl BpeTokenizer {
         t.bos = opt_id(src, "tokenizer.ggml.bos_token_id");
         t.eos = opt_id(src, "tokenizer.ggml.eos_token_id");
         if let Some(MetaValue::Str(p)) = src.meta("tokenizer.ggml.pre") {
-            if matches!(p.as_str(), "qwen2" | "qwen35" | "deepseek-r1-qwen") {
+            if matches!(p.as_str(), "qwen2" | "qwen35" | "qwen4" | "deepseek-r1-qwen") {
                 t.pre = PreSplit::Qwen;
             }
+            t.ignore_merges = p == "qwen4";
         }
         Ok(t)
     }
@@ -377,6 +382,13 @@ impl BpeTokenizer {
 
     fn bpe_word(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {
         let mut sym: Vec<u32> = Vec::new();
+        if self.ignore_merges {
+            let whole: String = word.bytes().map(|b| self.b2u[b as usize]).collect();
+            if let Some(id) = self.vocab.id(&whole) {
+                out.push(id);
+                return Ok(());
+            }
+        }
         let mut buf = [0u8; 4];
         for b in word.bytes() {
             let s = self.b2u[b as usize].encode_utf8(&mut buf);
@@ -516,6 +528,22 @@ mod tests {
         let t = tok();
         let ids = t.encode("xyz").unwrap();
         assert_eq!(ids, vec![b'x' as u32, b'y' as u32, b'z' as u32]);
+    }
+
+    #[test]
+    fn ignore_merges_keeps_vocab_words_whole() {
+        // "xyz" is a vocab entry with no merge path to it: plain BPE gives bytes,
+        // the qwen4 rule (llama.cpp `ignore_merges`) gives the one token.
+        let (mut t, m, mut s) = synthetic();
+        t.push("xyz".into());
+        s.push(false);
+        let mut tk = BpeTokenizer::from_vocab(t, &m, &s).unwrap();
+        assert_eq!(tk.encode("xyz").unwrap().len(), 3);
+        tk.ignore_merges = true;
+        let ids = tk.encode("xyz").unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(tk.token(ids[0]).unwrap(), "xyz");
+        assert_eq!(tk.decode(&tk.encode("hello world xyz").unwrap()).unwrap(), "hello world xyz");
     }
 
     #[test]
