@@ -1,0 +1,20 @@
+[package]
+name = "cautreo-learn"
+description = "Learning rounds: held-out protocol, ridge sufficient statistics, R1 corrector, R2 refit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cautreo-teach = { path = "../cautreo-teach" }
+cautreo-models = { path = "../cautreo-models" }
+cautreo-formats = { path = "../cautreo-formats" }
+
+[dev-dependencies]
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }

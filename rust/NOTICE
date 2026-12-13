@@ -1,0 +1,10 @@
+Cautreo
+Copyright 2026 91sLab - Cong ty TNHH 199X Ngoc Chau
+
+Licensed under either of the MIT license (LICENSE-MIT) or the Apache License,
+Version 2.0 (LICENSE-APACHE), at your option.
+
+Portions are ported from llama.cpp / ggml (https://github.com/ggml-org/llama.cpp),
+MIT License, Copyright (c) 2023-2026 The ggml authors: the IQ1_S / IQ2_XXS lookup tables
+(crates/cautreo-kernels/src/iq_tables.rs) and the qwen4exp model graph
+(crates/cautreo-models/src/qwen4.rs).

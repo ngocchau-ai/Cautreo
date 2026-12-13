@@ -1,0 +1,25 @@
+[package]
+name = "cautreo-models"
+description = "Generic decoder (Llama-style) and MoE blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# In-memory synthetic model source (tests, walking-skeleton CLI). No extra dependencies.
+testutil = []
+
+[dependencies]
+cautreo-tensor = { path = "../cautreo-tensor" }
+cautreo-kernels = { path = "../cautreo-kernels" }
+cautreo-formats = { path = "../cautreo-formats" }
+cautreo-pager = { path = "../cautreo-pager" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,0 +1,22 @@
+[package]
+name = "cautreo-server"
+description = "OpenAI-compatible local HTTP server (std only): completions, chat, health, metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cautreo-server"
+path = "src/main.rs"
+
+[dependencies]
+cautreo-models = { path = "../cautreo-models", features = ["testutil"] }
+cautreo-runtime = { path = "../cautreo-runtime" }
+cautreo-kernels = { path = "../cautreo-kernels" }
+nps-core = { path = "../nps-core" }

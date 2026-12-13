@@ -1,0 +1,15 @@
+[package]
+name = "cautreo-kernels"
+description = "Compute kernels: scalar reference, AVX2, AVX-512 (runtime dispatch)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cautreo-tensor = { path = "../cautreo-tensor" }

@@ -54,3 +54,5 @@ docs/session-correlation.md
 
 # GitHub Actions (add if/when CI is configured)
 # .github/
+# Rust engine build output
+rust/target/

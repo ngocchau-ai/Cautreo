@@ -1,0 +1,4 @@
+# Local Windows-GNU hosts whose PATH linker (llvm-mingw) lacks libgcc: use Rust's bundled CRT/libs.
+# No effect on MSVC or Linux targets.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

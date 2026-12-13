@@ -36,6 +36,17 @@
 
 ---
 
+## Rust engine (91sLab, research prototype)
+
+[`rust/`](rust/) holds a separate Rust implementation of Cautreo (MIT or Apache-2.0). It runs
+GGUF models on CPU with a user-set RAM budget (`--ram-limit`): for MoE models it keeps the
+always-used weights resident and caches the hottest experts in the rest of the budget.
+
+- Benchmark vs llama.cpp, wins and losses: [docs/benchmarks/2026-12-rust-engine-vs-llama-cpp.md](docs/benchmarks/2026-12-rust-engine-vs-llama-cpp.md)
+- Blog post: [docs/blog/2026-12-13-a-35b-moe-in-4-gb.md](docs/blog/2026-12-13-a-35b-moe-in-4-gb.md)
+
+---
+
 ## Features
 
 | Feature | Description |
