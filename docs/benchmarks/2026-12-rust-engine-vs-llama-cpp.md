@@ -92,11 +92,23 @@ A code review after round 14 found and fixed these bugs. Logits stayed bit-ident
   overflowed; tiny MoE models could panic when sizing the expert cache; IQ1_S kernels did not
   compile on non-x86 targets; a CPU feature check (F16C) was missing. All fixed.
 
-Known open items from the review: some environment flags are read on hot paths; a failed
-step can leave a session's cache inconsistent; `CAUTREO_EVICT=dontneed` must only be used with a
-file-backed model.
+## 6. Open items, with the planned fix
 
-## 6. Limits of these results
+These were found in the review and are **not fixed** in this commit.
+
+| # | Problem | Risk | Planned fix |
+|---|---|---|---|
+| 1 | Batched prefill (`layers.rs`, `linear_prefill`) hands out output slices to threads in a way that can overlap. This is the main suspect for the rare mismatch in section 4. | Possible wrong output, rarely | Split the output buffer with `chunks_mut` so each thread owns a disjoint slice, then re-run the 70-run mismatch test. |
+| 2 | Under a RAM limit, experts are fetched per token inside a prefill chunk, so the same expert can be read, evicted and read again. | Slower prefill under tight caps | Collect the experts a whole chunk needs, fetch each once, pin them until the chunk ends. |
+| 3 | A failed step (for example an I/O error mid-token) can leave a session's KV and recurrent state half-updated. | Wrong output after an error | Commit state only after the step succeeds, or reset the session on error. |
+| 4 | `CAUTREO_EVICT=dontneed` is only safe when the model is memory-mapped from a file; on a heap copy it discards real data. | Corrupt weights if misused | Refuse the setting (fall back to the default) when the source is not file-backed. |
+| 5 | Some `CAUTREO_*` environment flags, including the RAM limit in the per-layer embedding path, are re-read on hot paths. | Small overhead, and a mid-run change is half-applied | Read all flags once into a config struct at model load. |
+
+Other limits that are design gaps rather than bugs: Qwen4 context is capped at 2048 tokens,
+prefill is still slower than llama.cpp, and nothing outside the inference path (the server,
+`cautreo-learn`, `cautreo-teach`, the desktop app) was benchmarked here.
+
+## 7. Limits of these results
 
 - One cloud VM, one CPU family (Xeon with AVX-512 and AMX). With AMX turned off on the same VM
   (closer to an AVX-512 laptop), 4B first-turn prefill was about 0.9–1.0x llama.cpp (round 9).
@@ -104,8 +116,12 @@ file-backed model.
   it does not show answer quality.
 - Rounds 5–6 used random weights.
 - No ARM, GPU or Windows numbers yet.
+- Not measured at all: answer quality on real tasks, context longer than 2048 tokens on Qwen4,
+  power use, and the improved prefill (section 5) against llama.cpp.
+- Only 3 to 10 repetitions per test, on a shared VM. Differences under about 15% should be read
+  as "about equal".
 
-## 7. Reproducing
+## 8. Reproducing
 
 Build: `cd rust && cargo build --release -p cautreo-cli`. Run, for example:
 

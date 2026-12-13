@@ -365,6 +365,10 @@ CAUTREO builds on and extends:
 
 MIT License — see [LICENSE](LICENSE).
 
+The Rust engine in [`rust/`](rust/) is licensed under MIT or Apache-2.0, at your option
+(see [`rust/LICENSE-MIT`](rust/LICENSE-MIT), [`rust/LICENSE-APACHE`](rust/LICENSE-APACHE) and
+[`rust/NOTICE`](rust/NOTICE), which credits code ported from llama.cpp / ggml under MIT).
+
 ---
 
 <p align="center">Built with ❤️ in C11 &nbsp;·&nbsp; No runtime dependencies &nbsp;·&nbsp; Pure signal, no noise</p>
