@@ -44,6 +44,11 @@ always-used weights resident and caches the hottest experts in the rest of the b
 
 - Benchmark vs llama.cpp, wins and losses: [docs/benchmarks/2026-12-rust-engine-vs-llama-cpp.md](docs/benchmarks/2026-12-rust-engine-vs-llama-cpp.md)
 - Blog post: [docs/blog/2026-12-13-a-35b-moe-in-4-gb.md](docs/blog/2026-12-13-a-35b-moe-in-4-gb.md)
+- Qwen4-35B-A3B: 32k context under a 6 GB cap with QSA sparse attention (2-bit file passes a
+  32k needle test in about 38 min on 4 vCPU; the 1-bit file fails it). See section 9 of the
+  benchmark report.
+- `cautreo-server` shares a prompt prefix cache across requests (`CAUTREO_PREFIX_CACHE_MB`,
+  default 512): six chat requests on one system prompt went from 464 s to 97 s.
 
 ---
 

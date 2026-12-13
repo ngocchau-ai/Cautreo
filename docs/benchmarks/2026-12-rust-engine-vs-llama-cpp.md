@@ -74,7 +74,7 @@ desktop app, or with `CAUTREO_RAM_LIMIT`.
 | Hotness-aware expert policy (EMA) vs plain LRU (round 14) | EMA read less disk but was faster on only 1 of 3 prompts | Missed |
 | Token agreement with llama.cpp on the 1-bit model (round 12) | 67% top-1 | Not a fair quality test: llama.cpp agrees with itself only 66% when its batch size changes |
 | Rare batched-prefill mismatch | 1 in 25 runs in round 13; 0 in about 70 runs since; cause not found | Open |
-| Context length on Qwen4 | Max 2048 tokens (sparse-attention selector not ported) | Limit |
+| Context length on Qwen4 | Max 2048 tokens in round 14. Fixed later the same day: the sparse-attention selector is ported and 32k works (section 9) | Fixed |
 
 ## 5. Post-review fixes (13 December 2026)
 
@@ -104,8 +104,7 @@ These were found in the review and are **not fixed** in this commit.
 | 4 | `CAUTREO_EVICT=dontneed` is only safe when the model is memory-mapped from a file; on a heap copy it discards real data. | Corrupt weights if misused | Refuse the setting (fall back to the default) when the source is not file-backed. |
 | 5 | Some `CAUTREO_*` environment flags, including the RAM limit in the per-layer embedding path, are re-read on hot paths. | Small overhead, and a mid-run change is half-applied | Read all flags once into a config struct at model load. |
 
-Other limits that are design gaps rather than bugs: Qwen4 context is capped at 2048 tokens,
-prefill is still slower than llama.cpp, and nothing outside the inference path (the server,
+Other limits that are design gaps rather than bugs: prefill is still slower than llama.cpp, and nothing outside the inference path (the server,
 `cautreo-learn`, `cautreo-teach`, the desktop app) was benchmarked here.
 
 ## 7. Limits of these results
@@ -116,7 +115,7 @@ prefill is still slower than llama.cpp, and nothing outside the inference path (
   it does not show answer quality.
 - Rounds 5–6 used random weights.
 - No ARM, GPU or Windows numbers yet.
-- Not measured at all: answer quality on real tasks, context longer than 2048 tokens on Qwen4,
+- Not measured at all: answer quality on real tasks (section 9 has one needle test, not a quality test),
   power use, and the improved prefill (section 5) against llama.cpp.
 - Only 3 to 10 repetitions per test, on a shared VM. Differences under about 15% should be read
   as "about equal".
@@ -132,3 +131,67 @@ cautreo-cli run model.gguf --prompt "..." -n 128 --threads 4 --ram-limit 4G
 `CAUTREO_TIMING=1` prints prefill and decode time as JSON on stderr. The llama.cpp side used
 `llama-server` with `cache_prompt: false`, greedy sampling and `ignore_eos`. The memory caps
 were Linux cgroup v1 `memory.limit_in_bytes` groups that held both engines in turn.
+
+## 9. Follow-up (13 December 2026): 32k context, parallel requests, shared prompt cache
+
+Setup for everything in this section: 4 vCPU of the same VM, Qwen4-35B-A3B **IQ2_XXS**
+(mradermacher i1, 22.75 GB file), a real 6 GB cgroup v1 cap, and the model's page cache evicted
+(`posix_fadvise` DONTNEED) before each run so earlier runs could not leak cached pages in.
+llama.cpp was commit `6790357`. One run per point, so read the timings as rough.
+
+### 9.1 32k context with QSA sparse attention
+
+The QSA block selector is ported from llama.cpp (`build_qsa_sel`): each full-attention layer
+keeps a small indexer key per token and attends to the top 512 pooled blocks of 4 tokens.
+Max context is 32768 when the model has an indexer (`CAUTREO_Q4_MAX_CTX` to change it,
+`CAUTREO_Q4_DENSE=1` to turn selection off). KV costs about 26.5 KB per token.
+
+Needle test (a code hidden early in a long prompt, asked for at the end):
+
+| Prompt | IQ2_XXS | IQ1_S |
+|---|---|---|
+| 1.6k tokens | correct, 87 s | partly correct |
+| 4k tokens | correct, 231 s | wrong |
+| 32k tokens (32,172) | correct, 2265 s (about 38 min, about 14 tok/s); anonymous memory peak 1.43 GB | wrong |
+
+The 1-bit file fails because the model is too weak at that size, not because of the selector:
+at 4k the question tokens picked 93% of the needle's blocks, against 52% for random ones.
+
+### 9.2 Parallel requests: memory per request vs llama-server
+
+Cautreo allocates a request's state on demand and frees it when the request ends. llama-server
+allocates its whole `-c` pool at start and repacks weights for AMX (about 1 GB anonymous memory).
+Per sequence both need the same recurrent state (63 MiB) and per-token KV (20 + 5 KB).
+
+| Engine | Idle anonymous memory | Per extra request | 1 request, 420 tokens | 4 parallel |
+|---|---|---|---|---|
+| Cautreo | 0.38 GB | about 70–90 MB + 26.5 KB/token | 32 s | 96 s |
+| llama-server | 1.86 GB (`-np 4 -c 16384`) to 2.53 GB (`-np 8 -c 32768`) | already reserved | 13 s | 35 s |
+
+So Cautreo uses about 1.5–2 GB less memory at idle, and llama.cpp is about 2.5x faster at prefill
+here.
+
+### 9.3 Shared prompt prefix cache in `cautreo-server`
+
+Hybrid models (DeltaNet + attention) cannot rewind their state, so the cache only reuses an
+exact token prefix. It keeps copies of the state at message starts (end of the system prompt,
+start of the last user message, start of the reply) and the end state of each finished request,
+shared by all connections. It evicts end states first, then the least recently used copies.
+Budget: `CAUTREO_PREFIX_CACHE_MB` (default 512; `0` turns it off). Responses report
+`usage.prompt_tokens_details.cached_tokens`; `/metrics` has `cautreo_prompt_cached_tokens_total`
+and `cautreo_prefix_cache_bytes`.
+
+Six chat requests sharing a 1.35k-token system prompt (one first turn, three in parallel, a
+second turn, an edited second turn):
+
+| | Cache off | Cache on |
+|---|---|---|
+| Total time | 464 s | 97 s |
+| Parallel requests | about 232 s each | 10–11 s each (1346 tokens reused) |
+| Second turn | 78 s | 5.4 s |
+| Anonymous memory peak | 0.84 GB | 1.49 GB |
+
+All six replies were identical with and without the cache. The cache only helps when the
+client sends the same bytes again: a system prompt that changes (a clock, a counter) misses
+every time.
+

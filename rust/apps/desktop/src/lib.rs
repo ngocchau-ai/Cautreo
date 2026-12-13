@@ -204,7 +204,7 @@ impl FsProvider {
         let tok = src.tokenizer()?;
         let family = ChatFamily::detect(&src);
         let sha = src.weights_sha256().to_string();
-        // Local bench patch: serve Qwen4 (`qwen4exp`) too, on all cores (CAUTREO_THREADS).
+        // Qwen4 (`qwen4exp`) has its own model type; both run on all cores (CAUTREO_THREADS).
         let is_q4 = matches!(src.meta("general.architecture"), Some(MetaValue::Str(a)) if a == "qwen4exp");
         let model: Arc<dyn cautreo_models::Model> = if is_q4 {
             Arc::new(cautreo_models::Qwen4Model::load_with_backend(src, par_backend())?)

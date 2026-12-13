@@ -15,4 +15,9 @@ Goals
 
 Build: `cargo build --release -p cautreo-cli`. Test: `cargo test --workspace --release`.
 RAM budget: `cautreo-cli run model.gguf --prompt "..." --ram-limit 4G` (or `CAUTREO_RAM_LIMIT`).
+Server: `cautreo-server` (OpenAI-compatible, used by the desktop app). It shares a prompt prefix
+cache across requests: `CAUTREO_PREFIX_CACHE_MB` (default 512, `0` = off). Only exact prefixes
+are reused, so keep the system prompt byte-for-byte the same between requests.
+Qwen4 (`qwen4exp`): context up to 32768 with QSA (`CAUTREO_Q4_MAX_CTX`, `CAUTREO_Q4_DENSE=1`).
+Threads: `CAUTREO_THREADS`.
 Contributing and agent rules: `AGENTS.md`.
