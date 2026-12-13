@@ -51,6 +51,15 @@ pub trait Model: Send + Sync {
     fn new_state(&self) -> Box<dyn State>;
     /// Runs `tokens` at positions continuing `state`; returns logits for the last token.
     fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String>;
+    /// Independent deep copy of `state`: continuing the copy gives exactly what continuing the
+    /// original would. Used to reuse a prompt prefix across requests. `None` if unsupported.
+    fn fork_state(&self, _state: &dyn State) -> Option<Box<dyn State>> {
+        None
+    }
+    /// Bytes of RAM `state` holds (prompt cache budget).
+    fn state_bytes(&self, _state: &dyn State) -> usize {
+        0
+    }
 }
 
 pub mod attention;

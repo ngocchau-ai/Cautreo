@@ -377,6 +377,18 @@ fn metrics_text(inner: &Inner) -> String {
         m.prompt_tokens.load(Ordering::Relaxed).to_string(),
     );
     put(
+        "cautreo_prompt_cached_tokens_total",
+        "counter",
+        "Prompt tokens served from the shared prefix cache",
+        m.cached_tokens.load(Ordering::Relaxed).to_string(),
+    );
+    put(
+        "cautreo_prefix_cache_bytes",
+        "gauge",
+        "RAM held by the shared prefix cache",
+        inner.prefix.bytes().to_string(),
+    );
+    put(
         "cautreo_tokens_generated_total",
         "counter",
         "Tokens generated",
@@ -660,7 +672,7 @@ fn run_inference(
     let model_name = act.name.as_str();
     let n_prompt = p.prompt.len();
 
-    let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize)>| {
+    let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize, usize)>| {
         let fin = finish.map_or(Json::Null, Json::str);
         let choice = if chat {
             let mut d = vec![];
@@ -696,8 +708,8 @@ fn run_inference(
             ("model", Json::str(model_name)),
             ("choices", Json::Arr(vec![choice])),
         ];
-        if let Some((pt, ct)) = usage {
-            o.push(("usage", usage_json(pt, ct)));
+        if let Some((pt, ct, cached)) = usage {
+            o.push(("usage", usage_json(pt, ct, cached)));
         }
         Json::obj(o).encode()
     };
@@ -710,7 +722,7 @@ fn run_inference(
         if chat {
             http::write_sse_data(w, &chunk("", true, None, None))?;
         }
-        let r = generate(act, &p, &mut generated, |toks| {
+        let r = generate(inner, act, &p, &mut generated, |toks| {
             // Emit only the text that is final: the decode of all tokens must extend what was sent.
             let full = act.tokenizer.decode(toks);
             if full.len() > emitted.len() && full.starts_with(&emitted) {
@@ -721,7 +733,7 @@ fn run_inference(
             Ok(())
         });
         match &r {
-            Ok(finish) => {
+            Ok((finish, cached)) => {
                 let full = act.tokenizer.decode(&generated);
                 if full.len() > emitted.len() && full.starts_with(&emitted) {
                     let delta = full[emitted.len()..].to_string();
@@ -729,7 +741,7 @@ fn run_inference(
                 }
                 http::write_sse_data(
                     w,
-                    &chunk("", false, Some(finish), Some((n_prompt, generated.len()))),
+                    &chunk("", false, Some(finish), Some((n_prompt, generated.len(), *cached))),
                 )?;
             }
             Err(GenError::Model(m)) => {
@@ -742,9 +754,9 @@ fn run_inference(
         }
         r
     } else {
-        let r = generate(act, &p, &mut generated, |_| Ok(()));
+        let r = generate(inner, act, &p, &mut generated, |_| Ok(()));
         match &r {
-            Ok(finish) => {
+            Ok((finish, cached)) => {
                 let text = act.tokenizer.decode(&generated);
                 let choice = if chat {
                     Json::obj(vec![
@@ -779,7 +791,7 @@ fn run_inference(
                     ("created", Json::Num(created as f64)),
                     ("model", Json::str(model_name)),
                     ("choices", Json::Arr(vec![choice])),
-                    ("usage", usage_json(n_prompt, generated.len())),
+                    ("usage", usage_json(n_prompt, generated.len(), *cached)),
                 ]);
                 json_response(w, 200, &body)?;
             }
@@ -801,6 +813,9 @@ fn run_inference(
         m.last_tps
             .store((generated.len() as f64 / secs).to_bits(), Ordering::Relaxed);
     }
+    if let Ok((_, cached)) = &result {
+        m.cached_tokens.fetch_add(*cached as u64, Ordering::Relaxed);
+    }
     match result {
         Ok(_) => Ok(Outcome {
             status: 200,
@@ -820,11 +835,15 @@ fn run_inference(
     }
 }
 
-fn usage_json(prompt: usize, completion: usize) -> Json {
+fn usage_json(prompt: usize, completion: usize, cached: usize) -> Json {
     Json::obj(vec![
         ("prompt_tokens", Json::num(prompt)),
         ("completion_tokens", Json::num(completion)),
         ("total_tokens", Json::num(prompt + completion)),
+        (
+            "prompt_tokens_details",
+            Json::obj(vec![("cached_tokens", Json::num(cached))]),
+        ),
     ])
 }
 
@@ -834,24 +853,34 @@ enum GenError {
 }
 
 /// Prefill + sampling loop. `on_token` sees all tokens so far after each new (non-EOS) token.
-/// Returns the finish reason. The EOS token is neither stored in `out` nor decoded into text.
+/// Returns the finish reason and how many prompt tokens came from the prefix cache. The EOS
+/// token is neither stored in `out` nor decoded into text.
 fn generate(
+    inner: &Inner,
     act: &LoadedModel,
     p: &Params,
     out: &mut Vec<u32>,
     mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
-) -> Result<&'static str, GenError> {
+) -> Result<(&'static str, usize), GenError> {
     let model = act.model.as_ref();
-    let mut state = model.new_state();
-    let mut logits = model
-        .forward(&p.prompt, state.as_mut())
+    let cache = &inner.prefix;
+    let owner = Arc::as_ptr(&act.model) as *const () as usize;
+    let boundary = match act.tokenizer.encode("<|im_start|>").as_slice() {
+        [b] => Some(*b),
+        _ => None,
+    };
+    let (mut state, mut logits, reused) = cache
+        .prefill(model, owner, &p.prompt, boundary)
         .map_err(GenError::Model)?;
+    let mut fed = p.prompt.clone();
     let mut sampler = Sampler::new(p.sampler.clone());
     let eos = act.tokenizer.eos();
+    let mut finish = "length";
     for _ in 0..p.max_tokens {
         let tok = sampler.sample(&logits).map_err(GenError::Model)?;
         if Some(tok) == eos {
-            return Ok("stop");
+            finish = "stop";
+            break;
         }
         out.push(tok);
         on_token(out).map_err(GenError::Io)?;
@@ -861,6 +890,9 @@ fn generate(
         logits = model
             .forward(&[tok], state.as_mut())
             .map_err(GenError::Model)?;
+        fed.push(tok);
     }
-    Ok("length")
+    cache.touch(owner, &p.prompt[..reused]);
+    cache.put(model, owner, fed, state, true);
+    Ok((finish, reused))
 }

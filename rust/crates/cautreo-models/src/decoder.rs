@@ -1309,6 +1309,15 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
     fn config(&self) -> &ModelConfig {
         &self.cfg
     }
+    fn fork_state(&self, state: &dyn State) -> Option<Box<dyn State>> {
+        let snap = self.snapshot(state).ok()?;
+        let mut st = self.new_state();
+        self.restore(st.as_mut(), &snap).ok()?;
+        Some(st)
+    }
+    fn state_bytes(&self, state: &dyn State) -> usize {
+        DecoderModel::state_bytes(self, state)
+    }
 
     fn new_state(&self) -> Box<dyn State> {
         let mut st = Box::new(DecoderState {

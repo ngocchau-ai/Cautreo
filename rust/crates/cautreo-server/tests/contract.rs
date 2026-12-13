@@ -614,3 +614,38 @@ fn ring_sink_is_bounded() {
     assert_eq!(t, ["2", "3", "4"]);
     assert_eq!(ring.tail(1)[0].detail, "4");
 }
+
+#[test]
+fn shared_prefix_is_reused_and_changes_nothing() {
+    let warm = start();
+    let cold = start();
+    let ask = |fx: &Fixture, prompt: &str, n: usize| {
+        let r = post(
+            fx,
+            "/v1/completions",
+            &format!(r#"{{"prompt":"{prompt}","max_tokens":{n},"temperature":0}}"#),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        let j = json(&r);
+        let text = j.get("choices").and_then(Json::as_arr).unwrap()[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        let cached = j
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Json::as_f64)
+            .unwrap() as usize;
+        (text, cached)
+    };
+    let head = "shared block for lanes. ";
+    // one token: the request leaves its state exactly at the end of the prompt
+    assert_eq!(ask(&warm, head, 1).1, 0);
+    let (t, c) = ask(&warm, &format!("{head}q one"), 6);
+    assert_eq!(c, head.len());
+    assert_eq!((t, 0), ask(&cold, &format!("{head}q one"), 6));
+    let m = get(&warm, "/metrics");
+    assert!(m.body.contains(&format!("cautreo_prompt_cached_tokens_total {}", head.len())), "{}", m.body);
+}

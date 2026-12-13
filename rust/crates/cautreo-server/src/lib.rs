@@ -9,6 +9,7 @@
 pub mod http;
 pub mod json;
 mod openai;
+mod prefix;
 
 pub use openai::{chatml, ByteTokenizer, ChatMessage, ChatTemplate, Tokenizer};
 
@@ -157,6 +158,8 @@ pub(crate) struct Metrics {
     /// f64 bits.
     pub last_tps: AtomicU64,
     pub ids: AtomicU64,
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: AtomicU64,
 }
 
 pub(crate) struct Inner {
@@ -166,6 +169,8 @@ pub(crate) struct Inner {
     pub metrics: Metrics,
     pub provider: Option<Arc<dyn ModelProvider>>,
     pub ui: Option<&'static str>,
+    /// Prompt prefix states shared by all requests.
+    pub prefix: prefix::PrefixCache,
 }
 
 impl Inner {
@@ -256,6 +261,7 @@ impl Server {
                 metrics: Metrics::default(),
                 provider: None,
                 ui: None,
+                prefix: prefix::PrefixCache::from_env(),
             }),
         }
     }

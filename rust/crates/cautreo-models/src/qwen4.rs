@@ -1213,6 +1213,26 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
         }
         st
     }
+    fn fork_state(&self, state: &dyn State) -> Option<Box<dyn State>> {
+        let key = state as *const dyn State as *const () as usize;
+        let mut m = self.reg.lock().ok()?;
+        let c = m.get(&key)?.clone();
+        let mut st = Box::new(Q4State { key: 0, reg: self.reg.clone() });
+        st.key = &*st as *const Q4State as usize;
+        m.insert(st.key, c);
+        Some(st)
+    }
+    fn state_bytes(&self, state: &dyn State) -> usize {
+        let key = state as *const dyn State as *const () as usize;
+        let Ok(m) = self.reg.lock() else { return 0 };
+        let Some(c) = m.get(&key) else { return 0 };
+        let f32s = |v: &Vec<Vec<f32>>| v.iter().map(|x| x.len() * 4).sum::<usize>();
+        c.k.iter().chain(c.v.iter()).map(|x| x.len() * 2).sum::<usize>()
+            + c.lin.iter().flatten().map(|l| l.bytes()).sum::<usize>()
+            + f32s(&c.ik)
+            + f32s(&c.pk)
+            + (c.toks.len() + c.ple_hist.len()) * 4
+    }
     fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String> {
         let bc = Self::batch_chunk();
         if bc > 1 && tokens.len() > 1 && !q4dump_on() {
