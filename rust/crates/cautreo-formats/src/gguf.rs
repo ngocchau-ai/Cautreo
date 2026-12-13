@@ -203,6 +203,7 @@ pub enum GgmlType {
     BF16,
     Q8_0,
     Q4_0,
+    Q5_0,
     Q4K,
     Q5K,
     Q6K,
@@ -221,6 +222,7 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            6 => Self::Q5_0,
             8 => Self::Q8_0,
             12 => Self::Q4K,
             13 => Self::Q5K,
@@ -243,6 +245,7 @@ impl GgmlType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q5_0 => 6,
             Self::Q8_0 => 8,
             Self::Q4K => 12,
             Self::Q5K => 13,
@@ -265,6 +268,7 @@ impl GgmlType {
             Self::Q5K => Some(DType::Q5K),
             Self::Q6K => Some(DType::Q6K),
             Self::Q4_0 => Some(DType::Q4_0),
+            Self::Q5_0 => Some(DType::Q5_0),
             Self::Other(10) => Some(DType::Q2K),
             Self::Other(19) => Some(DType::IQ1S),
             Self::Other(16) => Some(DType::IQ2XXS),
@@ -283,6 +287,7 @@ impl GgmlType {
             DType::Q5K => Self::Q5K,
             DType::Q6K => Self::Q6K,
             DType::Q4_0 => Self::Q4_0,
+            DType::Q5_0 => Self::Q5_0,
             DType::Q2K => Self::Other(10),
             DType::IQ1S => Self::Other(19),
             DType::IQ2XXS => Self::Other(16),
@@ -293,6 +298,7 @@ impl GgmlType {
     pub fn block(self) -> Option<(usize, usize)> {
         match self {
             Self::Q4_0 => Some((32, 18)),
+            Self::Q5_0 => Some((32, 22)),
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
@@ -684,6 +690,21 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
                 let qs = &b[2..];
                 out.extend(qs.iter().map(|&q| ((q & 0xf) as i32 - 8) as f32 * d));
                 out.extend(qs.iter().map(|&q| ((q >> 4) as i32 - 8) as f32 * d));
+            }
+        }
+        GgmlType::Q5_0 => {
+            for b in bytes.chunks_exact(bb) {
+                let d = h(b);
+                let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+                let qs = &b[6..];
+                out.extend(qs.iter().enumerate().map(|(j, &q)| {
+                    let v = (q & 0xf) as u32 | (((qh >> j) << 4) & 0x10);
+                    (v as i32 - 16) as f32 * d
+                }));
+                out.extend(qs.iter().enumerate().map(|(j, &q)| {
+                    let v = (q >> 4) as u32 | ((qh >> (j + 12)) & 0x10);
+                    (v as i32 - 16) as f32 * d
+                }));
             }
         }
         GgmlType::Q4K | GgmlType::Q5K => {
@@ -1338,6 +1359,17 @@ mod tests {
         for i in 0..32 {
             assert_eq!(out[i], (nib[i] as f32 - 8.0) * 0.5, "i={i}");
         }
+    }
+
+    #[test]
+    fn dequant_q5_0_matches_ggml() {
+        // Two blocks with random codes; WANT comes from ggml's own Q5_0 to_float.
+    const BLK: [u8; 44] = [0,32,59,175,109,27,122,145,80,57,115,233,227,230,169,184,242,130,114,96,120,3,102,161,205,204,1,112,193,110,77,182,178,136,102,31,163,224,177,244,25,36,221,252,];
+    const WANT: [f32; 64] = [7.812500000e-02,7.812500000e-03,-1.250000000e-01,7.031250000e-02,2.343750000e-02,7.031250000e-02,-1.015625000e-01,-7.812500000e-02,7.031250000e-02,6.250000000e-02,1.562500000e-02,1.562500000e-02,-1.093750000e-01,0.000000000e+00,-6.250000000e-02,2.343750000e-02,5.468750000e-02,-5.468750000e-02,3.906250000e-02,2.343750000e-02,-7.031250000e-02,1.093750000e-01,1.093750000e-01,-1.562500000e-02,7.812500000e-02,8.593750000e-02,-7.812500000e-03,6.250000000e-02,5.468750000e-02,-7.812500000e-02,-7.031250000e-02,-1.250000000e-01,-1.054382324e-02,2.108764648e-02,-1.370697021e-01,-6.326293945e-02,1.476135254e-01,8.435058594e-02,-6.326293945e-02,-1.581573486e-01,1.370697021e-01,1.687011719e-01,-1.054382324e-02,-4.217529297e-02,7.380676270e-02,1.265258789e-01,-1.370697021e-01,-1.265258789e-01,-1.265258789e-01,1.054382324e-01,1.265258789e-01,5.271911621e-02,5.271911621e-02,8.435058594e-02,1.054382324e-01,1.581573486e-01,6.326293945e-02,2.108764648e-02,5.271911621e-02,1.054382324e-02,-1.054382324e-02,-2.108764648e-02,-1.370697021e-01,1.054382324e-02,];
+        let out = dequantize(GgmlType::Q5_0, &BLK, 64).unwrap();
+        assert_eq!(out, WANT);
+        let k = GgmlType::Q5_0.dtype().unwrap();
+        assert_eq!(k.block_bytes(), 22);
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub enum DType {
     Q6K,
     /// GGUF Q4_0: 32 weights, f16 d + 16 nibble bytes (18 bytes). Gather/dequant only.
     Q4_0,
+    /// GGUF Q5_0: 32 weights, f16 d + 4 high-bit bytes + 16 nibble bytes (22 bytes). Gather/dequant only.
+    Q5_0,
     /// GGUF Q2_K: 256 weights, 16 scale/min bytes + 64 code bytes + f16 d + f16 dmin (84 bytes).
     Q2K,
     /// GGUF IQ1_S: 256 weights, f16 d + 32 grid-index bytes + 8 u16 high bits/scales (50 bytes).
@@ -42,7 +44,7 @@ impl DType {
             DType::Q8_0 => 32,
             DType::QG { group, .. } => group as usize,
             DType::Q4K | DType::Q5K | DType::Q6K => 256,
-            DType::Q4_0 => 32,
+            DType::Q4_0 | DType::Q5_0 => 32,
             DType::Q2K | DType::IQ1S | DType::IQ2XXS => 256,
         }
     }
@@ -58,6 +60,7 @@ impl DType {
             DType::Q5K => 176,
             DType::Q6K => 210,
             DType::Q4_0 => 18,
+            DType::Q5_0 => 22,
             DType::Q2K => 84,
             DType::IQ1S => 50,
             DType::IQ2XXS => 66,

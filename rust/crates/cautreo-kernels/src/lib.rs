@@ -291,7 +291,7 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
                 cautreo_tensor::kquant::dequant_q6k_block(blk, o);
             }
         }
-        DType::Q4_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS => crate::iq::dequant_row(dtype, row, out),
+        DType::Q4_0 | DType::Q5_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS => crate::iq::dequant_row(dtype, row, out),
     }
 }
 
