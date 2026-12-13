@@ -204,7 +204,13 @@ impl FsProvider {
         let tok = src.tokenizer()?;
         let family = ChatFamily::detect(&src);
         let sha = src.weights_sha256().to_string();
-        let model = DecoderModel::load_with_backend(src, cautreo_kernels::detect())?;
+        // Local bench patch: serve Qwen4 (`qwen4exp`) too, on all cores (CAUTREO_THREADS).
+        let is_q4 = matches!(src.meta("general.architecture"), Some(MetaValue::Str(a)) if a == "qwen4exp");
+        let model: Arc<dyn cautreo_models::Model> = if is_q4 {
+            Arc::new(cautreo_models::Qwen4Model::load_with_backend(src, par_backend())?)
+        } else {
+            Arc::new(DecoderModel::load_with_backend(src, par_backend())?)
+        };
         let template: ChatTemplate = Arc::new(move |msgs: &[ChatMessage]| match family {
             Some(f) => f.render(&to_messages(msgs), true),
             None => chatml(msgs),
@@ -222,7 +228,7 @@ impl FsProvider {
             id: id.to_string(),
             name: label(path),
             sha256: sha,
-            model: Arc::new(model),
+            model,
             tokenizer,
             template,
         })
@@ -330,6 +336,55 @@ impl ModelSource for AnySource {
     fn weights_sha256(&self) -> &str {
         self.inner().weights_sha256()
     }
+}
+
+struct Par {
+    inner: Box<dyn cautreo_kernels::Backend>,
+    threads: usize,
+}
+
+impl cautreo_kernels::Backend for Par {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn threads(&self) -> usize {
+        self.threads.max(1)
+    }
+    fn kquant_mode(&self) -> Option<bool> {
+        self.inner.kquant_mode()
+    }
+    fn matvec(&self, w: &cautreo_tensor::WeightView<'_>, x: &[f32], y: &mut [f32]) {
+        cautreo_kernels::parallel::matvec_parallel(self.inner.as_ref(), w, x, y, self.threads);
+    }
+    unsafe fn matmul(&self, w: &cautreo_tensor::WeightView<'_>, xs: &[f32], n: usize, ys: *mut f32, ld: usize) {
+        // SAFETY: forwarded contract.
+        unsafe { cautreo_kernels::parallel::matmul_parallel(self.inner.as_ref(), w, xs, n, ys, ld, self.threads) }
+    }
+    unsafe fn matvec_many(&self, jobs: &[cautreo_kernels::MvJob<'_>]) {
+        // SAFETY: forwarded contract.
+        unsafe { cautreo_kernels::parallel::matvec_many_parallel(self.inner.as_ref(), jobs, self.threads) }
+    }
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+        self.inner.rmsnorm(x, weight, eps, out)
+    }
+    fn softmax(&self, x: &mut [f32]) {
+        self.inner.softmax(x)
+    }
+    fn silu_mul(&self, gate: &mut [f32], up: &[f32]) {
+        self.inner.silu_mul(gate, up)
+    }
+    fn rope(&self, head: &mut [f32], pos: usize, theta: f32) {
+        self.inner.rope(head, pos, theta)
+    }
+}
+
+fn par_backend() -> Box<dyn cautreo_kernels::Backend> {
+    let threads = std::env::var("CAUTREO_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let be = cautreo_kernels::detect();
+    if threads > 1 { Box::new(Par { inner: be, threads }) } else { be }
 }
 
 fn open_source(path: &Path) -> Result<AnySource, String> {

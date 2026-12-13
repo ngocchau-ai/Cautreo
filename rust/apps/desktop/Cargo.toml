@@ -23,5 +23,6 @@ path = "src/main.rs"
 cautreo-server = { path = "../../crates/cautreo-server" }
 cautreo-models = { path = "../../crates/cautreo-models", features = ["testutil"] }
 cautreo-kernels = { path = "../../crates/cautreo-kernels" }
+cautreo-tensor = { path = "../../crates/cautreo-tensor" }
 cautreo-formats = { path = "../../crates/cautreo-formats" }
 nps-core = { path = "../../crates/nps-core" }

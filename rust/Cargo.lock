@@ -31,6 +31,7 @@ dependencies = [
  "cautreo-kernels",
  "cautreo-models",
  "cautreo-server",
+ "cautreo-tensor",
  "nps-core",
 ]
 

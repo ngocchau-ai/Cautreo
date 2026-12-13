@@ -116,10 +116,39 @@ enum QAttn {
     },
 }
 
+/// QSA lightning indexer of one full-attention layer (llama.cpp `build_qsa_sel`).
+struct QIdx {
+    kp: TensorInfo,
+    qp: TensorInfo,
+    k_norm: Vec<f32>,
+    q_norm: Vec<f32>,
+}
+
+const QSA_HD: usize = 128;
+const QSA_NH: usize = 4;
+const QSA_POOL: usize = 4;
+/// indexer.top_k / compress ratio: blocks kept per query.
+const QSA_TOP: usize = 2048 / QSA_POOL;
+
+fn qsa_dense() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1"))
+}
+
+fn qsa_probe() -> Option<(usize, usize)> {
+    static P: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("CAUTREO_Q4_QSA_PROBE").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    })
+}
+
 struct QLayer {
     attn_mix: HcMix,
     ffn_mix: HcMix,
     attn: QAttn,
+    idx: Option<QIdx>,
     moe: MoeLayer,
 }
 
@@ -153,6 +182,9 @@ struct Q4Cache {
     /// PLE conv input history, newest last: `hist` vectors of `hc*d`
     ple_hist: Vec<f32>,
     len: usize,
+    /// QSA per layer: raw indexer keys (`QSA_HD` per token) and pooled block keys.
+    ik: Vec<Vec<f32>>,
+    pk: Vec<Vec<f32>>,
 }
 
 type Registry = Mutex<HashMap<usize, Q4Cache>>;
@@ -274,6 +306,18 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             layers.push(QLayer {
                 attn_mix: mix(&p("hc_attn"), true)?,
                 ffn_mix: mix(&p("hc_ffn"), true)?,
+                idx: if recur[l] {
+                    None
+                } else if let Ok(kp) = load_mat(s, &p("indexer.k_proj.weight"), QSA_HD, d) {
+                    Some(QIdx {
+                        kp,
+                        qp: load_mat(s, &p("indexer.q_proj.weight"), QSA_NH * QSA_HD, d)?,
+                        k_norm: vec_f32(s, &p("indexer.k_norm.weight"), QSA_HD)?,
+                        q_norm: vec_f32(s, &p("indexer.q_norm.weight"), QSA_HD)?,
+                    })
+                } else {
+                    None
+                },
                 attn,
                 moe: MoeLayer::load(s, l, &moe, d)?,
             });
@@ -332,6 +376,10 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             qk_norm: true,
             moe: Some(moe.clone()),
         };
+        let mut cfg = cfg;
+        if layers.iter().any(|l| l.idx.is_some()) || qsa_dense() {
+            cfg.max_ctx = std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+        }
         let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new() };
         if std::env::var("CAUTREO_Q4_HC8").map_or(true, |v| v != "0") {
             m.requant_hc()?;
@@ -688,6 +736,77 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         cache.ple_hist.extend_from_slice(&nx);
     }
 
+    /// Store the raw indexer key of the token at `pos`; when it completes a block of
+    /// `QSA_POOL`, pool it: mean, rmsnorm, rotate to the block's first position.
+    fn qsa_push(&self, ix: &QIdx, ik: &mut Vec<f32>, pk: &mut Vec<f32>, kraw: &[f32], pos: usize) {
+        ik.extend_from_slice(kraw);
+        if (pos + 1) % QSA_POOL != 0 {
+            return;
+        }
+        let b0 = pos + 1 - QSA_POOL;
+        let mut m = vec![0f32; QSA_HD];
+        for r in 0..QSA_POOL {
+            let row = &ik[(b0 + r) * QSA_HD..(b0 + r + 1) * QSA_HD];
+            m.iter_mut().zip(row).for_each(|(a, b)| *a += *b);
+        }
+        m.iter_mut().for_each(|a| *a /= QSA_POOL as f32);
+        let mut out = vec![0f32; QSA_HD];
+        self.be.rmsnorm(&m, &ix.k_norm, self.cfg.norm_eps, &mut out);
+        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, QSA_HD, &mut out, b0, false);
+        pk.extend_from_slice(&out);
+    }
+
+    /// Cells the token at `pos` attends to, or `None` when every cell is kept (dense).
+    /// `qraw` is its raw indexer query (`QSA_NH * QSA_HD`).
+    fn qsa_cells(&self, ix: &QIdx, pk: &[f32], qraw: &[f32], pos: usize) -> Option<Vec<usize>> {
+        let n_vis = (pos + 1) / QSA_POOL;
+        if qsa_dense() || n_vis <= QSA_TOP {
+            return None;
+        }
+        let mut q = vec![0f32; QSA_NH * QSA_HD];
+        for (src, dst) in qraw.chunks_exact(QSA_HD).zip(q.chunks_exact_mut(QSA_HD)) {
+            self.be.rmsnorm(src, &ix.q_norm, self.cfg.norm_eps, dst);
+        }
+        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, QSA_HD, &mut q, pos, true);
+        let sc = 1.0 / (QSA_HD as f32).sqrt();
+        let mut score: Vec<(f32, u32)> = (0..n_vis)
+            .map(|j| {
+                let kj = &pk[j * QSA_HD..(j + 1) * QSA_HD];
+                let mut s = 0f32;
+                for qh in q.chunks_exact(QSA_HD) {
+                    let d: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
+                    s += d.max(0.0);
+                }
+                (s * sc, j as u32)
+            })
+            .collect();
+        score.select_nth_unstable_by(QSA_TOP - 1, |a, b| b.0.total_cmp(&a.0));
+        let n_tail = (pos + 1) % QSA_POOL;
+        let mut cells = Vec::with_capacity(QSA_TOP * QSA_POOL + n_tail);
+        for &(_, j) in &score[..QSA_TOP] {
+            let c0 = j as usize * QSA_POOL;
+            cells.extend(c0..c0 + QSA_POOL);
+        }
+        cells.extend((0..n_tail).map(|k| pos - k));
+        cells.sort_unstable();
+        if let Some((lo, hi)) = qsa_probe() {
+            let hit = cells.iter().filter(|c| **c >= lo && **c < hi).count();
+            eprintln!("QSAP pos={pos} n_vis={n_vis} hit={hit}/{}", hi - lo);
+        }
+        Some(cells)
+    }
+
+    /// Attention over the picked cells only.
+    fn attend_cells(&self, q: &[f32], k: &[u16], v: &[u16], cells: &[usize], out: &mut [f32]) {
+        let row = self.shape.n_kv_heads * self.shape.head_dim;
+        let (mut kb, mut vb) = (Vec::with_capacity(cells.len() * row), Vec::with_capacity(cells.len() * row));
+        for &c in cells {
+            kb.extend_from_slice(&k[c * row..(c + 1) * row]);
+            vb.extend_from_slice(&v[c * row..(c + 1) * row]);
+        }
+        attend_par(self.be.as_ref(), &self.shape, q, &kb, &vb, cells.len(), out, self.be.threads());
+    }
+
     fn step(&self, tok: u32, cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
@@ -743,7 +862,21 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut kk, pos, false);
                     kv_push(&mut cache.k[li], &kk);
                     kv_push(&mut cache.v[li], &vv);
-                    attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, &mut ctx, self.be.threads());
+                    let mut cells = None;
+                    if let Some(ix) = &l.idx {
+                        let mut kr = vec![0f32; QSA_HD];
+                        self.mv(&ix.kp, &h, &mut kr)?;
+                        self.qsa_push(ix, &mut cache.ik[li], &mut cache.pk[li], &kr, pos);
+                        if !qsa_dense() && (pos + 1) / QSA_POOL > QSA_TOP {
+                            let mut qr = vec![0f32; QSA_NH * QSA_HD];
+                            self.mv(&ix.qp, &h, &mut qr)?;
+                            cells = self.qsa_cells(ix, &cache.pk[li], &qr, pos);
+                        }
+                    }
+                    match &cells {
+                        Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, &mut ctx),
+                        None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, &mut ctx, self.be.threads()),
+                    }
                     ctx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     self.mv(wo, &ctx, &mut o)?;
                     if q4dump_on() { q4dump(&format!("attn_output-{li}"), pos, &o); }
@@ -934,6 +1067,15 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     self.mm(wv, &h, n, &mut vv)?;
                     let mut ctx = vec![0f32; n * nh * hd];
                     let (mut q, mut gt) = (vec![0f32; nh * hd], vec![0f32; nh * hd]);
+                    let (mut kr, mut qr) = (Vec::new(), Vec::new());
+                    if let Some(ix) = &l.idx {
+                        kr = vec![0f32; n * QSA_HD];
+                        self.mm(&ix.kp, &h, n, &mut kr)?;
+                        if !qsa_dense() && (pos0 + n) / QSA_POOL > QSA_TOP {
+                            qr = vec![0f32; n * QSA_NH * QSA_HD];
+                            self.mm(&ix.qp, &h, n, &mut qr)?;
+                        }
+                    }
                     for t in 0..n {
                         let pos = pos0 + t;
                         let qft = &qf[t * 2 * nh * hd..(t + 1) * 2 * nh * hd];
@@ -955,7 +1097,18 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         kv_push(&mut cache.k[li], kt);
                         kv_push(&mut cache.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
                         let cx = &mut ctx[t * nh * hd..(t + 1) * nh * hd];
-                        attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, cx, self.be.threads());
+                        let mut cells = None;
+                        if let Some(ix) = &l.idx {
+                            self.qsa_push(ix, &mut cache.ik[li], &mut cache.pk[li], &kr[t * QSA_HD..(t + 1) * QSA_HD], pos);
+                            if !qr.is_empty() {
+                                let qrt = &qr[t * QSA_NH * QSA_HD..(t + 1) * QSA_NH * QSA_HD];
+                                cells = self.qsa_cells(ix, &cache.pk[li], qrt, pos);
+                            }
+                        }
+                        match &cells {
+                            Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, cx),
+                            None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, cx, self.be.threads()),
+                        }
                         cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     }
                     self.mm(wo, &ctx, n, &mut o)?;
@@ -1022,8 +1175,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// Logits of every input position, streamed to `each(index, logits)`.
     pub fn forward_each(&self, tokens: &[u32], state: &mut dyn State, each: &mut dyn FnMut(usize, &[f32])) -> Result<(), String> {
         self.with_cache(state, |c| {
-            if c.len + tokens.len() > Q4_MAX_EXACT_CTX {
-                return Err(format!("qwen4exp: context over {Q4_MAX_EXACT_CTX} tokens needs the QSA selector (not ported)"));
+            if c.len + tokens.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
             }
             for (i, t) in tokens.iter().enumerate() {
                 if *t as usize >= self.cfg.vocab {
@@ -1052,6 +1205,8 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
             toks: Vec::new(),
             ple_hist: Vec::new(),
             len: 0,
+            ik: vec![Vec::new(); n],
+            pk: vec![Vec::new(); n],
         };
         if let Ok(mut m) = self.reg.lock() {
             m.insert(st.key, cache);
@@ -1065,8 +1220,8 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
                 return Err("token out of vocabulary".into());
             }
             return self.with_cache(state, |c| {
-                if c.len + tokens.len() > Q4_MAX_EXACT_CTX {
-                    return Err(format!("qwen4exp: context over {Q4_MAX_EXACT_CTX} tokens needs the QSA selector (not ported)"));
+                if c.len + tokens.len() > self.cfg.max_ctx {
+                    return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
                 }
                 let mut last = Vec::new();
                 for ch in tokens.chunks(bc) {
