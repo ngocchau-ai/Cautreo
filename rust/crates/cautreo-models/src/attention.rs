@@ -377,7 +377,7 @@ pub(crate) mod fk {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { axpy512(y, w, x) };
         }
-        y.iter_mut().zip(x).for_each(|(y, x)| *y += w * x);
+        y.iter_mut().zip(x).for_each(|(y, x)| *y = w.mul_add(*x, *y));
     }
 
     /// Portable version with the same 16-lane, 4-accumulator summation order as `dot512`.
