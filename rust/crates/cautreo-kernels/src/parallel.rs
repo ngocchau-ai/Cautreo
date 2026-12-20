@@ -18,6 +18,171 @@ use std::thread::JoinHandle;
 /// Spin iterations before a worker (or the caller) parks on a condvar.
 const SPIN: u32 = 20_000;
 
+/// Hybrid-CPU affinity (Intel P-cores / E-cores, ARM big.LITTLE).
+///
+/// On a hybrid CPU the E-cores are far slower per thread than the P-cores; a pool that spreads
+/// its workers over both classes runs at the speed of its slowest member for every barrier
+/// (measured: 3x slower decode at B>=16). When the CPU reports more than one core class we keep
+/// the whole process on the highest class (P-cores) by default. `CAUTREO_PIN=0` disables it.
+/// A CPU with a single core class is left alone (no-op).
+mod affinity {
+    #[cfg(windows)]
+    mod imp {
+        use std::ffi::c_void;
+        use std::sync::OnceLock;
+
+        const RELATION_PROCESSOR_CORE: u32 = 0;
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut c_void, len: *mut u32) -> i32;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetProcessAffinityMask(h: *mut c_void, mask: usize) -> i32;
+            fn SetThreadAffinityMask(h: *mut c_void, mask: usize) -> usize;
+            fn GetProcessAffinityMask(h: *mut c_void, proc_mask: *mut usize, sys_mask: *mut usize) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        fn rd16(b: &[u8], o: usize) -> u16 {
+            u16::from_le_bytes([b[o], b[o + 1]])
+        }
+        fn rd32(b: &[u8], o: usize) -> u32 {
+            u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+        }
+        fn rdptr(b: &[u8], o: usize) -> usize {
+            let mut v = 0usize;
+            for i in 0..std::mem::size_of::<usize>() {
+                v |= (b[o + i] as usize) << (8 * i);
+            }
+            v
+        }
+
+        /// Mask of the cores in the highest `EfficiencyClass` of processor group 0, or `None`
+        /// when the CPU has only one core class / the topology cannot be read.
+        fn detect() -> Option<usize> {
+            unsafe {
+                let mut len: u32 = 0;
+                if GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) != 0 {
+                    return None;
+                }
+                if len == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
+                let mut buf = vec![0u8; len as usize];
+                if GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr() as *mut c_void, &mut len) == 0 {
+                    return None;
+                }
+                let mut cores: Vec<(u8, usize)> = Vec::new();
+                let mut off = 0usize;
+                while off + 48 <= len as usize {
+                    let rel = rd32(&buf, off);
+                    let size = rd32(&buf, off + 4) as usize;
+                    if size < 48 || off + size > len as usize {
+                        break;
+                    }
+                    if rel == RELATION_PROCESSOR_CORE {
+                        // PROCESSOR_RELATIONSHIP: Flags(1), EfficiencyClass(1), RelativePerformance(2),
+                        // RelativeEfficiency(2), Reserved(16), GroupCount(2), GroupMask[GroupCount].
+                        let eff = buf[off + 9];
+                        let groups = rd16(&buf, off + 30);
+                        if groups >= 1 {
+                            let mask = rdptr(&buf, off + 32);
+                            let grp = rd16(&buf, off + 40);
+                            if grp == 0 && mask != 0 {
+                                cores.push((eff, mask));
+                            }
+                        }
+                    }
+                    off += size;
+                }
+                if cores.is_empty() {
+                    return None;
+                }
+                let max = cores.iter().map(|c| c.0).max().unwrap_or(0);
+                let min = cores.iter().map(|c| c.0).min().unwrap_or(0);
+                if max == min {
+                    return None; // single core class: nothing to pin
+                }
+                let mut mask = 0usize;
+                for (eff, m) in &cores {
+                    if *eff == max {
+                        mask |= *m;
+                    }
+                }
+                // Only keep CPUs the process is actually allowed to use.
+                let (mut p, mut s) = (0usize, 0usize);
+                if GetProcessAffinityMask(GetCurrentProcess(), &mut p, &mut s) != 0 {
+                    mask &= p;
+                }
+                if mask == 0 { None } else { Some(mask) }
+            }
+        }
+
+        fn cached() -> &'static Option<usize> {
+            static MASK: OnceLock<Option<usize>> = OnceLock::new();
+            MASK.get_or_init(|| {
+                if std::env::var("CAUTREO_PIN").map(|v| v.trim() == "0").unwrap_or(false) {
+                    return None;
+                }
+                detect()
+            })
+        }
+
+        /// Pins every thread of the process (existing and future) to the P-core mask once.
+        pub fn pin_process() -> Option<usize> {
+            let m = (*cached())?;
+            static DONE: OnceLock<()> = OnceLock::new();
+            DONE.get_or_init(|| {
+                if unsafe { SetProcessAffinityMask(GetCurrentProcess(), m) } != 0 {
+                    eprintln!("cautreo: hybrid CPU detected, pinned to performance cores (mask {m:#x})");
+                }
+            });
+            Some(m)
+        }
+
+        /// Pins the calling thread (belt and braces for workers spawned after the process mask).
+        pub fn pin_thread() {
+            if let Some(m) = *cached() {
+                unsafe {
+                    SetThreadAffinityMask(GetCurrentThread(), m);
+                }
+            }
+        }
+
+        pub fn mask() -> Option<usize> {
+            *cached()
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod imp {
+        pub fn pin_process() -> Option<usize> {
+            None
+        }
+        pub fn pin_thread() {}
+        pub fn mask() -> Option<usize> {
+            None
+        }
+    }
+
+    pub use imp::{mask, pin_process, pin_thread};
+}
+
+/// Pins the process to the performance cores of a hybrid CPU (no-op on a single-class CPU or
+/// when `CAUTREO_PIN=0`). Returns the applied affinity mask, if any. Called automatically by
+/// `ThreadPool::new`; safe to call early from `main` so threads spawned before the pool inherit
+/// the mask.
+pub fn pin_to_performance_cores() -> Option<usize> {
+    affinity::pin_process()
+}
+
+/// The P-core mask chosen for this process, if hybrid pinning is active.
+pub fn pinned_mask() -> Option<usize> {
+    affinity::mask()
+}
+
 /// Row-tile granularity of the kernels; chunk boundaries are rounded to it when rows allow.
 const TILE_ROWS: usize = 4;
 
@@ -57,6 +222,7 @@ pub struct ThreadPool {
 }
 
 fn worker(sh: Arc<Shared>, idx: usize) {
+    affinity::pin_thread();
     let mut seen = 0u64;
     loop {
         let mut spins = 0;
@@ -77,6 +243,7 @@ fn worker(sh: Arc<Shared>, idx: usize) {
         };
         if idx < n {
             if let Some(job) = job {
+                let _g = JobGuard::enter();
                 // SAFETY: `run` keeps the closure alive until `remaining` reaches 0, which only
                 // happens after this call returns (decrement below).
                 let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*job.0)(idx) }));
@@ -98,6 +265,9 @@ pub static MMPROF: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 impl ThreadPool {
     /// Pool able to run up to `workers + 1` chunks concurrently (caller included).
     pub fn new(workers: usize) -> Self {
+        // Hybrid CPU: keep the whole process (caller + workers) on the performance cores.
+        affinity::pin_process();
+        affinity::pin_thread();
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot {
                 epoch: 0,
@@ -159,7 +329,10 @@ impl ThreadPool {
             sh.epoch.store(g.epoch, Ordering::Release);
         }
         sh.wake.notify_all();
-        let own = catch_unwind(AssertUnwindSafe(|| f(0)));
+        let own = {
+            let _g = JobGuard::enter();
+            catch_unwind(AssertUnwindSafe(|| f(0)))
+        };
         let mut spins = 0;
         while sh.remaining.load(Ordering::Acquire) != 0 && spins < SPIN {
             std::hint::spin_loop();
@@ -457,10 +630,39 @@ pub unsafe fn matvec_many_parallel(backend: &dyn Backend, jobs: &[crate::MvJob<'
     });
 }
 
+// Depth of pool jobs running on this thread (a worker inside `ThreadPool::run`, or the caller
+// thread while it runs its own chunk). `run_chunks` called at depth > 0 runs its chunks inline:
+// the outer call already holds the pool lock and its workers are busy.
+thread_local! {
+    static IN_JOB: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct JobGuard;
+impl JobGuard {
+    fn enter() -> Self {
+        IN_JOB.with(|d| d.set(d.get() + 1));
+        JobGuard
+    }
+}
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        IN_JOB.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// Runs `f(0..chunks)` on the shared pool (chunk 0 on the caller); `chunks <= 1` runs inline.
+/// A call made from inside a pool job (e.g. a session-parallel loop calling `attend_par` or
+/// `linear_prefill`) cannot take the pool lock the outer call holds; its chunks then run back
+/// to back on the calling thread, which keeps the arithmetic unchanged.
 pub fn run_chunks(chunks: usize, f: &(dyn Fn(usize) + Sync)) {
     if chunks <= 1 {
         f(0);
+        return;
+    }
+    if IN_JOB.with(|d| d.get() > 0) {
+        for ci in 0..chunks {
+            f(ci);
+        }
         return;
     }
     let mut g = lock(GLOBAL.get_or_init(|| Mutex::new(None)));
@@ -546,5 +748,44 @@ mod tests {
             hits.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    /// On a hybrid CPU the pool must pin itself to the performance cores even when the caller
+    /// did not: after a pool exists the process mask is the P-core mask and workers see it.
+    #[test]
+    fn pool_pins_itself_to_performance_cores() {
+        if let Some(m) = pin_to_performance_cores() {
+            assert!(m != 0);
+            assert_eq!(pinned_mask(), Some(m));
+            let pool = ThreadPool::new(3);
+            let seen = AtomicUsize::new(0);
+            pool.run(4, &|_| {
+                seen.fetch_or(process_mask().unwrap_or(0), Ordering::SeqCst);
+            });
+            assert_eq!(seen.load(Ordering::SeqCst) & !m, 0, "a worker ran outside the P-core mask");
+            #[cfg(windows)]
+            assert_eq!(process_mask(), Some(m));
+        }
+    }
+
+    #[cfg(windows)]
+    fn process_mask() -> Option<usize> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessAffinityMask(h: *mut std::ffi::c_void, p: *mut usize, s: *mut usize) -> i32;
+        }
+        unsafe {
+            let (mut p, mut s) = (0usize, 0usize);
+            if GetProcessAffinityMask(GetCurrentProcess(), &mut p, &mut s) == 0 {
+                return None;
+            }
+            Some(p)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn process_mask() -> Option<usize> {
+        None
     }
 }

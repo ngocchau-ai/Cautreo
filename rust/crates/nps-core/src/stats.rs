@@ -76,7 +76,17 @@ fn decode_block(dtype: DType, blk: &[u8], out: &mut [f32]) {
         DType::Q5K => cautreo_tensor::kquant::dequant_q5k_block(blk, out),
         DType::Q6K => cautreo_tensor::kquant::dequant_q6k_block(blk, out),
         // low-bit GGUF types are not analysed here
-        DType::Q4_0 | DType::Q5_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS => out.fill(0.0),
+        DType::Q4_0
+        | DType::Q5_0
+        | DType::Q2K
+        | DType::IQ1S
+        | DType::IQ1M
+        | DType::IQ2XXS
+        | DType::IQ2XS
+        | DType::IQ3S
+        | DType::IQ4NL
+        | DType::IQ4XS
+        | DType::Q1_0 => out.fill(0.0),
     }
 }
 

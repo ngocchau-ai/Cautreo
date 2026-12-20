@@ -271,7 +271,13 @@ impl GgmlType {
             Self::Q5_0 => Some(DType::Q5_0),
             Self::Other(10) => Some(DType::Q2K),
             Self::Other(19) => Some(DType::IQ1S),
+            Self::Other(29) => Some(DType::IQ1M),
             Self::Other(16) => Some(DType::IQ2XXS),
+            Self::Other(17) => Some(DType::IQ2XS),
+            Self::Other(21) => Some(DType::IQ3S),
+            Self::Other(20) => Some(DType::IQ4NL),
+            Self::Other(23) => Some(DType::IQ4XS),
+            Self::Other(41) => Some(DType::Q1_0),
             _ => None,
         }
     }
@@ -290,7 +296,13 @@ impl GgmlType {
             DType::Q5_0 => Self::Q5_0,
             DType::Q2K => Self::Other(10),
             DType::IQ1S => Self::Other(19),
+            DType::IQ1M => Self::Other(29),
             DType::IQ2XXS => Self::Other(16),
+            DType::IQ2XS => Self::Other(17),
+            DType::IQ3S => Self::Other(21),
+            DType::IQ4NL => Self::Other(20),
+            DType::IQ4XS => Self::Other(23),
+            DType::Q1_0 => Self::Other(41),
         }
     }
 
@@ -302,12 +314,9 @@ impl GgmlType {
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
-            // Q2_K / Q3_K: sizes only (raw reads), no compute type
-            Self::Other(10) => Some((256, 84)),
+            // Q3_K: size only (raw reads), no compute type
             Self::Other(11) => Some((256, 110)),
-            Self::Other(19) => Some((256, 50)),
-            Self::Other(16) => Some((256, 66)),
-            Self::Other(_) => None,
+            Self::Other(_) => self.dtype().map(|d| (d.block_elems(), d.block_bytes())),
             t => t.dtype().map(|d| (d.block_elems(), d.block_bytes())),
         }
     }
@@ -320,10 +329,12 @@ pub struct GgufTensor {
     pub ggml_type: GgmlType,
     /// Outermost dimension first.
     pub shape: Vec<usize>,
-    /// Offset inside the data region.
+    /// Offset inside the data region of file part [`GgufTensor::part`].
     pub offset: u64,
     /// Byte length (0 for `GgmlType::Other`).
     pub len: u64,
+    /// Index of the GGUF part that holds these bytes (0 for a single-file model).
+    pub part: usize,
 }
 
 impl GgufTensor {
@@ -345,6 +356,11 @@ fn read_tensor_info(c: &mut Cur) -> Result<GgufTensor> {
         shape.push(d);
     }
     shape.reverse(); // GGUF is innermost-first
+    // llama.cpp's quantizer pads every tensor to 4 dims, so the extra unit dims show up as
+    // leading 1s here. Drop them so a 2-D matrix is `[rows, cols]` and a vector is `[n]`.
+    while shape.len() > 1 && shape.first() == Some(&1) {
+        shape.remove(0);
+    }
     let ggml_type = GgmlType::from_id(c.u32("tensor type")?)?;
     let offset = c.u64("tensor offset")?;
     let len = match ggml_type.block() {
@@ -372,6 +388,7 @@ fn read_tensor_info(c: &mut Cur) -> Result<GgufTensor> {
         shape,
         offset,
         len,
+        part: 0,
     })
 }
 
@@ -382,6 +399,8 @@ enum Bytes {
     Owned(Vec<u8>),
     #[cfg(unix)]
     Mapped { ptr: *const u8, len: usize },
+    #[cfg(windows)]
+    MappedWin { ptr: *const u8, len: usize },
 }
 
 // SAFETY: the mapping is read-only (PROT_READ, MAP_PRIVATE) and lives as long as `Bytes`.
@@ -393,10 +412,105 @@ impl std::ops::Deref for Bytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Bytes::Owned(v) => v,
+            Bytes::Owned(v) => &v[..],
             #[cfg(unix)]
             // SAFETY: ptr/len come from a successful mmap of exactly `len` bytes.
             Bytes::Mapped { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            #[cfg(windows)]
+            // SAFETY: ptr/len come from a successful CreateFileMapping/MapViewOfFile of exactly
+            // `len` bytes; the view lives as long as this `Bytes`.
+            Bytes::MappedWin { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+/// Read-only mapping of a file on Windows (no external crate: the three kernel32 calls are
+/// declared here). Weights then stay in the page cache instead of anonymous RAM, as with the
+/// unix `mmap` path.
+#[cfg(windows)]
+mod win {
+    use super::Bytes;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CreateFileMappingW(
+            file: *mut core::ffi::c_void,
+            sa: *mut core::ffi::c_void,
+            protect: u32,
+            max_hi: u32,
+            max_lo: u32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn MapViewOfFile(
+            map: *mut core::ffi::c_void,
+            access: u32,
+            off_hi: u32,
+            off_lo: u32,
+            len: usize,
+        ) -> *mut core::ffi::c_void;
+        fn UnmapViewOfFile(addr: *const core::ffi::c_void) -> i32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+    }
+    fn wide(p: &std::path::Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    pub fn map_file(path: &std::path::Path) -> std::io::Result<Bytes> {
+        let len = usize::try_from(
+            std::fs::metadata(path)?.len(),
+        )
+        .map_err(|_| std::io::Error::other("file too large"))?;
+        if len == 0 {
+            return Ok(Bytes::Owned(Vec::new()));
+        }
+        let w = wide(path);
+        // GENERIC_READ = 0x8000_0000, share read|write|delete = 7, OPEN_EXISTING = 3,
+        // FILE_ATTRIBUTE_NORMAL = 0x80
+        let f = unsafe {
+            CreateFileW(w.as_ptr(), 0x8000_0000, 7, std::ptr::null_mut(), 3, 0x80, std::ptr::null_mut())
+        };
+        if f == usize::MAX as *mut _ {
+            return Err(std::io::Error::last_os_error());
+        }
+        // PAGE_READONLY = 0x02
+        let m = unsafe { CreateFileMappingW(f, std::ptr::null_mut(), 0x02, 0, 0, std::ptr::null()) };
+        if m.is_null() {
+            let e = std::io::Error::last_os_error();
+            unsafe { CloseHandle(f) };
+            return Err(e);
+        }
+        // FILE_MAP_READ = 0x0004
+        let v = unsafe { MapViewOfFile(m, 0x0004, 0, 0, len) };
+        // The mapping object may be closed once the view exists.
+        unsafe {
+            CloseHandle(m);
+            CloseHandle(f);
+        }
+        if v.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Bytes::MappedWin { ptr: v as *const u8, len })
+    }
+    pub fn unmap(ptr: *const u8) {
+        unsafe {
+            UnmapViewOfFile(ptr as *const core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        if let Bytes::MappedWin { ptr, .. } = *self {
+            win::unmap(ptr);
         }
     }
 }
@@ -457,13 +571,40 @@ fn map_file(path: &std::path::Path) -> std::io::Result<Bytes> {
     })
 }
 
-pub struct GgufFile {
+/// One file part of a GGUF model: the mapped bytes and the start of its data region.
+struct Part {
     data: Bytes,
+    data_start: usize,
+}
+
+/// Parses `stem-00001-of-00002.gguf` into `(stem, digit width, 1-based index, count)`.
+/// `None` when the file name is not a split part name.
+fn split_name(path: &std::path::Path) -> Option<(String, usize, usize, usize)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".gguf")?;
+    let (head, count_s) = stem.rsplit_once("-of-")?;
+    let (stem, idx_s) = head.rsplit_once('-')?;
+    let digits = idx_s.len();
+    if digits == 0 || count_s.len() != digits {
+        return None;
+    }
+    if !idx_s.bytes().all(|b| b.is_ascii_digit()) || !count_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = idx_s.parse().ok()?;
+    let count: usize = count_s.parse().ok()?;
+    (idx >= 1 && count >= 1 && idx <= count).then(|| (stem.to_string(), digits, idx, count))
+}
+
+pub struct GgufFile {
     header: GgufHeader,
     alignment: u64,
-    data_start: usize,
+    /// All file parts, part 0 (the opened file) first. Single-file models have one part.
+    parts: Vec<Part>,
     all: Vec<GgufTensor>,
     infos: Vec<TensorInfo>,
+    /// Tensor name -> index in `all`, built for split models only.
+    by_name: std::collections::HashMap<String, usize>,
     /// A7: hashed lazily, only when a caller asks (bench, parity, server); `run` never pays
     /// a full read of the weights at start-up.
     sha: std::sync::OnceLock<String>,
@@ -526,21 +667,77 @@ impl GgufFile {
             })
             .collect();
         Ok(Self {
-            data,
             header,
             alignment,
-            data_start,
+            parts: vec![Part { data, data_start }],
             all,
             infos,
+            by_name: std::collections::HashMap::new(),
             sha: std::sync::OnceLock::new(),
         })
     }
 
+    /// Opens a GGUF file. For a split model (`name-00001-of-0000N.gguf`) every part is opened
+    /// and the tensor lists are merged; each tensor's `part` says which file holds its bytes.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut g = Self::open_one(path)?;
+        if let Some((prefix, digits, idx, count)) = split_name(path) {
+            if count > 1 {
+                if idx != 1 {
+                    return Err(FormatError::Invalid(format!(
+                        "split model: open part 1 (-00001-of-{count:0digits$}) instead"
+                    )));
+                }
+                for i in 2..=count {
+                    let p = path
+                        .with_file_name(format!("{prefix}-{i:0digits$}-of-{count:0digits$}.gguf"));
+                    let mut o = Self::open_one(&p)
+                        .map_err(|e| FormatError::Invalid(format!("split part {i}: {e}")))?;
+                    let part = g.parts.len();
+                    for t in &mut o.all {
+                        t.part = part;
+                        if g.all.iter().any(|x| x.name == t.name) {
+                            return Err(FormatError::Invalid(format!(
+                                "duplicate tensor {} in split part {i}",
+                                t.name
+                            )));
+                        }
+                    }
+                    for t in &o.all {
+                        if let Some(dtype) = t.ggml_type.dtype() {
+                            g.infos.push(TensorInfo {
+                                name: t.name.clone(),
+                                dtype,
+                                shape: t.shape.clone(),
+                                offset: t.offset,
+                                len: t.len,
+                            });
+                        }
+                    }
+                    let Part { data, data_start } = o.parts.remove(0);
+                    g.all.extend(o.all);
+                    g.parts.push(Part { data, data_start });
+                }
+                g.by_name = g
+                    .all
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.name.clone(), i))
+                    .collect();
+            }
+        }
+        Ok(g)
+    }
+
+    fn open_one(path: &std::path::Path) -> Result<Self> {
         #[cfg(unix)]
-        let data = map_file(path.as_ref())
+        let data = map_file(path)
             .map_err(|e| FormatError::Invalid(format!("cannot read file: {e}")))?;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let data = win::map_file(path)
+            .map_err(|e| FormatError::Invalid(format!("cannot read file: {e}")))?;
+        #[cfg(not(any(unix, windows)))]
         let data = Bytes::Owned(
             std::fs::read(path)
                 .map_err(|e| FormatError::Invalid(format!("cannot read file: {e}")))?,
@@ -565,6 +762,10 @@ impl GgufFile {
     pub fn find(&self, name: &str) -> Option<&GgufTensor> {
         self.all.iter().find(|t| t.name == name)
     }
+    /// Number of model file parts (1 for a single-file model).
+    pub fn n_parts(&self) -> usize {
+        self.parts.len()
+    }
 
     fn raw(&self, t: &GgufTensor) -> Result<&[u8]> {
         if t.ggml_type.block().is_none() {
@@ -574,14 +775,18 @@ impl GgufFile {
                 t.ggml_type.id()
             )));
         }
-        let start = self
+        let part = self
+            .parts
+            .get(t.part)
+            .ok_or(FormatError::Truncated("tensor data"))?;
+        let start = part
             .data_start
             .checked_add(usize::try_from(t.offset).map_err(|_| FormatError::Truncated("offset"))?)
             .ok_or(FormatError::Truncated("offset"))?;
         let end = start
             .checked_add(usize::try_from(t.len).map_err(|_| FormatError::Truncated("len"))?)
             .ok_or(FormatError::Truncated("len"))?;
-        self.data
+        part.data
             .get(start..end)
             .ok_or(FormatError::Truncated("tensor data"))
     }
@@ -633,18 +838,28 @@ impl ModelSource for GgufFile {
             .map(|(_, v)| v)
     }
     fn tensor_bytes(&self, info: &TensorInfo) -> std::io::Result<&[u8]> {
+        let part = match self.by_name.get(&info.name) {
+            Some(&i) => self.all[i].part,
+            None => 0,
+        };
         let t = GgufTensor {
             name: info.name.clone(),
             ggml_type: GgmlType::from_dtype(info.dtype),
             shape: info.shape.clone(),
             offset: info.offset,
             len: info.len,
+            part,
         };
         Ok(self.raw(&t)?)
     }
     fn weights_sha256(&self) -> &str {
-        self.sha
-            .get_or_init(|| hex(&Sha256::digest(&self.data[..])))
+        self.sha.get_or_init(|| {
+            let mut h = Sha256::new();
+            for p in &self.parts {
+                Digest::update(&mut h, &p.data[..]);
+            }
+            hex(&h.finalize())
+        })
     }
 }
 
@@ -766,7 +981,12 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
             }
         }
         GgmlType::Qg { .. } | GgmlType::Other(_) => {
-            return Err(FormatError::Unsupported(format!("dequantize {ty:?}")))
+            let d = ty.dtype().ok_or_else(|| FormatError::Unsupported(format!("dequantize {ty:?}")))?;
+            if !cautreo_tensor::iq::is_iq(d) {
+                return Err(FormatError::Unsupported(format!("dequantize {ty:?}")));
+            }
+            out.resize(n, 0.0);
+            cautreo_tensor::iq::dequant_row(d, bytes, &mut out);
         }
     }
     Ok(out)

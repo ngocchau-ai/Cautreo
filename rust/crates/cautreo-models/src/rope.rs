@@ -244,6 +244,17 @@ pub fn rope_heads_ext(
         _ => 1.0,
     };
     let mut tmp = vec![0f32; r];
+    // The rotation angles depend only on `pos`, `rot_dim` and `theta`, identical for every head
+    // of this call: build the (cos, sin) table once per call instead of once per head.
+    // Same f64 `powf` + `sin_cos` as `Scalar::rope`, so every head's bits are unchanged.
+    let mut cs: Vec<(f64, f64)> = Vec::new();
+    if rp.yarn_inv_freq.is_none() && style == RopeStyle::NeoX {
+        cs.reserve(r / 2);
+        for i in 0..r / 2 {
+            let freq = (theta as f64).powf(-((2 * i) as f64) / r as f64);
+            cs.push((pos as f64 * freq).sin_cos());
+        }
+    }
     for head in x.chunks_exact_mut(head_dim) {
         let rot = &mut head[..r];
         if let Some(inv) = &rp.yarn_inv_freq {
@@ -261,7 +272,15 @@ pub fn rope_heads_ext(
             }
         } else {
             match style {
-                RopeStyle::NeoX => be.rope(rot, pos, theta),
+                RopeStyle::NeoX => {
+                    let half = r / 2;
+                    for i in 0..half {
+                        let (s, c) = cs[i];
+                        let (a, b) = (rot[i] as f64, rot[i + half] as f64);
+                        rot[i] = (a * c - b * s) as f32;
+                        rot[i + half] = (a * s + b * c) as f32;
+                    }
+                }
                 RopeStyle::Interleaved => {
                     for i in 0..r / 2 {
                         tmp[i] = rot[2 * i];

@@ -278,6 +278,40 @@ pub fn is_kquant(d: DType) -> bool {
     matches!(d, DType::Q4K | DType::Q5K | DType::Q6K) || crate::iq::is_iq(d)
 }
 
+/// The first token view of a quantised activation buffer (tests only).
+#[cfg(test)]
+pub(crate) fn tok0_for_test(x: &XQ8K) -> XTok<'_> {
+    x.tok(0)
+}
+
+/// Token `t` view of a quantised activation buffer (tests only).
+#[cfg(test)]
+pub(crate) fn tok_for_test(x: &XQ8K, t: usize) -> XTok<'_> {
+    x.tok(t)
+}
+
+/// Scalar reference dot of one row of `dt` against token `t` (tests only).
+#[cfg(test)]
+pub(crate) fn dot_ref_tok_for_test(dt: DType, row: &[u8], x: &XQ8K, t: usize) -> f32 {
+    let x = x.tok(t);
+    match dt {
+        DType::Q4K => dot_q4k_ref(row, x),
+        DType::Q5K => dot_q5k_ref(row, x),
+        _ => dot_q6k_ref(row, x),
+    }
+}
+
+/// Scalar reference dot of one row of `dt` against a token (tests only).
+#[cfg(test)]
+pub(crate) fn dot_ref_for_test(dt: DType, row: &[u8], x: &XQ8K) -> f32 {
+    let x = x.tok(0);
+    match dt {
+        DType::Q4K => dot_q4k_ref(row, x),
+        DType::Q5K => dot_q5k_ref(row, x),
+        _ => dot_q6k_ref(row, x),
+    }
+}
+
 /// AVX-512 VNNI kernels present on this CPU.
 pub fn simd_ok() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -375,6 +409,64 @@ fn rows_many(w: &WeightView<'_>, xs: &[XTok<'_>], out: &mut dyn FnMut(usize, usi
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if !force_ref && crate::vnni::avail() {
+        // AVX-VNNI path (vpdpbusd, 256-bit) on CPUs without AVX-512 VNNI: 8-row tiles,
+        // bit-identical to the scalar reference and to the AVX2 kernels below (see `vnni`).
+        let nb = w.cols / QK;
+        let mut r = 0;
+        while r < w.rows {
+            let k = (w.rows - r).min(crate::vnni::TILE_V);
+            let p: [*const u8; crate::vnni::TILE_V] = std::array::from_fn(|i| {
+                w.bytes[(r + i.min(k - 1)) * rb..].as_ptr()
+            });
+            // SAFETY: AVX-VNNI detected by `avail()`; every pointer has nb blocks of w.dtype.
+            unsafe {
+                crate::vnni::kq_tile_rows::<{ crate::vnni::TILE_V }>(
+                    w.dtype,
+                    p,
+                    nb,
+                    xs,
+                    &mut |t, i, v| {
+                        if i < k {
+                            out(t, r + i, v);
+                        }
+                    },
+                )
+            };
+            r += k;
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !force_ref && crate::kquant_avx2::avail() {
+        // AVX2 path on CPUs without AVX-512 VNNI: 8-row tiles, bit-identical to the scalar
+        // reference below (see `kquant_avx2`).
+        let nb = w.cols / QK;
+        let mut r = 0;
+        while r < w.rows {
+            let k = (w.rows - r).min(crate::kquant_avx2::TILE);
+            let p: [*const u8; crate::kquant_avx2::TILE] = std::array::from_fn(|i| {
+                w.bytes[(r + i.min(k - 1)) * rb..].as_ptr()
+            });
+            // SAFETY: AVX2+FMA checked by `avail()`; every pointer has nb blocks of w.dtype.
+            unsafe {
+                crate::kquant_avx2::tile_rows::<{ crate::kquant_avx2::TILE }>(
+                    w.dtype,
+                    p,
+                    nb,
+                    xs,
+                    &mut |t, i, v| {
+                        if i < k {
+                            out(t, r + i, v);
+                        }
+                    },
+                )
+            };
+            r += k;
+        }
+        return;
+    }
     for r in 0..w.rows {
         for (t, x) in xs.iter().enumerate() {
             let v = match w.dtype {
@@ -443,6 +535,33 @@ pub unsafe fn matmul_q(w: &WeightView<'_>, xq: &XQ8K, n: usize, ys: *mut f32, ld
         rows_many(&sub, &toks, &mut |t, r, v| unsafe { *ys.add(t * ld + r0 + r) = v }, force_ref);
         r0 += len;
     }
+}
+
+/// Two `matmul_q` calls (`w1`, `w2`) on the same activations, quantising `xs` once instead of
+/// once per weight. Each output equals the matching [`matmul`] call bit for bit.
+///
+/// # Safety
+/// As for `Backend::matmul`; `y1` holds `n * w1.rows` floats and `y2` holds `n * w2.rows`.
+pub unsafe fn matmul2_q(
+    w1: &WeightView<'_>,
+    w2: &WeightView<'_>,
+    xs: &[f32],
+    n: usize,
+    y1: *mut f32,
+    ld1: usize,
+    y2: *mut f32,
+    ld2: usize,
+) {
+    assert!(w1.cols == w2.cols && is_kquant(w1.dtype) && is_kquant(w2.dtype) && xs.len() == n * w1.cols);
+    XQ.with(|c| {
+        let mut g = c.borrow_mut();
+        g.quantize(xs, n);
+        // SAFETY: forwarded contract.
+        unsafe {
+            matmul_q(w1, &g, n, y1, ld1, false);
+            matmul_q(w2, &g, n, y2, ld2, false);
+        }
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

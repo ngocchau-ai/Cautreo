@@ -358,6 +358,7 @@ fn prefault(v: &mut [f32]) {
     }
 }
 
+#[allow(dead_code)]
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -435,7 +436,8 @@ fn conv_tokens(
             let src = if m >= km1 { &qkv[(m - km1) * cd + c0..(m - km1) * cd + c1] } else { &ho[m * w..(m + 1) * w] };
             acc.iter_mut().zip(wi).zip(src).for_each(|((a, w), h)| *a += w * h);
         }
-        x[t * cd + c0..t * cd + c1].iter_mut().zip(&acc).for_each(|(o, a)| *o = silu(*a));
+        x[t * cd + c0..t * cd + c1].iter_mut().zip(&acc).for_each(|(o, a)| *o = *a);
+        cautreo_kernels::fast::silu_slice(&mut x[t * cd + c0..t * cd + c1]);
     }
     // new history: inputs of tokens n-km1 .. n-1
     for j in 0..km1 {
@@ -643,6 +645,13 @@ fn head_seq_body(
             jb += w;
             continue;
         }
+        #[cfg(target_arch = "x86_64")]
+        if w == JB && simd256() {
+            // SAFETY: AVX2 detected; the asserts inside bound every pointer.
+            unsafe { block32_avx2(dk, dv, cd, vd, kd, h, jb, n, x, s, out, sb) };
+            jb += w;
+            continue;
+        }
         for t in 0..n {
             let (q, k) = (&sb.q[t * dk..(t + 1) * dk], &sb.k[t * dk..(t + 1) * dk]);
             let (alpha, beta) = (sb.al[t], sb.be[t]);
@@ -678,10 +687,16 @@ fn head_seq_body(
         let oh = &mut out[t * vd + h * dv..][..dv];
         let ms: f32 = oh.iter().map(|v| v * v).sum::<f32>() / dv as f32;
         let r = 1.0 / (ms + eps).sqrt();
+        let zt = &z[t * vd + h * dv..][..dv];
+        let mut gz = vec![0f32; dv];
+        if p.sigmoid_gate {
+            cautreo_kernels::fast::sigm_slice(zt, &mut gz);
+        } else {
+            gz.copy_from_slice(zt);
+            cautreo_kernels::fast::silu_slice(&mut gz);
+        }
         for (j, o) in oh.iter_mut().enumerate() {
-            let zz = z[t * vd + h * dv + j];
-            let gz = if p.sigmoid_gate { 1.0 / (1.0 + (-zz).exp()) } else { silu(zz) };
-            *o = *o * r * p.norm[j] * gz;
+            *o = *o * r * p.norm[j] * gz[j];
         }
     }
 }
@@ -691,6 +706,15 @@ fn simd512() -> bool {
     static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         std::env::var_os("CAUTREO_LIN_SIMD").is_none_or(|v| v != "0") && is_x86_feature_detected!("avx512f")
+    })
+}
+
+/// AVX2 is used for the linear-attention block loop when AVX-512 is absent.
+#[cfg(target_arch = "x86_64")]
+fn simd256() -> bool {
+    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        std::env::var_os("CAUTREO_LIN_SIMD").is_none_or(|v| v != "0") && is_x86_feature_detected!("avx2")
     })
 }
 
@@ -751,6 +775,71 @@ unsafe fn block32_avx512(
             let op = out.as_mut_ptr().add(t * vd + h * dv + jb);
             _mm512_storeu_ps(op, o0);
             _mm512_storeu_ps(op.add(16), o1);
+        }
+    }
+}
+
+/// One 32-column block of one head through all `n` tokens with AVX2 (8 lanes x 4), the same
+/// arithmetic as `block32_avx512`: separate multiplies and adds, sums over `i` in order, so
+/// the bits equal the scalar block loop of `head_seq_body`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn block32_avx2(
+    dk: usize,
+    dv: usize,
+    cd: usize,
+    vd: usize,
+    kd: usize,
+    h: usize,
+    jb: usize,
+    n: usize,
+    x: &[f32],
+    s: &mut [f32],
+    out: &mut [f32],
+    sb: &SeqBuf,
+) {
+    use std::arch::x86_64::*;
+    assert!(jb + JB <= dv && s.len() >= dk * dv && sb.q.len() >= n * dk && sb.k.len() >= n * dk);
+    assert!(sb.al.len() >= n && sb.be.len() >= n && x.len() >= n * cd && out.len() >= n * vd);
+    assert!(2 * kd + h * dv + jb + JB <= cd && h * dv + jb + JB <= vd);
+    // SAFETY: the asserts above keep every pointer below inside its slice.
+    unsafe {
+        let sp = s.as_mut_ptr().add(jb);
+        for t in 0..n {
+            let (q, k) = (sb.q.as_ptr().add(t * dk), sb.k.as_ptr().add(t * dk));
+            let (al, be) = (_mm256_set1_ps(sb.al[t]), _mm256_set1_ps(sb.be[t]));
+            let mut e = [_mm256_setzero_ps(); 4];
+            for i in 0..dk {
+                let row = sp.add(i * dv);
+                let ki = _mm256_set1_ps(*k.add(i));
+                for u in 0..4 {
+                    let r = _mm256_mul_ps(_mm256_loadu_ps(row.add(8 * u)), al);
+                    e[u] = _mm256_add_ps(e[u], _mm256_mul_ps(r, ki));
+                }
+            }
+            let v = x.as_ptr().add(t * cd + 2 * kd + h * dv + jb);
+            let mut d = [_mm256_setzero_ps(); 4];
+            for u in 0..4 {
+                d[u] = _mm256_mul_ps(be, _mm256_sub_ps(_mm256_loadu_ps(v.add(8 * u)), e[u]));
+            }
+            let mut o = [_mm256_setzero_ps(); 4];
+            for i in 0..dk {
+                let row = sp.add(i * dv);
+                let (ki, qi) = (_mm256_set1_ps(*k.add(i)), _mm256_set1_ps(*q.add(i)));
+                for u in 0..4 {
+                    let r = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_loadu_ps(row.add(8 * u)), al),
+                        _mm256_mul_ps(ki, d[u]),
+                    );
+                    _mm256_storeu_ps(row.add(8 * u), r);
+                    o[u] = _mm256_add_ps(o[u], _mm256_mul_ps(r, qi));
+                }
+            }
+            let op = out.as_mut_ptr().add(t * vd + h * dv + jb);
+            for u in 0..4 {
+                _mm256_storeu_ps(op.add(8 * u), o[u]);
+            }
         }
     }
 }
@@ -892,6 +981,7 @@ pub fn linear_prefill(
     // Small steps (decode) are not worth waking the pool for the conv.
     let tc = if n * cd >= 1 << 15 { th.max(1) } else { 1 };
     {
+        let _sp2 = crate::prof::span2(4);
         let xp = Ptr(x.as_mut_ptr(), st.conv.as_mut_ptr());
         let xp = &xp;
         cautreo_kernels::parallel::run_chunks(tc, &|ci| {
@@ -907,6 +997,7 @@ pub fn linear_prefill(
     let th = th.clamp(1, nv);
     let ptr = Ptr(st.s.as_mut_ptr(), out.as_mut_ptr());
     let (ptr, xr) = (&ptr, &x[..n * cd]);
+    let _sp2h = crate::prof::span2(5);
     cautreo_kernels::parallel::run_chunks(th, &|ci| {
         let mut sb = SeqBuf { q: Vec::new(), k: Vec::new(), al: Vec::new(), be: Vec::new() };
         for h in (ci..nv).step_by(th) {
@@ -917,6 +1008,7 @@ pub fn linear_prefill(
             head_seq(sh, p, eps, h, n, xr, z, a, b, s, o, &mut sb);
         }
     });
+    drop(_sp2h);
     LINPROF[1].fetch_add(_t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     XBUF.with(|b| *b.borrow_mut() = x);
 }

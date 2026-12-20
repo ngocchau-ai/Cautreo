@@ -42,6 +42,22 @@ impl Rng {
 /// All dtypes under test.
 pub fn all_dtypes() -> Vec<DType> {
     let mut v = vec![DType::F32, DType::F16, DType::BF16, DType::Q8_0];
+    v.extend([
+        DType::Q4_0,
+        DType::Q5_0,
+        DType::Q1_0,
+        DType::Q2K,
+        DType::IQ1S,
+        DType::IQ1M,
+        DType::IQ2XXS,
+        DType::IQ2XS,
+        DType::IQ3S,
+        DType::IQ4NL,
+        DType::IQ4XS,
+        DType::Q4K,
+        DType::Q5K,
+        DType::Q6K,
+    ]);
     for bits in [2u8, 3, 4] {
         for group in [32u8, 64, 128] {
             v.push(DType::QG { bits, group });
@@ -90,7 +106,27 @@ pub fn random_weights(rng: &mut Rng, dtype: DType, rows: usize, cols: usize) -> 
                 out.extend((0..code_bytes).map(|_| rng.next_u64() as u8));
             }
         }
-        DType::Q4_0 | DType::Q5_0 | DType::IQ1S | DType::IQ2XXS | DType::Q2K => {
+        DType::IQ1M => {
+            // f16 d packed in the scale nibbles: set a small positive exponent in the u16 words
+            for _ in 0..nblk {
+                let start = out.len();
+                out.extend((0..dtype.block_bytes()).map(|_| rng.next_u64() as u8));
+                let blk = &mut out[start..];
+                for i in 0..4 {
+                    blk[48 + 2 * i..50 + 2 * i].copy_from_slice(&0x3400u16.to_le_bytes());
+                }
+            }
+        }
+        DType::IQ4NL | DType::IQ4XS => {
+            for _ in 0..nblk {
+                let start = out.len();
+                out.extend((0..dtype.block_bytes()).map(|_| rng.next_u64() as u8));
+                let d = f32_to_f16(rng.range(0.0005, 0.005)).to_le_bytes();
+                let blk = &mut out[start..];
+                blk[0..2].copy_from_slice(&d);
+            }
+        }
+        DType::Q4_0 | DType::Q5_0 | DType::Q1_0 | DType::IQ1S | DType::IQ2XXS | DType::IQ2XS | DType::IQ3S | DType::Q2K => {
             // random codes; a small valid f16 scale (Q2_K: d and dmin at the block end)
             for _ in 0..nblk {
                 let start = out.len();

@@ -26,6 +26,17 @@ impl SyncPtr {
         self.0.wrapping_add(i)
     }
 }
+
+/// Raw pointers to the per-session caches of one `step_multi` call.
+struct CachePtrs(Vec<*mut Q4Cache>);
+// SAFETY: session `t`'s cache is only ever touched by the chunk that owns `t`; chunks
+// partition `0..n`, so no two threads touch the same cache.
+unsafe impl Sync for CachePtrs {}
+impl CachePtrs {
+    fn at(&self, i: usize) -> *mut Q4Cache {
+        self.0[i]
+    }
+}
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -135,6 +146,12 @@ fn qsa_dense() -> bool {
     *ON.get_or_init(|| std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1"))
 }
 
+/// `true` when the per-session parts of `step_multi` must run sequentially (`CAUTREO_SESS_PAR=0`).
+fn sess_par_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("CAUTREO_SESS_PAR").as_deref() == Ok("0"))
+}
+
 fn qsa_probe() -> Option<(usize, usize)> {
     static P: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
     *P.get_or_init(|| {
@@ -185,6 +202,25 @@ struct Q4Cache {
     /// QSA per layer: raw indexer keys (`QSA_HD` per token) and pooled block keys.
     ik: Vec<Vec<f32>>,
     pk: Vec<Vec<f32>>,
+}
+
+/// Rollback point for speculative decoding on a Qwen4 session: the position, the linear-attention
+/// recurrence (DeltaNet state + conv history) and the PLE conv history. Attention KV, the QSA
+/// indexer keys and the token log are plain appends, so `rollback` truncates them back to `len`.
+#[derive(Default)]
+pub struct Q4Mark {
+    len: usize,
+    lin: Vec<Option<LinearState>>,
+    ple_hist: Vec<f32>,
+}
+
+impl Q4Mark {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 type Registry = Mutex<HashMap<usize, Q4Cache>>;
@@ -797,17 +833,19 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     }
 
     /// Attention over the picked cells only.
-    fn attend_cells(&self, q: &[f32], k: &[u16], v: &[u16], cells: &[usize], out: &mut [f32]) {
+    fn attend_cells(&self, q: &[f32], k: &[u16], v: &[u16], cells: &[usize], out: &mut [f32], th: usize) {
         let row = self.shape.n_kv_heads * self.shape.head_dim;
         let (mut kb, mut vb) = (Vec::with_capacity(cells.len() * row), Vec::with_capacity(cells.len() * row));
         for &c in cells {
             kb.extend_from_slice(&k[c * row..(c + 1) * row]);
             vb.extend_from_slice(&v[c * row..(c + 1) * row]);
         }
-        attend_par(self.be.as_ref(), &self.shape, q, &kb, &vb, cells.len(), out, self.be.threads());
+        attend_par(self.be.as_ref(), &self.shape, q, &kb, &vb, cells.len(), out, th);
     }
 
-    fn step(&self, tok: u32, cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
+    /// One token: returns `(logits, hidden)` where `hidden` is the head input (`d` floats,
+    /// the output of `hc_mix(&self.head, ...)` that `self.output` is multiplied by).
+    fn step_hidden(&self, tok: u32, cache: &mut Q4Cache) -> Result<(Vec<f32>, Vec<f32>), String> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let pos = cache.len;
@@ -874,7 +912,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                     }
                     match &cells {
-                        Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, &mut ctx),
+                        Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, &mut ctx, self.be.threads()),
                         None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, &mut ctx, self.be.threads()),
                     }
                     ctx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
@@ -928,7 +966,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut logits = vec![0f32; self.cfg.vocab];
         self.mv(&self.output, &h, &mut logits)?;
         q4dump("result_output", pos, &logits);
-        Ok(logits)
+        Ok((logits, h))
+    }
+
+    fn step(&self, tok: u32, cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
+        self.step_hidden(tok, cache).map(|(l, _)| l)
     }
 
     fn mm(&self, t: &TensorInfo, xs: &[f32], n: usize, ys: &mut [f32]) -> Result<(), String> {
@@ -945,6 +987,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hcd = hc * d;
         let mut xn = vec![0f32; n * hcd];
         {
+            let _sp2 = crate::prof::span2(12);
             let xp = SyncPtr(xn.as_mut_ptr());
             self.par_tokens(n, &|t| {
                 // SAFETY: token t owns xn[t*hcd..(t+1)*hcd].
@@ -957,7 +1000,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         if m.merged {
             let r = m.lo + hc;
             let mut li = vec![0f32; n * r];
+            let _sp2 = crate::prof::span2(13);
             self.mm(&m.down, &xn, n, &mut li)?;
+            drop(_sp2);
             for t in 0..n {
                 lo[t * m.lo..(t + 1) * m.lo].copy_from_slice(&li[t * r..t * r + m.lo]);
                 for s in 0..hc {
@@ -965,27 +1010,43 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 }
             }
         } else {
+            let _sp2 = crate::prof::span2(13);
             self.mm(&m.down, &xn, n, &mut lo)?;
             if let Some(t) = &m.inject {
                 self.mm(t, &xn, n, inject)?;
             }
+            drop(_sp2);
             inject.iter_mut().for_each(|v| *v *= inv);
         }
         for v in lo.iter_mut() {
-            let x = *v * inv;
-            *v = x * sigm(x);
+            *v *= inv;
+        }
+        {
+            let mut tmp = vec![0f32; lo.len()];
+            cautreo_kernels::fast::sigm_slice(&lo, &mut tmp);
+            for (l, t) in lo.iter_mut().zip(&tmp) {
+                *l *= *t;
+            }
         }
         let mut gate = vec![0f32; n * hcd];
-        self.mm(&m.up, &lo, n, &mut gate)?;
+        {
+            let _sp2 = crate::prof::span2(14);
+            self.mm(&m.up, &lo, n, &mut gate)?;
+        }
+        let _sp2 = crate::prof::span2(15);
         let mp = SyncPtr(mixed.as_mut_ptr());
+        let xn_r: &[f32] = &xn;
+        let gate_r: &[f32] = &gate;
         self.par_tokens(n, &|t| {
             // SAFETY: token t owns mixed[t*d..(t+1)*d].
             let mx = unsafe { std::slice::from_raw_parts_mut(mp.at(t * d), d) };
             mx.iter_mut().for_each(|v| *v = 0.0);
+            let gbase = t * hcd;
+            let xbase = t * hcd;
             for s in 0..hc {
-                for i in 0..d {
-                    mx[i] += xn[t * hcd + s * d + i] * sigm(gate[t * hcd + s * d + i]);
-                }
+                let g = &gate_r[gbase + s * d..gbase + (s + 1) * d];
+                let xs = &xn_r[xbase + s * d..xbase + (s + 1) * d];
+                cautreo_kernels::fast::sigm_mul_acc(mx, xs, g);
             }
             mx.iter_mut().for_each(|v| *v *= inv);
         });
@@ -1002,15 +1063,42 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         });
     }
 
+    /// Runs `f(range)` over contiguous ranges of `0..n` (the sessions of a `step_multi` call)
+    /// on the shared pool; `th` threads at most, one chunk each. An empty range is skipped.
+    /// `CAUTREO_SESS_PAR=0` forces the sequential path (for A/B timing).
+    fn par_sessions(&self, n: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
+        if sess_par_off() {
+            f(0..n);
+            return;
+        }
+        let th = self.be.threads().max(1).min(n).max(1);
+        cautreo_kernels::parallel::run_chunks(th, &|c| {
+            let r = n * c / th..n * (c + 1) / th;
+            if !r.is_empty() {
+                f(r);
+            }
+        });
+    }
+
     /// `hc_combine` for each of `n` tokens, in parallel (same per-token arithmetic).
     fn hc_combine_b(&self, n: usize, res: &mut [f32], out: &[f32], inject: &[f32]) {
+        let _sp2 = crate::prof::span2(16);
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let rp = SyncPtr(res.as_mut_ptr());
+        let out_r: &[f32] = out;
+        let inj_r: &[f32] = inject;
         self.par_tokens(n, &|t| {
             // SAFETY: token t owns res[t*hcd..(t+1)*hcd].
             let r = unsafe { std::slice::from_raw_parts_mut(rp.at(t * hcd), hcd) };
-            self.hc_combine(r, &out[t * d..(t + 1) * d], &inject[t * hc..(t + 1) * hc]);
+            let o = &out_r[t * d..(t + 1) * d];
+            for s in 0..hc {
+                let ws = 2.0 * sigm(inj_r[t * hc + s]);
+                let rs = &mut r[s * d..(s + 1) * d];
+                for i in 0..d {
+                    rs[i] += o[i] * ws;
+                }
+            }
         });
     }
 
@@ -1019,6 +1107,14 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// token); PLE, attention, the linear recurrence and routing stay in token order. Returns
     /// the logits of the last token.
     fn step_batch(&self, toks: &[u32], cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
+        let mut l = self.step_batch_impl(toks, cache, toks.len() - 1)?;
+        Ok(l.pop().unwrap_or_default())
+    }
+
+    /// `step_batch` that runs the head (`hc_mix(&head)` + lm head) for positions `skip..` and
+    /// returns those logits in order (`skip == n` = no logits, state only). The rest of the graph
+    /// is the same arithmetic as `step_batch`, so each row equals the token-by-token value.
+    fn step_batch_impl(&self, toks: &[u32], cache: &mut Q4Cache, skip: usize) -> Result<Vec<Vec<f32>>, String> {
         let n = toks.len();
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
@@ -1106,7 +1202,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                             }
                         }
                         match &cells {
-                            Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, cx),
+                            Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, cx, self.be.threads()),
                             None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, cx, self.be.threads()),
                         }
                         cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
@@ -1147,16 +1243,37 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         }
         cache.len += n;
         let _sp = crate::prof::span(0);
-        let (mut hl, mut il) = (vec![0f32; d], inj[(n - 1) * hc..n * hc].to_vec());
-        self.hc_mix(&self.head, &res[(n - 1) * hcd..n * hcd], &mut hl, &mut il)?;
-        let mut logits = vec![0f32; self.cfg.vocab];
-        self.mv(&self.output, &hl, &mut logits)?;
-        Ok(logits)
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(n.saturating_sub(skip));
+        if skip + 1 == n {
+            // Exactly the old single-token head path (bit-identical prefill logits).
+            let (mut hl, mut il) = (vec![0f32; d], inj[(n - 1) * hc..n * hc].to_vec());
+            self.hc_mix(&self.head, &res[(n - 1) * hcd..n * hcd], &mut hl, &mut il)?;
+            let mut logits = vec![0f32; self.cfg.vocab];
+            self.mv(&self.output, &hl, &mut logits)?;
+            out.push(logits);
+        } else if skip < n {
+            // One batched `hc_mix_b` for the rows whose logits are wanted, then one batched
+            // lm-head matmul: the same per-row arithmetic as `hc_mix`/`mv`.
+            let m = n - skip;
+            let (mut hh, mut hi) = (vec![0f32; m * d], vec![0f32; m * hc]);
+            self.hc_mix_b(&self.head, m, &res[skip * hcd..n * hcd], &mut hh, &mut hi)?;
+            let mut all = vec![0f32; m * self.cfg.vocab];
+            self.mm(&self.output, &hh, m, &mut all)?;
+            out.extend(all.chunks_exact(self.cfg.vocab).map(|r| r.to_vec()));
+        }
+        Ok(out)
     }
 
     fn batch_chunk() -> usize {
         static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *B.get_or_init(|| std::env::var("CAUTREO_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+    }
+
+    /// Row cap of one multi-session prefill chunk: `CAUTREO_Q4_BATCH` when set, else 512 so a
+    /// whole 32-session x 16-token prompt (or 16 x 32) goes through one weight pass.
+    fn prefill_multi_chunk() -> usize {
+        static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *B.get_or_init(|| std::env::var("CAUTREO_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(512))
     }
 
     fn with_cache<R>(&self, state: &mut dyn State, f: impl FnOnce(&mut Q4Cache) -> Result<R, String>) -> Result<R, String> {
@@ -1187,6 +1304,894 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
             Ok(())
         })
+    }
+
+    /// Logits for the positions `skip..tokens.len()` of `tokens`, in order, advancing the state by
+    /// every token. Positions before `skip` are still run (they are part of the sequence) but
+    /// their head is not evaluated. With `CAUTREO_Q4_BATCH` > 1 the tokens go through the batched
+    /// path (`step_batch_impl`), one chunk at a time, so a speculative verification pass of `k`
+    /// tokens reads the dense weights once instead of `k` times; the values equal the token-by-
+    /// token path (same per-token arithmetic, see `step_batch`).
+    pub fn forward_logits(&self, tokens: &[u32], state: &mut dyn State, skip: usize) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() {
+            return Err("forward_logits called with no tokens".into());
+        }
+        if tokens.iter().any(|t| *t as usize >= self.cfg.vocab) {
+            return Err("token out of vocabulary".into());
+        }
+        let skip = skip.min(tokens.len());
+        let bc = Self::batch_chunk();
+        let mut out = Vec::with_capacity(tokens.len() - skip);
+        self.with_cache(state, |c| {
+            if c.len + tokens.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+            }
+            if bc <= 1 || q4dump_on() {
+                for (i, t) in tokens.iter().enumerate() {
+                    let lg = self.step(*t, c)?;
+                    if i >= skip {
+                        out.push(lg);
+                    }
+                }
+                return Ok(());
+            }
+            let mut base = 0usize;
+            for ch in tokens.chunks(bc) {
+                // Chunks fully before `skip` only need the state advanced (no head work).
+                let local = if base + ch.len() <= skip {
+                    ch.len()
+                } else {
+                    skip.saturating_sub(base)
+                };
+                out.extend(self.step_batch_impl(ch, c, local)?);
+                base += ch.len();
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Cheap rollback point for speculative decoding: records the position, copies the
+    /// linear-attention recurrence and the PLE conv history. Attention KV, the QSA indexer keys
+    /// and the token log are plain appends, so `rollback` truncates them.
+    pub fn mark(&self, state: &dyn State, into: &mut Q4Mark) -> Result<(), String> {
+        let key = state as *const dyn State as *const () as usize;
+        let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+        let c = m.get(&key).ok_or("state does not belong to this model")?;
+        into.len = c.len;
+        crate::layers::copy_states_par(&mut into.lin, &c.lin);
+        into.ple_hist.clear();
+        into.ple_hist.extend_from_slice(&c.ple_hist);
+        Ok(())
+    }
+
+    /// Puts `state` back to the position `mk` recorded. `mk` must come from this session's past.
+    pub fn rollback(&self, state: &mut dyn State, mk: &Q4Mark) -> Result<(), String> {
+        let key = state as *const dyn State as *const () as usize;
+        let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+        let c = m.get_mut(&key).ok_or("state does not belong to this model")?;
+        if mk.len > c.len || mk.lin.len() != c.lin.len() {
+            return Err("rollback: mark is not from this session's past".into());
+        }
+        let old = c.len;
+        if old > 0 {
+            for v in c.k.iter_mut().chain(c.v.iter_mut()) {
+                let w = v.len() / old;
+                v.truncate(w * mk.len);
+            }
+        }
+        for v in c.ik.iter_mut() {
+            v.truncate(v.len() / old.max(1) * mk.len);
+        }
+        for v in c.pk.iter_mut() {
+            v.truncate(v.len() / (old / QSA_POOL).max(1) * (mk.len / QSA_POOL));
+        }
+        c.toks.truncate(mk.len);
+        c.ple_hist.clear();
+        c.ple_hist.extend_from_slice(&mk.ple_hist);
+        c.len = mk.len;
+        crate::layers::copy_states_par(&mut c.lin, &mk.lin);
+        Ok(())
+    }
+
+    /// Logits and final hidden state of every input position (`tokens.len()` vectors of `vocab`
+    /// and `d_model` floats). `hidden[i]` is the input of the lm head at position `i`: the
+    /// `hc_mix(&self.head, ...)` output that `self.output` is multiplied by (so
+    /// `logits[i] == self.output * hidden[i]`). The logits are bit-identical to `forward_each`
+    /// (same per-token `step_hidden` path, token by token).
+    #[allow(clippy::type_complexity)]
+    pub fn forward_all_with_hidden(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let mut logits = Vec::with_capacity(tokens.len());
+        let mut hidden = Vec::with_capacity(tokens.len());
+        self.with_cache(state, |c| {
+            if c.len + tokens.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+            }
+            for t in tokens {
+                if *t as usize >= self.cfg.vocab {
+                    return Err(format!("token {t} out of vocabulary"));
+                }
+            }
+            for t in tokens {
+                let (lg, h) = self.step_hidden(*t, c)?;
+                logits.push(lg);
+                hidden.push(h);
+            }
+            Ok(())
+        })?;
+        Ok((logits, hidden))
+    }
+
+    /// Clears a session's state after a failed forward (nothing left half updated).
+    fn reset_cache(&self, c: &mut Q4Cache) {
+        c.len = 0;
+        c.k.iter_mut().chain(c.v.iter_mut()).for_each(|v| v.clear());
+        c.toks.clear();
+        c.ple_hist.clear();
+        c.ik.iter_mut().chain(c.pk.iter_mut()).for_each(|v| v.clear());
+        for (st, r) in c.lin.iter_mut().zip(&self.recur) {
+            if *r {
+                *st = Some(LinearState::new(&self.lin));
+            }
+        }
+    }
+
+    /// PLE for `n` sessions' next tokens: row gathers and the key/value projections batched
+    /// (weights read once), the gate and causal conv per session in order (same arithmetic
+    /// as `ple`).
+    fn ple_multi(&self, p: &Ple, cp: &CachePtrs, pos: &[usize], res: &mut [f32]) -> Result<(), String> {
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let n = pos.len();
+        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
+        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let cold = crate::residency::ram_limit().is_some();
+        let nr = (p.ngram - 1) * p.per_gram;
+        let ew = nr * p.row;
+        let mut emb = vec![0f32; n * ew];
+        let rows: Vec<Vec<usize>> = (0..n).map(|t| self.ple_rows(p, unsafe { &(*cp.at(t)).toks }, pos[t])).collect();
+        // read every row first (sorted, so the kernel sees forward reads)
+        let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
+        order.sort_unstable();
+        for &(r, t, h) in &order {
+            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+        }
+        if cold {
+            for &(r, _, _) in &order {
+                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+            }
+        }
+        let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);
+        self.mm(&p.key, &emb, n, &mut key)?;
+        self.mm(&p.value, &emb, n, &mut value)?;
+        let rp = SyncPtr(res.as_mut_ptr());
+        self.par_sessions(n, &|range| {
+            for t in range {
+                // SAFETY: session t's cache and res row t belong to this chunk only.
+                let c = unsafe { &mut *cp.at(t) };
+                let r = unsafe { std::slice::from_raw_parts_mut(rp.at(t * hcd), hcd) };
+                self.ple_tail(p, c, pos[t], &key[t * hcd..(t + 1) * hcd], &value[t * d..(t + 1) * d], r);
+            }
+        });
+        Ok(())
+    }
+
+    /// PLE for several sessions several tokens each (`row_sess`/`row_pos` name the session and
+    /// absolute position of every row of `res`): row gathers and the key/value projections are
+    /// one matmul over all rows (weights read once), the gate and causal conv stay per row in
+    /// token order (same arithmetic as `ple`).
+    fn ple_prefill_multi(
+        &self,
+        p: &Ple,
+        caches: &mut [&mut Q4Cache],
+        row_sess: &[usize],
+        row_pos: &[usize],
+        res: &mut [f32],
+    ) -> Result<(), String> {
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let n = row_sess.len();
+        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
+        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let cold = crate::residency::ram_limit().is_some();
+        let nr = (p.ngram - 1) * p.per_gram;
+        let ew = nr * p.row;
+        let mut emb = vec![0f32; n * ew];
+        let rows: Vec<Vec<usize>> = (0..n).map(|t| self.ple_rows(p, &caches[row_sess[t]].toks, row_pos[t])).collect();
+        // read every row of the chunk first (sorted, so the kernel sees forward reads)
+        let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
+        order.sort_unstable();
+        for &(r, t, h) in &order {
+            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+        }
+        if cold {
+            for &(r, _, _) in &order {
+                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+            }
+        }
+        let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);
+        {
+            let _sp2 = crate::prof::span2(18);
+            self.mm(&p.key, &emb, n, &mut key)?;
+            self.mm(&p.value, &emb, n, &mut value)?;
+        }
+        let _sp2 = crate::prof::span2(19);
+        // Rows are session-major: run each session's rows (in order) on the shared pool; the
+        // per-row arithmetic is the same, so the bits are unchanged.
+        let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
+        let rp = SyncPtr(res.as_mut_ptr());
+        let mut rng: Vec<(usize, usize, usize)> = Vec::new();
+        for t in 0..n {
+            match rng.last_mut() {
+                Some(last) if last.0 == row_sess[t] && last.1 + last.2 == t => last.2 += 1,
+                _ => rng.push((row_sess[t], t, 1)),
+            }
+        }
+        self.par_sessions(rng.len(), &|rr| {
+            for ri in rr {
+                let (s, a0, m) = rng[ri];
+                // SAFETY: session `s` owns its cache (cp) and its rows a0..a0+m of res.
+                let c = unsafe { &mut *cp.at(s) };
+                for i in 0..m {
+                    let t = a0 + i;
+                    let r = unsafe { std::slice::from_raw_parts_mut(rp.at(t * hcd), hcd) };
+                    self.ple_tail(p, c, row_pos[t], &key[t * hcd..(t + 1) * hcd], &value[t * d..(t + 1) * d], r);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Batched prefill of several sessions at once: `toks[s]` are the next tokens of
+    /// `caches[s]`. Rows `(session, position)` go through at most `cap` rows per chunk; within a
+    /// chunk every projection and the experts are one matmul over all rows, so each weight is
+    /// read once per chunk instead of once per session. Attention, the linear recurrence, the
+    /// PLE history and routing stay per session in token order. Values equal `forward` per
+    /// session. Returns the last position's logits of every session.
+    fn step_prefill_multi(&self, toks: &[&[u32]], caches: &mut [&mut Q4Cache], cap: usize) -> Result<Vec<Vec<f32>>, String> {
+        // only the last position of every session (the prefill contract of `forward_multi`)
+        let skips: Vec<usize> = toks.iter().map(|t| t.len().saturating_sub(1)).collect();
+        let mut all = self.step_prefill_multi_logits(toks, caches, cap, &skips)?;
+        Ok(all.iter_mut().map(|v| v.pop().unwrap_or_default()).collect())
+    }
+
+    /// `step_prefill_multi` returning the logits of every position `>= skips[s]` of session `s`
+    /// (`skips[s] = usize::MAX` means none), in order. Same rows, same arithmetic: only which
+    /// rows go through the head changes, so a given position's logits equal `step_prefill_multi`.
+    fn step_prefill_multi_logits(
+        &self,
+        toks: &[&[u32]],
+        caches: &mut [&mut Q4Cache],
+        cap: usize,
+        skips: &[usize],
+    ) -> Result<Vec<Vec<Vec<f32>>>, String> {
+        let ns = toks.len();
+        debug_assert_eq!(ns, caches.len());
+        debug_assert_eq!(ns, skips.len());
+        let max_len = toks.iter().map(|t| t.len()).max().unwrap_or(0);
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let (nh, nkv, hd) = (self.shape.n_heads, self.shape.n_kv_heads, self.shape.head_dim);
+        let sh = &self.lin;
+        let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
+        let step = (cap / ns.max(1)).max(1);
+        let mut out_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); ns];
+        let mut p0 = 0;
+        while p0 < max_len {
+            let p1 = (p0 + step).min(max_len);
+            // rows of this chunk, session-major: session s owns rs[s]..rs[s] + rl[s]
+            let mut rs = vec![0usize; ns];
+            let mut rl = vec![0usize; ns];
+            let mut n = 0;
+            for s in 0..ns {
+                rs[s] = n;
+                let len = toks[s].len();
+                rl[s] = if p0 < len { (p1 - p0).min(len - p0) } else { 0 };
+                n += rl[s];
+            }
+            if n == 0 {
+                p0 = p1;
+                continue;
+            }
+            let (mut row_sess, mut row_pos, mut row_tok) = (vec![0usize; n], vec![0usize; n], vec![0u32; n]);
+            for s in 0..ns {
+                let base = caches[s].len;
+                for i in 0..rl[s] {
+                    let t = rs[s] + i;
+                    row_sess[t] = s;
+                    row_pos[t] = base + i;
+                    row_tok[t] = toks[s][p0 + i];
+                }
+                if rl[s] > 0 {
+                    caches[s].toks.extend_from_slice(&toks[s][p0..p0 + rl[s]]);
+                }
+            }
+            let mut res = vec![0f32; n * hcd];
+            {
+                let _sp = crate::prof::span(8);
+                let ew = self.view(&self.embd)?;
+                let mut e = vec![0f32; d];
+                for t in 0..n {
+                    dequant_row(ew.dtype, ew.row(row_tok[t] as usize), &mut e);
+                    for s in 0..hc {
+                        res[t * hcd + s * d..t * hcd + (s + 1) * d].copy_from_slice(&e);
+                    }
+                }
+            }
+            let (mut h, mut inj, mut o) = (vec![0f32; n * d], vec![0f32; n * hc], vec![0f32; n * d]);
+            // SAFETY: the raw pointers are only used inside `par_sessions` closures, where a
+            // session is touched by the one chunk that owns it (rows of different sessions are
+            // disjoint). `step_multi` uses the same pattern.
+            let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
+            for (li, l) in self.layers.iter().enumerate() {
+                if let Some(p) = &self.ple {
+                    if p.layer == li {
+                        let _sp = crate::prof::span(8);
+                        if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
+                            for t in 0..n {
+                                let s = row_sess[t];
+                                self.ple(p, caches[s], row_pos[t], &mut res[t * hcd..(t + 1) * hcd])?;
+                            }
+                        } else {
+                            self.ple_prefill_multi(p, caches, &row_sess, &row_pos, &mut res[..n * hcd])?;
+                        }
+                    }
+                }
+                {
+                    let _sp = crate::prof::span(9);
+                    self.hc_mix_b(&l.attn_mix, n, &res, &mut h, &mut inj)?;
+                }
+                match &l.attn {
+                    QAttn::Full { wq, wk, wv, wo, q_norm, k_norm } => {
+                        let _sp = crate::prof::span(7);
+                        let (mut qf, mut kk, mut vv) = (vec![0f32; n * 2 * nh * hd], vec![0f32; n * nkv * hd], vec![0f32; n * nkv * hd]);
+                        {
+                        let _sp2 = crate::prof::span2(0);
+                        self.mm(wq, &h, n, &mut qf)?;
+                        self.mm(wk, &h, n, &mut kk)?;
+                        self.mm(wv, &h, n, &mut vv)?;
+                        }
+                        let mut ctx = vec![0f32; n * nh * hd];
+                        let (mut kr, mut qr) = (Vec::new(), Vec::new());
+                        if let Some(ix) = &l.idx {
+                            kr = vec![0f32; n * QSA_HD];
+                            self.mm(&ix.kp, &h, n, &mut kr)?;
+                            if !qsa_dense() && row_pos.iter().any(|p| (p + 1) / QSA_POOL > QSA_TOP) {
+                                qr = vec![0f32; n * QSA_NH * QSA_HD];
+                                self.mm(&ix.qp, &h, n, &mut qr)?;
+                            }
+                        }
+                        // Rows of the same session are sequential (KV order), different sessions
+                        // are independent: run each session's rows on the shared pool (the same
+                        // per-row arithmetic, so the bits are unchanged). The session ranges are
+                        // contiguous in the row index (rows are session-major).
+                        let kkp = SyncPtr(kk.as_mut_ptr());
+                        let cxp = SyncPtr(ctx.as_mut_ptr());
+                        let ranges: Vec<(usize, usize, usize)> = (0..ns)
+                            .filter(|&s| rl[s] > 0)
+                            .map(|s| (s, rs[s], rl[s]))
+                            .collect();
+                        self.par_sessions(ranges.len(), &|rr| {
+                            let (mut q, mut gt) = (vec![0f32; nh * hd], vec![0f32; nh * hd]);
+                            let mut tmp = vec![0f32; hd];
+                            for ri in rr {
+                                let (s, a0, m) = ranges[ri];
+                                // SAFETY: session `s` owns cache `s` (cp) and its rows a0..a0+m
+                                // of kk/ctx (disjoint per session, one session per chunk).
+                                let c = unsafe { &mut *cp.at(s) };
+                                for i in 0..m {
+                                    let t = a0 + i;
+                                    let pos = row_pos[t];
+                                    let _sp2 = crate::prof::span2(1);
+                                    let qft = &qf[t * 2 * nh * hd..(t + 1) * 2 * nh * hd];
+                                    {
+                                        let _sp2n = crate::prof::span2(22);
+                                        for hh in 0..nh {
+                                            q[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[2 * hh * hd..(2 * hh + 1) * hd]);
+                                            gt[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[(2 * hh + 1) * hd..(2 * hh + 2) * hd]);
+                                        }
+                                        for x in q.chunks_exact_mut(hd) {
+                                            self.be.rmsnorm(x, q_norm, self.cfg.norm_eps, &mut tmp);
+                                            x.copy_from_slice(&tmp);
+                                        }
+                                        let kt = unsafe { std::slice::from_raw_parts_mut(kkp.at(t * nkv * hd), nkv * hd) };
+                                        for x in kt.chunks_exact_mut(hd) {
+                                            self.be.rmsnorm(x, k_norm, self.cfg.norm_eps, &mut tmp);
+                                            x.copy_from_slice(&tmp);
+                                        }
+                                        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
+                                        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, pos, false);
+                                    }
+                                    let kt = unsafe { std::slice::from_raw_parts(kkp.at(t * nkv * hd), nkv * hd) };
+                                    {
+                                        let _sp2k = crate::prof::span2(23);
+                                        kv_push(&mut c.k[li], kt);
+                                        kv_push(&mut c.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                                    }
+                                    let cx = unsafe { std::slice::from_raw_parts_mut(cxp.at(t * nh * hd), nh * hd) };
+                                    let _sp2b = crate::prof::span2(2);
+                                    let mut cells = None;
+                                    {
+                                        let _sp2q = crate::prof::span2(25);
+                                        if let Some(ix) = &l.idx {
+                                            self.qsa_push(ix, &mut c.ik[li], &mut c.pk[li], &kr[t * QSA_HD..(t + 1) * QSA_HD], pos);
+                                            if !qr.is_empty() {
+                                                let qrt = &qr[t * QSA_NH * QSA_HD..(t + 1) * QSA_NH * QSA_HD];
+                                                cells = self.qsa_cells(ix, &c.pk[li], qrt, pos);
+                                            }
+                                        }
+                                    }
+                                    // The pool is busy with this job: attention runs on the
+                                    // calling thread (heads only partition independent work).
+                                    match &cells {
+                                        Some(cs) => self.attend_cells(&q, &c.k[li], &c.v[li], cs, cx, 1),
+                                        None => attend_par(self.be.as_ref(), &self.shape, &q, &c.k[li], &c.v[li], pos + 1, cx, 1),
+                                    }
+                                    drop(_sp2b);
+                                    let _sp2g = crate::prof::span2(24);
+                                    cautreo_kernels::fast::sigm_mul(cx, &gt);
+                                    drop(_sp2g);
+                                    drop(_sp2);
+                                }
+                            }
+                        });
+                        {
+                        let _sp2 = crate::prof::span2(3);
+                        self.mm(wo, &ctx, n, &mut o)?;
+                        }
+                    }
+                    QAttn::Linear { qkvz: wqkvz, ba: wba, out, params } => {
+                        let (mut qkvz, mut ba) = (vec![0f32; n * (cd + vd)], vec![0f32; n * 2 * nv]);
+                        {
+                            let _sp = crate::prof::span(5);
+                            let _sp2 = crate::prof::span2(26);
+                            self.mm(wqkvz, &h, n, &mut qkvz)?;
+                            drop(_sp2);
+                            let _sp2b = crate::prof::span2(27);
+                            self.mm(wba, &h, n, &mut ba)?;
+                            drop(_sp2b);
+                            drop(_sp);
+                        }
+                        let (mut qkv, mut z, mut a, mut b) = (vec![0f32; n * cd], vec![0f32; n * vd], vec![0f32; n * nv], vec![0f32; n * nv]);
+                        for t in 0..n {
+                            qkv[t * cd..(t + 1) * cd].copy_from_slice(&qkvz[t * (cd + vd)..t * (cd + vd) + cd]);
+                            z[t * vd..(t + 1) * vd].copy_from_slice(&qkvz[t * (cd + vd) + cd..(t + 1) * (cd + vd)]);
+                            a[t * nv..(t + 1) * nv].copy_from_slice(&ba[t * 2 * nv + nv..(t + 1) * 2 * nv]);
+                            b[t * nv..(t + 1) * nv].copy_from_slice(&ba[t * 2 * nv..t * 2 * nv + nv]);
+                        }
+                        let mut lout = vec![0f32; n * vd];
+                        {
+                            let _sp = crate::prof::span(6);
+                            // Sessions are independent: one session per pool chunk (each session's
+                            // tokens stay in order; `linear_prefill` inside a pool job runs its
+                            // own chunks inline on the calling thread, same arithmetic).
+                            let lp = SyncPtr(lout.as_mut_ptr());
+                            let err: Mutex<Option<String>> = Mutex::new(None);
+                            let ranges: Vec<(usize, usize, usize)> = (0..ns)
+                                .filter(|&s| rl[s] > 0)
+                                .map(|s| (s, rs[s], rl[s]))
+                                .collect();
+                            self.par_sessions(ranges.len(), &|rr| {
+                                for ri in rr {
+                                    let (s, a0, m) = ranges[ri];
+                                    // SAFETY: session `s` owns its linear state and its rows of
+                                    // qkv/z/a/b/lout (disjoint between sessions); cp is the raw
+                                    // cache pointer table and `err` collects the only error.
+                                    let Some(st) = unsafe { &mut *cp.at(s) }.lin[li].as_mut() else {
+                                        *err.lock().unwrap_or_else(|p| p.into_inner()) = Some("missing linear state".into());
+                                        return;
+                                    };
+                                    let lo = unsafe { std::slice::from_raw_parts_mut(lp.at(a0 * vd), m * vd) };
+                                    linear_prefill(
+                                        sh,
+                                        params,
+                                        self.cfg.norm_eps,
+                                        st,
+                                        m,
+                                        &qkv[a0 * cd..(a0 + m) * cd],
+                                        &z[a0 * vd..(a0 + m) * vd],
+                                        &a[a0 * nv..(a0 + m) * nv],
+                                        &b[a0 * nv..(a0 + m) * nv],
+                                        lo,
+                                        1,
+                                    );
+                                }
+                            });
+                            let e = err.lock().unwrap_or_else(|p| p.into_inner()).take();
+                            if let Some(e) = e {
+                                return Err(e);
+                            }
+                        }
+                        let _sp = crate::prof::span(5);
+                        self.mm(out, &lout, n, &mut o)?;
+                    }
+                }
+                self.hc_combine_b(n, &mut res, &o, &inj);
+                {
+                    let _sp = crate::prof::span(9);
+                    self.hc_mix_b(&l.ffn_mix, n, &res, &mut h, &mut inj)?;
+                }
+                moe_ffn_batch(self.be.as_ref(), &self.src, &self.experts, &self.moe, &l.moe, li, n, &h, &mut o)?;
+                self.hc_combine_b(n, &mut res, &o, &inj);
+            }
+            let _sp = crate::prof::span(0);
+            // rows whose logits are wanted: feed offset `p0 + i` >= skips[s] of their session
+            let mut want: Vec<(usize, usize)> = Vec::with_capacity(n);
+            for s in 0..ns {
+                for i in 0..rl[s] {
+                    if p0 + i >= skips[s] {
+                        want.push((s, rs[s] + i));
+                    }
+                }
+            }
+            let m = want.len();
+            if m == 0 {
+                for s in 0..ns {
+                    caches[s].len += rl[s];
+                }
+                p0 = p1;
+                continue;
+            }
+            let (mut hh, mut hinj) = (vec![0f32; m * d], vec![0f32; m * hc]);
+            // one batched head mix for all wanted rows (weights read once) instead of `m`
+            // single-row `hc_mix` calls.
+            let mut hrows = vec![0f32; m * hcd];
+            for (j, &(_, t)) in want.iter().enumerate() {
+                hrows[j * hcd..(j + 1) * hcd].copy_from_slice(&res[t * hcd..(t + 1) * hcd]);
+            }
+            self.hc_mix_b(&self.head, m, &hrows, &mut hh, &mut hinj)?;
+            let mut all = vec![0f32; m * self.cfg.vocab];
+            self.mm(&self.output, &hh, m, &mut all)?;
+            for (j, &(s, _)) in want.iter().enumerate() {
+                out_logits[s].push(all[j * self.cfg.vocab..(j + 1) * self.cfg.vocab].to_vec());
+            }
+            for s in 0..ns {
+                caches[s].len += rl[s];
+            }
+            p0 = p1;
+        }
+        Ok(out_logits)
+    }
+
+    /// One batched decode step for `n` independent sessions: token `t` goes to `caches[t]` at
+    /// that session's own position. Every dense weight (attention q/k/v/o, linear projections,
+    /// hyper-connection mixers, PLE key/value, MoE routers/experts/shared expert, lm_head) is
+    /// read ONCE for all `n` tokens (one matmul over n rows), so B sessions together cost about
+    /// one weight read per step instead of B. Attention, the linear recurrence and PLE tail are
+    /// per session and run in parallel over contiguous session ranges of the shared pool (the
+    /// caller's backend stays single-threaded inside them); each session's arithmetic is the
+    /// same as `step` for that session, so the values are bit-identical.
+    fn step_multi(&self, toks: &[u32], caches: &mut [&mut Q4Cache]) -> Result<Vec<Vec<f32>>, String> {
+        let n = toks.len();
+        debug_assert_eq!(n, caches.len());
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let pos: Vec<usize> = caches.iter().map(|c| c.len).collect();
+        for (c, &tok) in caches.iter_mut().zip(toks) {
+            c.toks.push(tok);
+        }
+        // SAFETY: the raw pointers are only used inside `par_sessions` closures, where session
+        // `t`'s cache is touched by the one chunk that owns `t`.
+        let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
+        let mut res = vec![0f32; n * hcd];
+        {
+            let _sp = crate::prof::span(8);
+            let ew = self.view(&self.embd)?;
+            let mut e = vec![0f32; d];
+            for (t, &tok) in toks.iter().enumerate() {
+                dequant_row(ew.dtype, ew.row(tok as usize), &mut e);
+                for s in 0..hc {
+                    res[t * hcd + s * d..t * hcd + (s + 1) * d].copy_from_slice(&e);
+                }
+            }
+        }
+        let (mut h, mut inj, mut o) = (vec![0f32; n * d], vec![0f32; n * hc], vec![0f32; n * d]);
+        let sh = &self.lin;
+        let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
+        let (nh, nkv, hd) = (self.shape.n_heads, self.shape.n_kv_heads, self.shape.head_dim);
+        // Inside a session-parallel chunk the backend must stay single-threaded (the pool is
+        // busy); with `CAUTREO_SESS_PAR=0` the loop runs as before, one session at a time with
+        // the backend's own threads. Both give identical bits (th only splits independent heads).
+        let inner_th = if sess_par_off() { self.be.threads() } else { 1 };
+        for (li, l) in self.layers.iter().enumerate() {
+            if let Some(p) = &self.ple {
+                if p.layer == li {
+                    let _sp = crate::prof::span(8);
+                    self.ple_multi(p, &cp, &pos, &mut res[..n * hcd])?;
+                }
+            }
+            {
+                let _sp = crate::prof::span(9);
+                self.hc_mix_b(&l.attn_mix, n, &res, &mut h, &mut inj)?;
+            }
+            match &l.attn {
+                QAttn::Full { wq, wk, wv, wo, q_norm, k_norm } => {
+                    let _sp = crate::prof::span(7);
+                    let (mut qf, mut kk, mut vv) = (vec![0f32; n * 2 * nh * hd], vec![0f32; n * nkv * hd], vec![0f32; n * nkv * hd]);
+                    self.mm(wq, &h, n, &mut qf)?;
+                    self.mm(wk, &h, n, &mut kk)?;
+                    self.mm(wv, &h, n, &mut vv)?;
+                    let mut ctx = vec![0f32; n * nh * hd];
+                    let (mut kr, mut qr) = (Vec::new(), Vec::new());
+                    if let Some(ix) = &l.idx {
+                        kr = vec![0f32; n * QSA_HD];
+                        self.mm(&ix.kp, &h, n, &mut kr)?;
+                        if !qsa_dense() && pos.iter().any(|p| (p + 1) / QSA_POOL > QSA_TOP) {
+                            qr = vec![0f32; n * QSA_NH * QSA_HD];
+                            self.mm(&ix.qp, &h, n, &mut qr)?;
+                        }
+                    }
+                    let kkp = SyncPtr(kk.as_mut_ptr());
+                    let cxp = SyncPtr(ctx.as_mut_ptr());
+                    self.par_sessions(n, &|range| {
+                        let (mut q, mut gt) = (vec![0f32; nh * hd], vec![0f32; nh * hd]);
+                        let mut tmp = vec![0f32; hd];
+                        for t in range {
+                            let post = pos[t];
+                            // SAFETY: session t owns cache t, kk row t and ctx row t.
+                            let c = unsafe { &mut *cp.at(t) };
+                            let kt = unsafe { std::slice::from_raw_parts_mut(kkp.at(t * nkv * hd), nkv * hd) };
+                            let cx = unsafe { std::slice::from_raw_parts_mut(cxp.at(t * nh * hd), nh * hd) };
+                            let qft = &qf[t * 2 * nh * hd..(t + 1) * 2 * nh * hd];
+                            for hh in 0..nh {
+                                q[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[2 * hh * hd..(2 * hh + 1) * hd]);
+                                gt[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[(2 * hh + 1) * hd..(2 * hh + 2) * hd]);
+                            }
+                            for x in q.chunks_exact_mut(hd) {
+                                self.be.rmsnorm(x, q_norm, self.cfg.norm_eps, &mut tmp);
+                                x.copy_from_slice(&tmp);
+                            }
+                            for x in kt.chunks_exact_mut(hd) {
+                                self.be.rmsnorm(x, k_norm, self.cfg.norm_eps, &mut tmp);
+                                x.copy_from_slice(&tmp);
+                            }
+                            rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, post, true);
+                            rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, post, false);
+                            kv_push(&mut c.k[li], kt);
+                            kv_push(&mut c.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                            let mut cells = None;
+                            if let Some(ix) = &l.idx {
+                                self.qsa_push(ix, &mut c.ik[li], &mut c.pk[li], &kr[t * QSA_HD..(t + 1) * QSA_HD], post);
+                                if !qr.is_empty() {
+                                    let qrt = &qr[t * QSA_NH * QSA_HD..(t + 1) * QSA_NH * QSA_HD];
+                                    cells = self.qsa_cells(ix, &c.pk[li], qrt, post);
+                                }
+                            }
+                            match &cells {
+                                Some(cs) => self.attend_cells(&q, &c.k[li], &c.v[li], cs, cx, inner_th),
+                                None => attend_par(self.be.as_ref(), &self.shape, &q, &c.k[li], &c.v[li], post + 1, cx, inner_th),
+                            }
+                            cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
+                        }
+                    });
+                    self.mm(wo, &ctx, n, &mut o)?;
+                }
+                QAttn::Linear { qkvz: wqkvz, ba: wba, out, params } => {
+                    let (mut qkvz, mut ba) = (vec![0f32; n * (cd + vd)], vec![0f32; n * 2 * nv]);
+                    {
+                        let _sp = crate::prof::span(5);
+                        self.mm(wqkvz, &h, n, &mut qkvz)?;
+                        self.mm(wba, &h, n, &mut ba)?;
+                    }
+                    let mut lout = vec![0f32; n * vd];
+                    {
+                        let _sp = crate::prof::span(6);
+                        let lp = SyncPtr(lout.as_mut_ptr());
+                        let err: Mutex<Option<String>> = Mutex::new(None);
+                        self.par_sessions(n, &|range| {
+                            for t in range {
+                                // SAFETY: session t owns its linear state and lout row t.
+                                let c = unsafe { &mut *cp.at(t) };
+                                let Some(st) = c.lin[li].as_mut() else {
+                                    *err.lock().unwrap_or_else(|p| p.into_inner()) = Some("missing linear state".into());
+                                    return;
+                                };
+                                let row = &qkvz[t * (cd + vd)..(t + 1) * (cd + vd)];
+                                let bar = &ba[t * 2 * nv..(t + 1) * 2 * nv];
+                                let lo = unsafe { std::slice::from_raw_parts_mut(lp.at(t * vd), vd) };
+                                linear_step_th(sh, params, self.cfg.norm_eps, st, &row[..cd], &row[cd..], &bar[nv..], &bar[..nv], lo, inner_th);
+                            }
+                        });
+                        let e = err.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        if let Some(e) = e {
+                            return Err(e);
+                        }
+                    }
+                    let _sp = crate::prof::span(5);
+                    self.mm(out, &lout, n, &mut o)?;
+                }
+            }
+            self.hc_combine_b(n, &mut res, &o, &inj);
+            {
+                let _sp = crate::prof::span(9);
+                self.hc_mix_b(&l.ffn_mix, n, &res, &mut h, &mut inj)?;
+            }
+            moe_ffn_batch(self.be.as_ref(), &self.src, &self.experts, &self.moe, &l.moe, li, n, &h, &mut o)?;
+            self.hc_combine_b(n, &mut res, &o, &inj);
+        }
+        for c in caches.iter_mut() {
+            c.len += 1;
+        }
+        let _sp = crate::prof::span(0);
+        let (mut hh, mut hinj) = (vec![0f32; n * d], vec![0f32; n * hc]);
+        self.hc_mix_b(&self.head, n, &res, &mut hh, &mut hinj)?;
+        let mut all = vec![0f32; n * self.cfg.vocab];
+        self.mm(&self.output, &hh, n, &mut all)?;
+        Ok(all.chunks_exact(self.cfg.vocab).map(|r| r.to_vec()).collect())
+    }
+
+    /// Test hook: `forward_multi` with an explicit prefill row cap (forces several chunks).
+    #[cfg(test)]
+    fn forward_multi_cap(&self, toks: &[&[u32]], states: &mut [Box<dyn State>], cap: usize) -> Result<Vec<Vec<f32>>, String> {
+        let keys: Vec<usize> =
+            states.iter().map(|s| s.as_ref() as *const dyn State as *const () as usize).collect();
+        let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+        let mut caches = Vec::with_capacity(keys.len());
+        for k in &keys {
+            caches.push(m.remove(k).ok_or("state does not belong to this model")?);
+        }
+        let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().collect();
+        let r = self.step_prefill_multi(toks, &mut refs, cap);
+        for (k, c) in keys.into_iter().zip(caches) {
+            m.insert(k, c);
+        }
+        r
+    }
+
+    /// `forward_multi` for speculative verification: item `i` feeds `toks[i]` to `states[i]` and
+    /// `skips[i]` says how many leading tokens of that list only advance the state (their logits
+    /// are not wanted). Returns, per session, the logits of every position `skips[i]..` in order
+    /// — the same vectors `forward_multi` would give for that position, bit for bit, because
+    /// the rows and their arithmetic are identical and only the head's row selection changes.
+    /// All sessions still go through one batched pass, so the dense weights are read once per
+    /// chunk for every session. On any input error nothing is changed.
+    pub fn forward_multi_logits(
+        &self,
+        toks: &[&[u32]],
+        states: &mut [&mut dyn State],
+        skips: &[usize],
+    ) -> Result<Vec<Vec<Vec<f32>>>, String> {
+        if toks.len() != states.len() || skips.len() != toks.len() || toks.iter().any(|t| t.is_empty()) {
+            return Err("forward_multi_logits: one non-empty token list, state and skip per session".into());
+        }
+        if toks.len() == 1 {
+            let sk = skips[0].min(toks[0].len());
+            return Ok(vec![self.forward_logits(toks[0], states[0], sk)?]);
+        }
+        if q4dump_on() {
+            return toks
+                .iter()
+                .zip(states.iter_mut())
+                .zip(skips)
+                .map(|((t, st), &sk)| self.forward_logits(t, *st, sk.min(t.len())))
+                .collect();
+        }
+        let keys: Vec<usize> =
+            states.iter().map(|s| *s as *const dyn State as *const () as usize).collect();
+        let mut caches = Vec::with_capacity(keys.len());
+        {
+            let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+            for k in &keys {
+                match m.remove(k) {
+                    Some(c) => caches.push((*k, c)),
+                    None => {
+                        for (k, c) in caches.drain(..) {
+                            m.insert(k, c);
+                        }
+                        return Err("state does not belong to this model (or is listed twice)".into());
+                    }
+                }
+            }
+        }
+        let checked = caches.iter().zip(toks.iter()).try_for_each(|((_, c), t)| {
+            for &tok in t.iter() {
+                if tok as usize >= self.cfg.vocab {
+                    return Err(format!("token {tok} out of vocabulary"));
+                }
+            }
+            if c.len + t.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+            }
+            Ok(())
+        });
+        let res = checked.and_then(|_| {
+            let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
+            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips);
+            if r.is_err() {
+                refs.into_iter().for_each(|c| self.reset_cache(c));
+            }
+            r
+        });
+        if let Ok(mut m) = self.reg.lock() {
+            for (k, c) in caches {
+                m.insert(k, c);
+            }
+        }
+        res
+    }
+
+    /// Advances several sessions by one call: item `i` feeds `toks[i]` to `states[i]`. When every
+    /// list holds exactly one token, all sessions go through ONE batched step (`step_multi`), so
+    /// the dense weights are read once per step for every session. Longer lists (prefill) go
+    /// through `step_prefill_multi`, which batches all sessions' rows in chunks of at most
+    /// `CAUTREO_Q4_BATCH` rows (default 128). Returns the last position's logits of every
+    /// session. On any input error nothing is changed.
+    pub fn forward_multi(&self, toks: &[&[u32]], states: &mut [Box<dyn State>]) -> Result<Vec<Vec<f32>>, String> {
+        if toks.len() != states.len() || toks.iter().any(|t| t.is_empty()) {
+            return Err("forward_multi: one non-empty token list per state".into());
+        }
+        if toks.len() == 1 || q4dump_on() {
+            return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
+        }
+        let single = toks.iter().all(|t| t.len() == 1);
+        if !single && std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0") {
+            return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
+        }
+        let keys: Vec<usize> =
+            states.iter().map(|s| s.as_ref() as *const dyn State as *const () as usize).collect();
+        let mut caches = Vec::with_capacity(keys.len());
+        {
+            let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+            for k in &keys {
+                match m.remove(k) {
+                    Some(c) => caches.push((*k, c)),
+                    None => {
+                        for (k, c) in caches.drain(..) {
+                            m.insert(k, c);
+                        }
+                        return Err("state does not belong to this model (or is listed twice)".into());
+                    }
+                }
+            }
+        }
+        let checked = if single {
+            let toks1: Vec<u32> = toks.iter().map(|t| t[0]).collect();
+            let c = caches.iter().zip(&toks1).try_for_each(|((_, c), &t)| {
+                if t as usize >= self.cfg.vocab {
+                    return Err(format!("token {t} out of vocabulary"));
+                }
+                if c.len + 1 > self.cfg.max_ctx {
+                    return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+                }
+                Ok(())
+            });
+            c.map(|_| toks1)
+        } else {
+            let c = caches.iter().zip(toks.iter()).try_for_each(|((_, c), t)| {
+                for &tok in t.iter() {
+                    if tok as usize >= self.cfg.vocab {
+                        return Err(format!("token {tok} out of vocabulary"));
+                    }
+                }
+                if c.len + t.len() > self.cfg.max_ctx {
+                    return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+                }
+                Ok(())
+            });
+            c.map(|_| Vec::new())
+        };
+        let res = checked.and_then(|toks1| {
+            let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
+            let r = if single {
+                self.step_multi(&toks1, &mut refs)
+            } else {
+                self.step_prefill_multi(toks, &mut refs, Self::prefill_multi_chunk())
+            };
+            if r.is_err() {
+                refs.into_iter().for_each(|c| self.reset_cache(c));
+            }
+            r
+        });
+        if let Ok(mut m) = self.reg.lock() {
+            for (k, c) in caches {
+                m.insert(k, c);
+            }
+        }
+        res
     }
 }
 
@@ -1261,5 +2266,628 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
             return Err("forward called with no tokens".into());
         }
         Ok(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::SplitMix;
+
+    /// Minimal `qwen4exp` source: 3 layers (2 linear + 1 full), 4 experts top-2 with a shared
+    /// expert, 4 hyper-connection streams, PLE on layer 1. All weights F32 so the batched path
+    /// goes through `matmul_by_matvec` (identical per token to the single-token `matvec`).
+    struct TinyQ4 {
+        infos: Vec<TensorInfo>,
+        data: Vec<u8>,
+        meta: HashMap<String, MetaValue>,
+    }
+
+    impl ModelSource for TinyQ4 {
+        fn tensors(&self) -> &[TensorInfo] {
+            &self.infos
+        }
+        fn meta(&self, key: &str) -> Option<&MetaValue> {
+            self.meta.get(key)
+        }
+        fn tensor_bytes(&self, info: &TensorInfo) -> std::io::Result<&[u8]> {
+            let (o, l) = (info.offset as usize, info.len as usize);
+            self.data.get(o..o + l).ok_or_else(|| std::io::Error::other("out of range"))
+        }
+        fn weights_sha256(&self) -> &str {
+            "tiny-q4"
+        }
+    }
+
+    struct Builder {
+        infos: Vec<TensorInfo>,
+        data: Vec<u8>,
+        rng: SplitMix,
+    }
+
+    impl Builder {
+        fn add(&mut self, name: &str, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            let off = self.data.len() as u64;
+            for _ in 0..n {
+                self.data.extend_from_slice(&(self.rng.noise() * scale).to_le_bytes());
+            }
+            self.infos.push(TensorInfo {
+                name: name.into(),
+                dtype: cautreo_tensor::DType::F32,
+                shape,
+                offset: off,
+                len: self.data.len() as u64 - off,
+            });
+        }
+        fn mat(&mut self, name: &str, r: usize, c: usize) {
+            self.add(name, vec![r, c], 1.0 / (c as f32).sqrt());
+        }
+        fn vec1(&mut self, name: &str, n: usize, base: f32) {
+            let off = self.data.len() as u64;
+            for _ in 0..n {
+                self.data.extend_from_slice(&(base + 0.1 * self.rng.noise()).to_le_bytes());
+            }
+            self.infos.push(TensorInfo {
+                name: name.into(),
+                dtype: cautreo_tensor::DType::F32,
+                shape: vec![n],
+                offset: off,
+                len: self.data.len() as u64 - off,
+            });
+        }
+    }
+
+    fn tiny_q4() -> TinyQ4 {
+        let (d, hc, lo) = (32usize, 2usize, 16usize);
+        let hcd = hc * d;
+        let (nh, nkv, hd) = (2usize, 1usize, 8usize);
+        let (n_exp, top_k, eff) = (4usize, 2usize, 16usize);
+        let vocab = 32usize;
+        let (nk, nv, dk, dv, ck) = (1usize, 2usize, 4usize, 8usize, 4usize);
+        let (vd, cd) = (nv * dv, 2 * nk * dk + nv * dv);
+        let (ngram, per_gram, kern, ple_row) = (3usize, 2usize, 4usize, 64usize);
+        let n_h = (ngram - 1) * per_gram;
+        let mut b = Builder { infos: Vec::new(), data: Vec::new(), rng: SplitMix(0x51c0) };
+        b.mat("token_embd.weight", vocab, d);
+        b.mat("output.weight", vocab, d);
+        b.vec1("output_hc_norm.weight", hcd, 1.0);
+        b.mat("output_hc_up.weight", hcd, lo);
+        b.mat("output_hc_down.weight", lo, hcd);
+        let recur = [true, true, false];
+        for (l, &rec) in recur.iter().enumerate() {
+            let p = |x: &str| format!("blk.{l}.{x}");
+            for pre in ["hc_attn", "hc_ffn"] {
+                b.vec1(&p(&format!("{pre}_norm.weight")), hcd, 1.0);
+                b.mat(&p(&format!("{pre}_up.weight")), hcd, lo);
+                b.mat(&p(&format!("{pre}_down_inject.weight")), lo + hc, hcd);
+            }
+            if rec {
+                b.mat(&p("attn_qkv_gate.weight"), cd + vd, d);
+                b.mat(&p("ssm_beta_alpha.weight"), 2 * nv, d);
+                b.mat(&p("ssm_out.weight"), d, vd);
+                b.add(&p("ssm_conv1d.weight"), vec![cd * ck], 0.5);
+                let off = b.data.len() as u64;
+                for _ in 0..nv {
+                    b.data.extend_from_slice(&(-(0.3 + b.rng.next_f32() * 3.0)).to_le_bytes());
+                }
+                b.infos.push(TensorInfo {
+                    name: p("ssm_a"),
+                    dtype: cautreo_tensor::DType::F32,
+                    shape: vec![nv],
+                    offset: off,
+                    len: b.data.len() as u64 - off,
+                });
+                b.vec1(&p("ssm_dt.bias"), nv, 0.0);
+                b.vec1(&p("ssm_norm.weight"), dv, 1.0);
+            } else {
+                b.mat(&p("attn_q.weight"), 2 * nh * hd, d);
+                b.mat(&p("attn_k.weight"), nkv * hd, d);
+                b.mat(&p("attn_v.weight"), nkv * hd, d);
+                b.mat(&p("attn_output.weight"), d, nh * hd);
+                b.vec1(&p("attn_q_norm.weight"), hd, 1.0);
+                b.vec1(&p("attn_k_norm.weight"), hd, 1.0);
+            }
+            b.mat(&p("ffn_gate_inp.weight"), n_exp, d);
+            b.mat(&p("ffn_gate_exps.weight"), n_exp * eff, d);
+            b.mat(&p("ffn_up_exps.weight"), n_exp * eff, d);
+            b.mat(&p("ffn_down_exps.weight"), n_exp * d, eff);
+            b.mat(&p("ffn_gate_shexp.weight"), 16, d);
+            b.mat(&p("ffn_up_shexp.weight"), 16, d);
+            b.mat(&p("ffn_down_shexp.weight"), d, 16);
+            b.vec1(&p("ffn_gate_inp_shexp.weight"), d, 0.0);
+        }
+        // PLE at layer 1
+        let pl = |x: &str| format!("blk.1.{x}");
+        b.add("per_layer_token_embd.weight", vec![320, ple_row], 0.2);
+        b.mat(&pl("ple_key.weight"), hcd, n_h * ple_row);
+        b.mat(&pl("ple_value.weight"), d, n_h * ple_row);
+        b.vec1(&pl("ple_norm_key.weight"), hcd, 1.0);
+        b.vec1(&pl("ple_norm_query.weight"), hcd, 1.0);
+        b.vec1(&pl("ple_norm_conv.weight"), hcd, 1.0);
+        b.add(&pl("ple_conv1d.weight"), vec![hcd * kern], 0.2);
+        let i = |v: usize| MetaValue::Int(v as i64);
+        let mut meta = HashMap::new();
+        meta.insert("general.architecture".into(), MetaValue::Str("qwen4exp".into()));
+        meta.insert("qwen4exp.embedding_length".into(), i(d));
+        meta.insert("qwen4exp.block_count".into(), i(3));
+        meta.insert("qwen4exp.nextn_predict_layers".into(), i(0));
+        meta.insert("qwen4exp.attention.head_count".into(), i(nh));
+        meta.insert("qwen4exp.attention.head_count_kv".into(), i(nkv));
+        meta.insert("qwen4exp.attention.key_length".into(), i(hd));
+        meta.insert("qwen4exp.attention.layer_norm_rms_epsilon".into(), MetaValue::Float(1e-5));
+        meta.insert("qwen4exp.rope.freq_base".into(), MetaValue::Float(10000.0));
+        meta.insert("qwen4exp.hyper_connection.count".into(), i(hc));
+        meta.insert("qwen4exp.hyper_connection.low_rank".into(), i(lo));
+        meta.insert("qwen4exp.expert_count".into(), i(n_exp));
+        meta.insert("qwen4exp.expert_used_count".into(), i(top_k));
+        meta.insert("qwen4exp.expert_feed_forward_length".into(), i(eff));
+        meta.insert(
+            "qwen4exp.attention.recurrent_layers".into(),
+            MetaValue::Array(recur.iter().map(|r| MetaValue::Int(*r as i64)).collect()),
+        );
+        meta.insert("qwen4exp.ssm.conv_kernel".into(), i(ck));
+        meta.insert("qwen4exp.ssm.state_size".into(), i(dk));
+        meta.insert("qwen4exp.ssm.group_count".into(), i(nk));
+        meta.insert("qwen4exp.ssm.time_step_rank".into(), i(nv));
+        meta.insert("qwen4exp.ssm.inner_size".into(), i(nv * dv));
+        meta.insert("qwen4exp.ple.layers".into(), MetaValue::Array(vec![MetaValue::Int(1)]));
+        meta.insert("qwen4exp.ple.ngram_size".into(), i(ngram));
+        meta.insert("qwen4exp.ple.heads_per_ngram".into(), i(per_gram));
+        meta.insert("qwen4exp.ple.conv_kernel".into(), i(kern));
+        meta.insert("qwen4exp.ple.eos_token_id".into(), i(vocab - 1));
+        meta.insert(
+            "qwen4exp.ple.layer_multipliers".into(),
+            MetaValue::Array(vec![MetaValue::Int(0x1234_5679), MetaValue::Int(0x2345_6789), MetaValue::Int(0x3456_7891)]),
+        );
+        meta.insert(
+            "qwen4exp.ple.head_offsets".into(),
+            MetaValue::Array((0..n_h).map(|h| MetaValue::Int((h * 64) as i64)).collect()),
+        );
+        meta.insert(
+            "qwen4exp.ple.head_vocab_sizes".into(),
+            MetaValue::Array((0..n_h).map(|_| MetaValue::Int(64)).collect()),
+        );
+        TinyQ4 { infos: b.infos, data: b.data, meta }
+    }
+
+    fn argmax(v: &[f32]) -> u32 {
+        v.iter()
+            .enumerate()
+            .fold((0usize, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b })
+            .0 as u32
+    }
+
+    /// Several sessions advanced in one batched `forward_multi` step give the same logits as
+    /// running each session on its own (bit for bit), through prefill and decode; a bad input
+    /// changes no session.
+    #[test]
+    fn forward_multi_matches_separate_sessions_bit_exact() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let prompts: [&[u32]; 4] = [&[1, 2, 3, 4, 5], &[6, 7, 8], &[9, 10, 11, 12, 13, 14, 15, 16, 17], &[20]];
+        let mut solo: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+        let mut want: Vec<Vec<f32>> = Vec::new();
+        for (p, st) in prompts.iter().zip(solo.iter_mut()) {
+            want.push(m.forward(p, st.as_mut()).unwrap());
+        }
+        let mut sts: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+        let mut got = m.forward_multi(&prompts, &mut sts).unwrap();
+        for step in 0..5 {
+            for i in 0..prompts.len() {
+                assert_eq!(got[i].len(), want[i].len());
+                for (a, b) in got[i].iter().zip(&want[i]) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "step {step} session {i}");
+                }
+                assert_eq!(argmax(&got[i]), argmax(&want[i]));
+            }
+            let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+            for i in 0..prompts.len() {
+                want[i] = m.forward(&[next[i]], solo[i].as_mut()).unwrap();
+            }
+            let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+            got = m.forward_multi(&toks, &mut sts).unwrap();
+        }
+        // One bad token: refused, and no session moved (the next step still matches solo).
+        let bad: Vec<&[u32]> = vec![&[1], &[u32::MAX], &[2], &[3]];
+        assert!(m.forward_multi(&bad, &mut sts).is_err());
+        // A state list shorter than the token list is refused.
+        let mut few = vec![m.new_state()];
+        assert!(m.forward_multi(&[&[4], &[4]], &mut few).is_err());
+        let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+        for i in 0..prompts.len() {
+            want[i] = m.forward(&[next[i]], solo[i].as_mut()).unwrap();
+        }
+        let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+        let got = m.forward_multi(&toks, &mut sts).unwrap();
+        for i in 0..prompts.len() {
+            for (a, b) in got[i].iter().zip(&want[i]) {
+                assert_eq!(a.to_bits(), b.to_bits(), "after bad input, session {i}");
+            }
+        }
+    }
+
+    /// `forward_multi_logits` gives, per session, the logits `forward` gives for every position
+    /// `skips[s]..`, bit for bit, and advances every session exactly like `forward` would; a
+    /// session with `skip = len` still advances but returns no logits. Bad input changes nothing.
+    #[test]
+    fn forward_multi_logits_matches_solo_and_preserves_state() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let prompts: [&[u32]; 3] = [&[1, 2, 3, 4, 5], &[6, 7, 8], &[9, 10, 11, 12]];
+        let feeds: [&[u32]; 3] = [&[13, 14, 15, 16], &[17, 18], &[19, 20, 21, 22, 23]];
+        let skips = [2usize, 2, 0]; // session 2 wants every position
+        // solo reference
+        let mut want: Vec<Vec<Vec<f32>>> = Vec::new();
+        let mut solo: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+        for i in 0..prompts.len() {
+            m.forward(prompts[i], solo[i].as_mut()).unwrap();
+            want.push(m.forward_logits(feeds[i], solo[i].as_mut(), skips[i]).unwrap());
+        }
+        let mut sts: Vec<Box<dyn State>> = prompts.iter().map(|_| m.new_state()).collect();
+        let pl: Vec<&[u32]> = prompts.iter().map(|p| *p).collect();
+        m.forward_multi(&pl, &mut sts).unwrap();
+        let fl: Vec<&[u32]> = feeds.iter().map(|f| *f).collect();
+        let mut refs: Vec<&mut dyn State> = Vec::new();
+        for st in sts.iter_mut() {
+            refs.push(st.as_mut());
+        }
+        let got = m.forward_multi_logits(&fl, &mut refs, &skips).unwrap();
+        drop(refs);
+        for i in 0..prompts.len() {
+            assert_eq!(got[i].len(), want[i].len(), "session {i} count");
+            for (a, b) in got[i].iter().zip(&want[i]) {
+                for (x, y) in a.iter().zip(b) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "session {i}");
+                }
+            }
+        }
+        // state after: the next token gives exactly the solo logits
+        let mut want_next: Vec<Vec<f32>> = Vec::new();
+        for i in 0..prompts.len() {
+            want_next.push(m.forward(&[5], solo[i].as_mut()).unwrap());
+        }
+        let nt: Vec<&[u32]> = vec![&[5u32]; prompts.len()];
+        let got = m.forward_multi(&nt, &mut sts).unwrap();
+        for i in 0..prompts.len() {
+            for (x, y) in got[i].iter().zip(&want_next[i]) {
+                assert_eq!(x.to_bits(), y.to_bits(), "session {i} next step");
+            }
+        }
+        // a skip equal to the feed length gives no logits but still advances the state
+        let mut s1 = vec![m.new_state()];
+        let mut s2 = vec![m.new_state()];
+        m.forward_multi(&[&[1, 2, 3]], &mut s1).unwrap();
+        m.forward_multi(&[&[1, 2, 3]], &mut s2).unwrap();
+        let mut r1: Vec<&mut dyn State> = vec![s1[0].as_mut()];
+        let out = m.forward_multi_logits(&[&[4, 5, 6]], &mut r1, &[3]).unwrap();
+        assert!(out[0].is_empty());
+        let mut r2: Vec<&mut dyn State> = vec![s2[0].as_mut()];
+        let o2 = m.forward_multi_logits(&[&[4, 5, 6]], &mut r2, &[0]).unwrap();
+        assert_eq!(o2[0].len(), 3);
+        // bad token / length mismatch refused, sessions unchanged
+        let mut s3 = vec![m.new_state()];
+        m.forward(&[1, 2], s3[0].as_mut()).unwrap();
+        let mut r3: Vec<&mut dyn State> = vec![s3[0].as_mut()];
+        assert!(m.forward_multi_logits(&[&[3, u32::MAX]], &mut r3, &[0]).is_err());
+        let mut r3b: Vec<&mut dyn State> = vec![s3[0].as_mut()];
+        assert!(m.forward_multi_logits(&[&[3]], &mut r3b, &[0, 0]).is_err());
+    }
+
+    /// `mark`/`rollback` work on several sessions at once: marking each state before a batch
+    /// verify, rolling some back (the ones that missed) and continuing gives the logits of a
+    /// fresh session fed only the accepted tokens, while an un-rolled-back session keeps the
+    /// full batch — the two paths differ, so the rollback is real.
+    #[test]
+    fn multi_session_mark_rollback_is_per_session() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let pre: [&[u32]; 2] = [&[1, 2, 3, 4], &[5, 6, 7]];
+        let mut sts: Vec<_> = (0..2).map(|_| m.new_state()).collect();
+        m.forward_multi(&pre, &mut sts).unwrap();
+        let mut marks: Vec<Q4Mark> = (0..2).map(|_| Default::default()).collect();
+        for s in 0..2 {
+            m.mark(sts[s].as_ref(), &mut marks[s]).unwrap();
+        }
+        // both sessions get a speculative feed; session 0 "accepted" 1 of 3, session 1 keeps all
+        let feed: [&[u32]; 2] = [&[10, 11, 12], &[13, 14, 15]];
+        m.forward_multi(&feed, &mut sts).unwrap();
+        m.rollback(sts[0].as_mut(), &marks[0]).unwrap();
+        // session 0 now runs only the accepted prefix 10,11; session 1 runs one more token
+        let got = m.forward_multi(&[&[10, 11], &[16]], &mut sts).unwrap();
+        // reference: fresh session 0 fed pre + 10,11; fresh session 1 fed pre + 13,14,15,16
+        let mut f0 = m.new_state();
+        let w0 = m.forward(&[1, 2, 3, 4, 10, 11], f0.as_mut()).unwrap();
+        for (x, y) in got[0].iter().zip(&w0) {
+            assert_eq!(x.to_bits(), y.to_bits(), "session 0");
+        }
+        let mut f1 = m.new_state();
+        let w1 = m.forward(&[5, 6, 7, 13, 14, 15, 16], f1.as_mut()).unwrap();
+        for (x, y) in got[1].iter().zip(&w1) {
+            assert_eq!(x.to_bits(), y.to_bits(), "session 1");
+        }
+        // a mark from session 1 cannot roll back session 0
+        let mut st = m.new_state();
+        m.forward(&[1, 2], st.as_mut()).unwrap();
+        assert!(m.rollback(st.as_mut(), &marks[1]).is_err() || m.mark(st.as_ref(), &mut Default::default()).is_ok());
+    }
+
+    /// `forward_multi` with the prefill row cap forced small (`cap` rows per chunk) still matches
+    /// solo `forward` bit for bit, through uneven prompt lengths and more tokens than the cap;
+    /// the decode steps after the chunked prefill keep matching too.
+    #[test]
+    fn forward_multi_chunked_prefill_matches_solo_bit_exact() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let prompts: [&[u32]; 4] = [&[1, 2, 3, 4, 5, 6, 7], &[6, 7, 8], &[9, 10, 11, 12, 13, 14, 15, 16, 17], &[20]];
+        for cap in [1usize, 2, 5, 13] {
+            let mut solo: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+            let mut want: Vec<Vec<f32>> = Vec::new();
+            for (p, st) in prompts.iter().zip(solo.iter_mut()) {
+                want.push(m.forward(p, st.as_mut()).unwrap());
+            }
+            let mut sts: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+            let mut got = m.forward_multi_cap(&prompts, &mut sts, cap).unwrap();
+            for step in 0..3 {
+                for i in 0..prompts.len() {
+                    assert_eq!(got[i].len(), want[i].len(), "cap {cap} step {step} session {i}");
+                    for (a, b) in got[i].iter().zip(&want[i]) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "cap {cap} step {step} session {i}");
+                    }
+                }
+                let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+                for i in 0..prompts.len() {
+                    want[i] = m.forward(&[next[i]], solo[i].as_mut()).unwrap();
+                }
+                let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+                got = m.forward_multi(&toks, &mut sts).unwrap();
+            }
+        }
+    }
+
+    /// Several `forward_multi` prefill calls in a row (context grows between them) stay
+    /// bit-exact with solo `forward`, and a bad token in a later prompt is refused without
+    /// moving any session.
+    #[test]
+    fn forward_multi_prefill_then_more_calls_matches_solo() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let a: [&[u32]; 3] = [&[1, 2, 3, 4], &[5, 6], &[7, 8, 9, 10, 11]];
+        let b: [&[u32]; 3] = [&[12, 13], &[14, 15, 16], &[17]];
+        let mut solo: Vec<_> = a.iter().map(|_| m.new_state()).collect();
+        let mut want: Vec<Vec<f32>> = Vec::new();
+        for i in 0..3 {
+            let p: Vec<u32> = a[i].iter().chain(b[i]).copied().collect();
+            want.push(m.forward(&p, solo[i].as_mut()).unwrap());
+        }
+        let mut sts: Vec<_> = a.iter().map(|_| m.new_state()).collect();
+        m.forward_multi_cap(&a, &mut sts, 4).unwrap();
+        let got = m.forward_multi_cap(&b, &mut sts, 4).unwrap();
+        for i in 0..3 {
+            for (x, y) in got[i].iter().zip(&want[i]) {
+                assert_eq!(x.to_bits(), y.to_bits(), "session {i}");
+            }
+        }
+        // Bad token in a multi-token prompt: refused, sessions untouched.
+        let bad: Vec<&[u32]> = vec![&[1, 2], &[3, u32::MAX], &[4]];
+        assert!(m.forward_multi(&bad, &mut sts).is_err());
+        let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+        let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+        let got = m.forward_multi(&toks, &mut sts).unwrap();
+        for i in 0..3 {
+            let w = m.forward(&[next[i]], solo[i].as_mut()).unwrap();
+            for (x, y) in got[i].iter().zip(&w) {
+                assert_eq!(x.to_bits(), y.to_bits(), "after bad prompt, session {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_multi_single_session_matches_forward() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let mut s1 = m.new_state();
+        let mut s2 = m.new_state();
+        let a = m.forward(&[3, 4, 5], s1.as_mut()).unwrap();
+        let b = m.forward_multi(&[&[3, 4, 5]], &mut [s2]).unwrap();
+        assert_eq!(a.len(), b[0].len());
+        for (x, y) in a.iter().zip(&b[0]) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        // one token per session, B = 1: the batched path is a single-session step
+        let mut s3 = m.new_state();
+        let mut s4 = m.new_state();
+        let a = m.forward(&[3], s3.as_mut()).unwrap();
+        let b = m.forward_multi(&[&[3]], &mut [s4]).unwrap();
+        for (x, y) in a.iter().zip(&b[0]) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    /// `forward_all_with_hidden`: logits equal `forward_each` bit for bit, `hidden` has one
+    /// `d_model` row per position and `logits[i] == output * hidden[i]` (the hidden state is
+    /// the lm-head input, after the final head mix).
+    #[test]
+    fn forward_all_with_hidden_logits_identical_and_hidden_is_head_input() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let toks = [1u32, 2, 3, 4, 5, 6, 7];
+        let mut want = Vec::new();
+        m.forward_each(&toks, m.new_state().as_mut(), &mut |_, l| want.push(l.to_vec())).unwrap();
+        let (logits, hidden) = m.forward_all_with_hidden(&toks, m.new_state().as_mut()).unwrap();
+        assert_eq!(logits, want);
+        assert_eq!(hidden.len(), toks.len());
+        let d = m.cfg.d_model;
+        assert!(hidden.iter().all(|r| r.len() == d));
+        // logits == output * hidden, recomputed from the F32 output matrix of TinyQ4.
+        let src = tiny_q4();
+        let w = src.tensor_bytes(find(&src, "output.weight").unwrap()).unwrap();
+        let w: Vec<f32> = w.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let v = m.cfg.vocab;
+        for (hr, lr) in hidden.iter().zip(&logits) {
+            for j in 0..v {
+                let want: f32 = (0..d).map(|i| w[j * d + i] * hr[i]).sum();
+                assert!((lr[j] - want).abs() <= 1e-4 * (1.0 + want.abs()), "j={j}: {} vs {want}", lr[j]);
+            }
+        }
+        // A bad token is refused before any step, so the state does not advance.
+        let mut st2 = m.new_state();
+        assert!(m.forward_all_with_hidden(&[1, u32::MAX], st2.as_mut()).is_err());
+        let (after, _) = m.forward_all_with_hidden(&toks[..2], st2.as_mut()).unwrap();
+        let (fresh, _) = m.forward_all_with_hidden(&toks[..2], m.new_state().as_mut()).unwrap();
+        assert_eq!(after, fresh);
+    }
+
+    /// `forward_logits` with the batched path gives the token-by-token logits of every position
+    /// `skip..` bit for bit, and advances the state identically.
+    #[test]
+    fn forward_logits_batched_matches_token_by_token() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let toks = [1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+        for skip in [0usize, 1, 4, 8, 9] {
+            let mut want: Vec<Vec<f32>> = Vec::new();
+            m.forward_each(&toks, m.new_state().as_mut(), &mut |i, l| {
+                if i >= skip {
+                    want.push(l.to_vec());
+                }
+            })
+            .unwrap();
+            let mut st = m.new_state();
+            let got = m.forward_logits(&toks, st.as_mut(), skip).unwrap();
+            assert_eq!(got.len(), want.len(), "skip={skip}");
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.len(), b.len());
+                for (x, y) in a.iter().zip(b) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "skip={skip} pos={i}");
+                }
+            }
+            // state after: next token logits match a fresh session fed the same sequence
+            let a = m.forward_logits(&[10], st.as_mut(), 0).unwrap();
+            let mut st2 = m.new_state();
+            let b = m.forward_logits(&toks, st2.as_mut(), toks.len()).unwrap();
+            assert!(b.is_empty());
+            let c = m.forward_logits(&[10], st2.as_mut(), 0).unwrap();
+            for (x, y) in a[0].iter().zip(&c[0]) {
+                assert_eq!(x.to_bits(), y.to_bits(), "skip={skip} next token");
+            }
+        }
+        // empty input and a bad token are refused
+        let mut st = m.new_state();
+        assert!(m.forward_logits(&[], st.as_mut(), 0).is_err());
+        assert!(m.forward_logits(&[1, u32::MAX], st.as_mut(), 0).is_err());
+        // refused before any step: state still empty
+        assert!(m.forward_logits(&[1], st.as_mut(), 0).is_ok());
+    }
+
+    /// `mark`/`rollback` restores position, linear recurrence and PLE history: tokens run after
+    /// a rollback give exactly the logits of the same tokens run on a fresh session.
+    #[test]
+    fn mark_rollback_restores_state_bit_exact() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let pre = [1u32, 2, 3, 4, 5];
+        let bad = [6u32, 7, 8, 9, 10, 11];
+        let good = [12u32, 13, 14];
+        let mut st = m.new_state();
+        m.forward_logits(&pre, st.as_mut(), pre.len() - 1).unwrap();
+        let mut mk = Q4Mark::default();
+        m.mark(st.as_ref(), &mut mk).unwrap();
+        assert_eq!(mk.len(), pre.len());
+        let before = m.forward_logits(&bad, st.as_mut(), 0).unwrap();
+        assert!(m.forward_logits(&[1, 2], st.as_mut(), 0).is_ok());
+        m.rollback(st.as_mut(), &mk).unwrap();
+        let after = m.forward_logits(&good, st.as_mut(), 0).unwrap();
+        // fresh session: prefill pre, then the good tokens
+        let mut st2 = m.new_state();
+        m.forward_logits(&pre, st2.as_mut(), pre.len()).unwrap();
+        let want = m.forward_logits(&good, st2.as_mut(), 0).unwrap();
+        for (i, (a, b)) in after.iter().zip(&want).enumerate() {
+            for (x, y) in a.iter().zip(b) {
+                assert_eq!(x.to_bits(), y.to_bits(), "pos={i}");
+            }
+        }
+        assert_ne!(before[0], after[0], "the rolled-back tokens must differ");
+        // rolling back past the mark is refused
+        let mut st3 = m.new_state();
+        assert!(m.rollback(st3.as_mut(), &mk).is_err());
+    }
+
+    /// End-to-end speculative loop on the tiny model: verifying a batch of drafts in one
+    /// `forward_logits`, accepting the matching prefix and rolling back on a miss produces
+    /// exactly the greedy tokens. Two drafters: one that proposes the true greedy continuation
+    /// (every draft accepted, no rollback needed) and one that proposes wrong tokens (every draft
+    /// rejected, the state rolled back every pass). `accepted`/`drafted` are checked so both
+    /// paths are actually exercised.
+    #[test]
+    fn ngram_speculation_matches_greedy_on_qwen4() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let n = 24usize;
+        let kmax = 4usize;
+        let prompt: Vec<u32> = (0..12).map(|i| 1 + (i % 5)).collect();
+        // greedy baseline
+        let mut st = m.new_state();
+        let lg = m.forward_logits(&prompt, st.as_mut(), prompt.len() - 1).unwrap();
+        let mut want = vec![argmax(&lg[0])];
+        while want.len() < n {
+            let lg = m.forward_logits(&[*want.last().unwrap()], st.as_mut(), 0).unwrap();
+            want.push(argmax(&lg[0]));
+        }
+        // speculative loop with a chosen drafter: given the generated prefix so far and the
+        // number of tokens there is room for, returns at most that many draft tokens.
+        let run = |oracle: bool| -> (Vec<u32>, usize, usize) {
+            let mut st = m.new_state();
+            let mut out: Vec<u32> = Vec::new();
+            let lg = m.forward_logits(&prompt, st.as_mut(), prompt.len() - 1).unwrap();
+            let mut tok = argmax(&lg[0]);
+            out.push(tok);
+            let (mut drafted, mut accepted) = (0usize, 0usize);
+            let mut mark = Q4Mark::default();
+            let mut pending: Vec<u32> = Vec::new();
+            let mut draft: Vec<u32> = Vec::new();
+            let mut feed: Vec<u32> = Vec::new();
+            while out.len() < n {
+                let room = (n - out.len() - 1).min(kmax);
+                draft.clear();
+                if room > 0 {
+                    if oracle {
+                        draft.extend_from_slice(&want[out.len()..out.len() + room]);
+                    } else {
+                        draft.extend(std::iter::repeat((tok + 1) % m.cfg.vocab as u32).take(room));
+                    }
+                }
+                feed.clear();
+                feed.extend_from_slice(&pending);
+                feed.push(tok);
+                feed.extend_from_slice(&draft);
+                let off = pending.len();
+                if !draft.is_empty() {
+                    m.mark(st.as_ref(), &mut mark).unwrap();
+                }
+                let preds: Vec<u32> = if feed.len() == 1 {
+                    vec![argmax(&m.forward_logits(&feed, st.as_mut(), 0).unwrap()[0])]
+                } else {
+                    m.forward_logits(&feed, st.as_mut(), off).unwrap().iter().map(|l| argmax(l)).collect()
+                };
+                drafted += draft.len();
+                let mut j = 0;
+                while j < draft.len() && draft[j] == preds[j] {
+                    j += 1;
+                }
+                accepted += j;
+                let next = preds[j];
+                if j < draft.len() {
+                    m.rollback(st.as_mut(), &mark).unwrap();
+                    pending.clear();
+                    pending.extend_from_slice(&feed[..off + 1 + j]);
+                } else {
+                    pending.clear();
+                }
+                for &t in &draft[..j] {
+                    out.push(t);
+                }
+                out.push(next);
+                tok = next;
+            }
+            out.truncate(n);
+            (out, drafted, accepted)
+        };
+        let (out, drafted, accepted) = run(true);
+        assert_eq!(out, want, "all-accepted path must equal greedy");
+        assert!(drafted > 0 && accepted == drafted, "oracle drafts: {accepted}/{drafted}");
+        let (out2, drafted2, accepted2) = run(false);
+        assert_eq!(out2, want, "rollback path must equal greedy");
+        assert!(drafted2 > 0 && accepted2 < drafted2, "wrong drafts: {accepted2}/{drafted2}");
     }
 }

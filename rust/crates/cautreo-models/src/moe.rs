@@ -349,6 +349,63 @@ fn mv_info(
     mv(be, t.dtype, rows, cols, bytes, x, y).map_err(|e| format!("`{}`: {e}", t.name))
 }
 
+/// Opt-in MoE sharing-dedup stats (`CAUTREO_MOE_STATS=1`): per call of `moe_ffn_batch`,
+/// how many experts were used by m = 1, 2, 3..4, 5..8, >8 tokens, plus the time (ns) spent
+/// in the per-expert parallel path, the pooled-matvec path, the big-mm path and shared.
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub const BINS: [&str; 5] = ["m1", "m2", "m34", "m58", "m9p"];
+    pub static EXPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub static TOKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static TOKENS: AtomicU64 = AtomicU64::new(0);
+    pub static T_PAR: AtomicU64 = AtomicU64::new(0);
+    pub static T_SMALL: AtomicU64 = AtomicU64::new(0);
+    pub static T_BIG: AtomicU64 = AtomicU64::new(0);
+    pub static T_SHARED: AtomicU64 = AtomicU64::new(0);
+    /// Thread-time (ns) spent inside the per-expert kernel call, by m-bin.
+    pub static TBIN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub fn bin(m: usize) -> usize {
+        match m {
+            0 | 1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            5..=8 => 3,
+            _ => 4,
+        }
+    }
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("CAUTREO_MOE_STATS").as_deref() == Ok("1"))
+    }
+    pub fn report() -> String {
+        let mut s = format!(
+            "calls={} tokens={}",
+            CALLS.load(Ordering::Relaxed),
+            TOKENS.load(Ordering::Relaxed)
+        );
+        for (i, b) in BINS.iter().enumerate() {
+            s += &format!(
+                " {b}={}/{}",
+                EXPS[i].load(Ordering::Relaxed),
+                TOKS[i].load(Ordering::Relaxed)
+            );
+        }
+        s += " tbin=";
+        for (i, b) in BINS.iter().enumerate() {
+            s += &format!("{}:{:.3} ", b, TBIN[i].load(Ordering::Relaxed) as f64 / 1e9);
+        }
+        s += &format!(
+            " t_par={:.3} t_small={:.3} t_big={:.3} t_shared={:.3}",
+            T_PAR.load(Ordering::Relaxed) as f64 / 1e9,
+            T_SMALL.load(Ordering::Relaxed) as f64 / 1e9,
+            T_BIG.load(Ordering::Relaxed) as f64 / 1e9,
+            T_SHARED.load(Ordering::Relaxed) as f64 / 1e9
+        );
+        s
+    }
+}
+
 /// MoE FFN for one token of one layer: `out = routed experts + shared expert` (overwritten).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_ffn(
@@ -404,13 +461,19 @@ pub fn moe_ffn(
     for i in 0..k {
         let (gt, up) = gu[2 * i * f..(2 * i + 2) * f].split_at_mut(f);
         be.silu_mul(gt, up);
+        crate::ffn_probe::hist_rows(layer_idx, 0, 1, f, gt);
         acts.extend_from_slice(gt);
     }
     if sd > 0 {
         let o = 2 * k * f;
         let (gt, up) = gu[o..o + 2 * sd].split_at_mut(sd);
         be.silu_mul(gt, up);
+        crate::ffn_probe::hist_rows(layer_idx, 1, 1, sd, gt);
         acts.extend_from_slice(gt);
+    }
+    crate::ffn_probe::nskip_rows(k, f, &mut acts[..k * f]);
+    if sd > 0 {
+        crate::ffn_probe::nskip_rows(1, sd, &mut acts[k * f..k * f + sd]);
     }
     // phase B: the k downs and the shared down, one dispatch
     let mut ys = vec![0f32; (k + 1) * d];
@@ -482,6 +545,19 @@ pub fn moe_ffn_batch(
             users[*e].push((t, i));
         }
     }
+    let st_on = stats::on();
+    if st_on {
+        use std::sync::atomic::Ordering::Relaxed;
+        stats::CALLS.fetch_add(1, Relaxed);
+        stats::TOKENS.fetch_add(n as u64, Relaxed);
+        for us in &users {
+            if !us.is_empty() {
+                let b = stats::bin(us.len());
+                stats::EXPS[b].fetch_add(1, Relaxed);
+                stats::TOKS[b].fetch_add(us.len() as u64, Relaxed);
+            }
+        }
+    }
     let tb = |s: &Stacked| src.tensor_bytes(&s.info).map_err(|er| format!("`{}`: {er}", s.info.name));
     let (gb, ub, db) = (tb(&layer.gate)?, tb(&layer.up)?, tb(&layer.down)?);
     let view = |s: &Stacked, all, e, r, c| WeightView::new(s.info.dtype, r, c, s.slice(all, e)).map_err(|er| er.to_string());
@@ -494,7 +570,13 @@ pub fn moe_ffn_batch(
     // experts (largest first) and runs the single-thread kernel; values equal the row-split
     // pooled matmul (both quantise each token once and use the same per-row dot).
     let kq = cautreo_kernels::kquant::is_kquant;
-    if be.kquant_mode() == Some(false)
+    // A/B switch (`CAUTREO_MOE_GROUP=0`): skip the per-expert grouping and run the
+    // ungrouped pooled-matvec path (one matvec per (token, expert) choice), for measuring
+    // what the expert grouping buys. Output is the same bits either way.
+    let group_on = std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0");
+    let _sp2e = crate::prof::span2(9);
+    if group_on
+        && be.kquant_mode() == Some(false)
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
@@ -514,6 +596,7 @@ pub fn moe_ffn_batch(
         let yp = Yp(ys.as_mut_ptr());
         let err = std::sync::Mutex::new(None::<String>);
         let th = be.threads().max(1).min(order.len()).max(1);
+        let tp = std::time::Instant::now();
         cautreo_kernels::parallel::run_chunks(th, &|_| {
             let (mut xs, mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             loop {
@@ -528,20 +611,27 @@ pub fn moe_ffn_batch(
                 g.resize(m * f, 0.0);
                 u.resize(m * f, 0.0);
                 dn.resize(m * d, 0.0);
+                let tk = if st_on { Some(std::time::Instant::now()) } else { None };
                 let r = (|| -> Result<(), String> {
                     let (vg, vu, vd) = (view(&layer.gate, gb, e, f, d)?, view(&layer.up, ub, e, f, d)?, view(&layer.down, db, e, d, f)?);
+                    // gate and up share the same activation rows: quantise them once and run both
+                    // through `matmul_q` (same bits as two `matmul` calls, which quantise each).
                     // SAFETY: g/u/dn hold m rows of f/f/d floats, owned by this worker.
                     unsafe {
-                        cautreo_kernels::kquant::matmul(&vg, &xs, m, g.as_mut_ptr(), f, false);
-                        cautreo_kernels::kquant::matmul(&vu, &xs, m, u.as_mut_ptr(), f, false);
+                        cautreo_kernels::kquant::matmul2_q(&vg, &vu, &xs, m, g.as_mut_ptr(), f, u.as_mut_ptr(), f);
                     }
                     for r in 0..m {
                         be.silu_mul(&mut g[r * f..(r + 1) * f], &u[r * f..(r + 1) * f]);
                     }
+                    crate::ffn_probe::hist_rows(layer_idx, 0, m, f, &g);
+                    crate::ffn_probe::nskip_rows(m, f, &mut g);
                     // SAFETY: as above.
                     unsafe { cautreo_kernels::kquant::matmul(&vd, &g, m, dn.as_mut_ptr(), d, false) };
                     Ok(())
                 })();
+                if let Some(tk) = tk {
+                    stats::TBIN[stats::bin(m)].fetch_add(tk.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Err(e) = r {
                     *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                     break;
@@ -553,22 +643,25 @@ pub fn moe_ffn_batch(
                 }
             }
         });
+        stats::T_PAR.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
     }
-    let done_par = be.kquant_mode() == Some(false)
+    let done_par = group_on
+        && be.kquant_mode() == Some(false)
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
         && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0");
-    let mv_max: usize = if done_par { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
+    let mv_max: usize = if done_par || !group_on { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
     let small: Vec<(usize, usize, usize)> = users
         .iter()
         .enumerate()
         .filter(|(_, us)| !us.is_empty() && us.len() <= mv_max)
         .flat_map(|(e, us)| us.iter().map(move |(t, i)| (e, *t, *i)))
         .collect();
+    let ts = std::time::Instant::now();
     if !small.is_empty() && !done_par {
         let ns = small.len();
         let mut gu = vec![0f32; ns * 2 * f];
@@ -584,8 +677,12 @@ pub fn moe_ffn_batch(
         unsafe { be.matvec_many(&jobs) };
         drop(jobs);
         for j in 0..ns {
-            let (a, b) = gu[2 * j * f..(2 * j + 2) * f].split_at_mut(f);
+            let (a, b) = gu[2 * j * f..2 * j * f + 2 * f].split_at_mut(f);
             be.silu_mul(a, b);
+        }
+        for j in 0..ns {
+            crate::ffn_probe::hist_rows(layer_idx, 0, 1, f, &gu[2 * j * f..(2 * j + 1) * f]);
+            crate::ffn_probe::nskip_rows(1, f, &mut gu[2 * j * f..(2 * j + 1) * f]);
         }
         let yp = ys.as_mut_ptr();
         let mut jobs = Vec::with_capacity(ns);
@@ -596,6 +693,8 @@ pub fn moe_ffn_batch(
         // SAFETY: as above.
         unsafe { be.matvec_many(&jobs) };
     }
+    stats::T_SMALL.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let tb_t = std::time::Instant::now();
     for (e, us) in users.iter().enumerate() {
         if done_par || us.is_empty() || us.len() <= mv_max {
             continue;
@@ -613,12 +712,17 @@ pub fn moe_ffn_batch(
         for r in 0..m {
             be.silu_mul(&mut g[r * f..(r + 1) * f], &u[r * f..(r + 1) * f]);
         }
+        crate::ffn_probe::hist_rows(layer_idx, 0, m, f, &g);
+        crate::ffn_probe::nskip_rows(m, f, &mut g);
         mm(&view(&layer.down, db, e, d, f)?, &g, m, &mut dn);
         for (r, (t, i)) in us.iter().enumerate() {
             ys[(t * k + i) * d..(t * k + i + 1) * d].copy_from_slice(&dn[r * d..(r + 1) * d]);
         }
     }
+    stats::T_BIG.fetch_add(tb_t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let ib = |t: &TensorInfo| src.tensor_bytes(t).map_err(|er| format!("`{}`: {er}", t.name));
+    let tsh = std::time::Instant::now();
+    let _sp2s = crate::prof::span2(11);
     let mut shy = Vec::new();
     let mut scale = vec![1f32; n];
     if let Some(sh) = &layer.shared {
@@ -636,9 +740,12 @@ pub fn moe_ffn_batch(
         for r in 0..n {
             be.silu_mul(&mut sg[r * sd..(r + 1) * sd], &su[r * sd..(r + 1) * sd]);
         }
+        crate::ffn_probe::hist_rows(layer_idx, 1, n, sd, &sg);
+        crate::ffn_probe::nskip_rows(n, sd, &mut sg);
         shy = vec![0f32; n * d];
         mm(&WeightView::new(sh.down.dtype, d, sd, ib(&sh.down)?).map_err(|e| e.to_string())?, &sg, n, &mut shy);
     }
+    stats::T_SHARED.fetch_add(tsh.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     for t in 0..n {
         let o = &mut out[t * d..(t + 1) * d];
         o.iter_mut().for_each(|v| *v = 0.0);

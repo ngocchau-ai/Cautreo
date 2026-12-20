@@ -292,6 +292,9 @@ pub(crate) mod fk {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { dot512_h(a, b) };
         }
+        if cautreo_kernels::fast::avail() {
+            return cautreo_kernels::fast::dot_h(a, b);
+        }
         let w: Vec<f32> = b.iter().map(|h| f16_to_f32(*h)).collect();
         dot_lanes(a, &w)
     }
@@ -304,6 +307,9 @@ pub(crate) mod fk {
         if y.len() % 16 == 0 && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { axpy512_h(y, w, x) };
+        }
+        if cautreo_kernels::fast::avail() {
+            return cautreo_kernels::fast::axpy_h(y, w, x);
         }
         y.iter_mut().zip(x).for_each(|(y, x)| *y = w.mul_add(f16_to_f32(*x), *y));
     }
@@ -376,6 +382,9 @@ pub(crate) mod fk {
 
     /// Portable version with the same 16-lane, 4-accumulator summation order as `dot512`.
     pub fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
+        if cautreo_kernels::fast::avail() {
+            return cautreo_kernels::fast::dot(a, b);
+        }
         let mut acc = [[0f32; 16]; 4];
         let mut i = 0;
         while i + 64 <= a.len() {

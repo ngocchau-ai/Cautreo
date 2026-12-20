@@ -6,10 +6,20 @@
 //! 16-value sums, so one unpacked row serves every token of a batch.
 use crate::kquant::{XTok, QK};
 use crate::iq_tables::{IQ1S_GRID_U, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use cautreo_tensor::iq::{IQ2XS_GRID, IQ3S_GRID, KVALUES_IQ4NL};
 use cautreo_tensor::{f16_to_f32, DType, WeightView};
 
 pub fn is_iq(d: DType) -> bool {
-    matches!(d, DType::Q2K | DType::IQ1S | DType::IQ2XXS)
+    matches!(
+        d,
+        DType::Q2K
+            | DType::IQ1S
+            | DType::IQ1M
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ3S
+            | DType::IQ4XS
+    )
 }
 
 #[inline(always)]
@@ -75,6 +85,137 @@ pub fn unpack(dt: DType, blk: &[u8], u: &mut Unp) {
                 u.b[2 * ib + 1] = -64.0 * db;
             }
         }
+        DType::IQ1M => {
+            // 32 grid-index bytes, 16 high-bit bytes, 8 scale bytes; the f16 scale lives in the
+            // top nibbles of the four scale u16 words. The grid shift `delta` (+-0.125) varies
+            // per 8 values while the affine map has 16-value groups, so the exact integer
+            // `8 * (grid + delta)` (in -9..=9) is used as the code with `a = dl / 8`.
+            let qs = &blk[0..32];
+            let qh = &blk[32..48];
+            let sc = &blk[48..56];
+            let w16 = |i: usize| u16::from_le_bytes([sc[2 * i], sc[2 * i + 1]]);
+            let s16 =
+                (w16(0) >> 12) | ((w16(1) >> 8) & 0x00f0) | ((w16(2) >> 4) & 0x0f00) | (w16(3) & 0xf000);
+            let d = f16_to_f32(s16);
+            for ib in 0..8 {
+                let w = w16(ib / 2);
+                let dl1 = d * (2 * ((w >> (6 * (ib % 2))) & 7) as i32 + 1) as f32;
+                let dl2 = d * (2 * ((w >> (6 * (ib % 2) + 3)) & 7) as i32 + 1) as f32;
+                let (q0, q1) = (qh[2 * ib], qh[2 * ib + 1]);
+                let q = &qs[4 * ib..4 * ib + 4];
+                let idx = [
+                    q[0] as usize | (((q0 as usize) << 8) & 0x700),
+                    q[1] as usize | (((q0 as usize) << 4) & 0x700),
+                    q[2] as usize | (((q1 as usize) << 8) & 0x700),
+                    q[3] as usize | (((q1 as usize) << 4) & 0x700),
+                ];
+                let sgn = [
+                    if q0 & 0x08 != 0 { -1i32 } else { 1 },
+                    if q0 & 0x80 != 0 { -1i32 } else { 1 },
+                    if q1 & 0x08 != 0 { -1i32 } else { 1 },
+                    if q1 & 0x80 != 0 { -1i32 } else { 1 },
+                ];
+                for l in 0..4 {
+                    let g = IQ1S_GRID_U[idx[l]].to_le_bytes();
+                    for j in 0..8 {
+                        // grid byte is 0..=2 (offset by +1 in the table): grid = b - 1
+                        let gv = g[j] as i32 - 1;
+                        u.c[32 * ib + 8 * l + j] = (8 * gv + sgn[l] + 9) as u8;
+                    }
+                }
+                let dl = [dl1, dl1, dl2, dl2];
+                u.a[2 * ib] = dl1 / 8.0;
+                u.a[2 * ib + 1] = dl2 / 8.0;
+                u.b[2 * ib] = -9.0 * dl1 / 8.0;
+                u.b[2 * ib + 1] = -9.0 * dl2 / 8.0;
+                let _ = dl;
+            }
+        }
+        DType::IQ2XS => {
+            // f16 d, 32 u16 (9-bit grid index + 7-bit sign code), 8 scale bytes: per 32 values
+            // one pair of scales, grid magnitudes as unsigned codes `64 + v`.
+            let d = h(blk);
+            let qs = &blk[2..66];
+            let sc = &blk[66..74];
+            for ib in 0..8 {
+                let db = [
+                    d * (0.5 + (sc[ib] & 0xf) as f32) * 0.25,
+                    d * (0.5 + (sc[ib] >> 4) as f32) * 0.25,
+                ];
+                for l in 0..4 {
+                    let o = 8 * ib + 2 * l;
+                    let q = u16::from_le_bytes([qs[o], qs[o + 1]]);
+                    let g = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                    let s = KSIGNS_IQ2XS[(q >> 9) as usize];
+                    for j in 0..8 {
+                        let v = g[j] as i32;
+                        let v = if s & (1 << j) != 0 { -v } else { v };
+                        u.c[32 * ib + 8 * l + j] = (64 + v) as u8;
+                    }
+                }
+                u.a[2 * ib] = db[0];
+                u.a[2 * ib + 1] = db[1];
+                u.b[2 * ib] = -64.0 * db[0];
+                u.b[2 * ib + 1] = -64.0 * db[1];
+            }
+        }
+        DType::IQ3S => {
+            // f16 d, 64 grid bytes, 8 high-bit bytes, 32 sign bytes, 4 scale bytes.
+            let d = h(blk);
+            let (qs, qh, signs, sc) = (&blk[2..66], &blk[66..74], &blk[74..106], &blk[106..110]);
+            for pair in 0..4 {
+                let db = [
+                    d * (1 + 2 * (sc[pair] & 0xf) as i32) as f32,
+                    d * (1 + 2 * (sc[pair] >> 4) as i32) as f32,
+                ];
+                for half in 0..2 {
+                    let qb = &qs[16 * pair + 8 * half..][..8];
+                    let sb = &signs[8 * pair + 4 * half..][..4];
+                    let hb = qh[2 * pair + half] as u32;
+                    let base = 64 * pair + 32 * half;
+                    for l in 0..4 {
+                        let g1 = (qb[2 * l] as u32 | ((hb << (8 - 2 * l)) & 256)) as usize;
+                        let g2 = (qb[2 * l + 1] as u32 | ((hb << (7 - 2 * l)) & 256)) as usize;
+                        let (v1, v2) = (IQ3S_GRID[g1], IQ3S_GRID[g2]);
+                        let s = sb[l];
+                        for j in 0..4 {
+                            let a = ((v1 >> (8 * j)) & 0xff) as i32;
+                            let b = ((v2 >> (8 * j)) & 0xff) as i32;
+                            let a = if s & (1 << j) != 0 { -a } else { a };
+                            let b = if s & (1 << (j + 4)) != 0 { -b } else { b };
+                            u.c[base + 8 * l + j] = (64 + a) as u8;
+                            u.c[base + 8 * l + j + 4] = (64 + b) as u8;
+                        }
+                    }
+                    u.a[4 * pair + 2 * half] = db[half];
+                    u.a[4 * pair + 2 * half + 1] = db[half];
+                    u.b[4 * pair + 2 * half] = -64.0 * db[half];
+                    u.b[4 * pair + 2 * half + 1] = -64.0 * db[half];
+                }
+            }
+        }
+        DType::IQ4XS => {
+            // f16 d, u16 high scale bits, 4 low scale bytes, 128 nibble bytes; the non-linear
+            // 16-entry table is encoded as unsigned code `kv + 128`.
+            let d = h(blk);
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+            let scales_l = &blk[4..8];
+            let qs = &blk[8..136];
+            for ib in 0..8 {
+                let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) as u32
+                    | (((scales_h >> (2 * ib)) & 3) as u32) << 4;
+                let dl = d * (ls as i32 - 32) as f32;
+                let q = &qs[16 * ib..16 * ib + 16];
+                for j in 0..16 {
+                    u.c[32 * ib + j] = (KVALUES_IQ4NL[(q[j] & 0xf) as usize] as i32 + 128) as u8;
+                    u.c[32 * ib + j + 16] = (KVALUES_IQ4NL[(q[j] >> 4) as usize] as i32 + 128) as u8;
+                }
+                u.a[2 * ib] = dl;
+                u.a[2 * ib + 1] = dl;
+                u.b[2 * ib] = -128.0 * dl;
+                u.b[2 * ib + 1] = -128.0 * dl;
+            }
+        }
         DType::Q2K => {
             let sc = &blk[0..16];
             let q = &blk[16..80];
@@ -128,6 +269,30 @@ pub fn dequant_row(dt: DType, row: &[u8], out: &mut [f32]) {
         }
         return;
     }
+    if dt == DType::Q1_0 {
+        // 128-value sign blocks: f16 d + 16 sign bytes (bit j&7 of byte j>>3; 1 = +d).
+        for (blk, o) in row.chunks_exact(18).zip(out.chunks_exact_mut(128)) {
+            let d = h(blk);
+            for j in 0..128 {
+                o[j] = if (blk[2 + (j >> 3)] >> (j & 7)) & 1 != 0 { d } else { -d };
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if dt == DType::IQ4NL {
+        // 32-value blocks of a non-linear table; `out` is block-aligned by every caller.
+        if crate::iq_avx2::avail() && out.len().is_multiple_of(32) && row.len() >= out.len() / 32 * 18 {
+            // SAFETY: AVX2 checked by `avail()`; `out.len()/32` blocks of 18 bytes are in `row`.
+            unsafe {
+                crate::iq_avx2::dequant_iq4nl(row.as_ptr(), out.as_mut_ptr(), out.len() / 32)
+            };
+            return;
+        }
+        // scalar reference from the tensor crate (same values)
+        cautreo_tensor::iq::dequant_row(dt, row, out);
+        return;
+    }
     let bb = dt.block_bytes();
     let mut u = Unp::default();
     for (blk, o) in row.chunks_exact(bb).zip(out.chunks_exact_mut(QK)) {
@@ -139,7 +304,7 @@ pub fn dequant_row(dt: DType, row: &[u8], out: &mut [f32]) {
 }
 
 #[inline]
-fn dot_ref(u: &Unp, xq: &[i8], bs16: &[i16], dx: f32) -> f32 {
+pub(crate) fn dot_ref(u: &Unp, xq: &[i8], bs16: &[i16], dx: f32) -> f32 {
     let mut f = 0f32;
     for g in 0..16 {
         let s: i32 = (0..16).map(|e| u.c[16 * g + e] as i32 * xq[16 * g + e] as i32).sum();
@@ -256,6 +421,82 @@ pub(crate) fn rows(w: &WeightView<'_>, xs: &[XTok<'_>], out: &mut dyn FnMut(usiz
                     out(t, r, v[0]);
                 }
             }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !simd
+            && crate::vnni::avail()
+            && (matches!(w.dtype, DType::IQ1S | DType::IQ1M | DType::IQ2XXS | DType::IQ2XS)
+                || (w.dtype == DType::IQ3S && crate::vnni::iq3s_fast()))
+        {
+            // AVX-VNNI path (vpdpbusd, 256-bit) on CPUs without AVX-512 VNNI: unpack a tile of
+            // 8 rows once per token batch, then dot every token against the shared blocks.
+            // Values are bit-identical to the scalar reference below (see `vnni`).
+            let toks: Vec<(*const i8, *const f32, *const i16)> =
+                xs.iter().map(|x| (x.q.as_ptr(), x.d.as_ptr(), x.bs16.as_ptr())).collect();
+            crate::iq_avx2::with_scratch(nb, |sc| {
+                let mut r = 0;
+                while r < w.rows {
+                    let k = (w.rows - r).min(crate::vnni::TILE_V);
+                    let p: [*const u8; crate::vnni::TILE_V] = std::array::from_fn(|i| {
+                        w.bytes[(r + i.min(k - 1)) * rb..].as_ptr()
+                    });
+                    // SAFETY: AVX-VNNI checked by `avail()`; every pointer has nb blocks of w.dtype.
+                    unsafe {
+                        crate::vnni::iq_tile_rows_pre::<{ crate::vnni::TILE_V }>(
+                            w.dtype,
+                            p,
+                            nb,
+                            &toks,
+                            &mut |t, i, v| {
+                                if i < k {
+                                    out(t, r + i, v);
+                                }
+                            },
+                            sc,
+                        )
+                    };
+                    r += k;
+                }
+            });
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !simd
+            && crate::iq_avx2::avail()
+            && (matches!(w.dtype, DType::IQ1S | DType::IQ1M | DType::IQ2XXS | DType::IQ2XS)
+                || (w.dtype == DType::IQ3S && crate::vnni::iq3s_fast()))
+        {
+            // AVX2 path on CPUs without AVX-512 VNNI: unpack a tile of 8 rows once per token
+            // batch, then dot every token against the shared unpacked blocks. Values are
+            // bit-identical to the scalar reference below (see `iq_avx2`).
+            let toks: Vec<(*const i8, *const f32, *const i16)> =
+                xs.iter().map(|x| (x.q.as_ptr(), x.d.as_ptr(), x.bs16.as_ptr())).collect();
+            crate::iq_avx2::with_scratch(nb, |sc| {
+                let mut r = 0;
+                while r < w.rows {
+                    let k = (w.rows - r).min(crate::iq_avx2::TILE);
+                    let p: [*const u8; crate::iq_avx2::TILE] = std::array::from_fn(|i| {
+                        w.bytes[(r + i.min(k - 1)) * rb..].as_ptr()
+                    });
+                    // SAFETY: AVX2 checked by `avail()`; every pointer has nb blocks of w.dtype.
+                    unsafe {
+                        crate::iq_avx2::tile_rows_pre::<{ crate::iq_avx2::TILE }>(
+                            w.dtype,
+                            p,
+                            nb,
+                            &toks,
+                            &mut |t, i, v| {
+                                if i < k {
+                                    out(t, r + i, v);
+                                }
+                            },
+                            sc,
+                        )
+                    };
+                    r += k;
+                }
+            });
             return;
         }
         for r in 0..w.rows {

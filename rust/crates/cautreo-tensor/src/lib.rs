@@ -1,6 +1,9 @@
 //! Shared data contracts: dtypes, quant block layouts, weight views.
 //! CONTRACT (WS0): changing anything public here needs review by the coordinator.
 
+/// GGUF IQ-quant reference decoders (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ3_S, IQ4_NL, IQ4_XS).
+pub mod iq;
+
 /// Storage type of a weight tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
@@ -32,8 +35,23 @@ pub enum DType {
     Q2K,
     /// GGUF IQ1_S: 256 weights, f16 d + 32 grid-index bytes + 8 u16 high bits/scales (50 bytes).
     IQ1S,
+    /// GGUF IQ1_M: 256 weights, 32 grid-index + 16 high-bit + 8 scale bytes, f16 d packed in
+    /// the scale nibbles (56 bytes).
+    IQ1M,
     /// GGUF IQ2_XXS: 256 weights, f16 d + 32 u16 (66 bytes).
     IQ2XXS,
+    /// GGUF IQ2_XS: 256 weights, f16 d + 32 u16 grid/sign words + 8 scale bytes (74 bytes).
+    IQ2XS,
+    /// GGUF IQ3_S: 256 weights, f16 d + 64 grid + 8 high + 32 sign + 4 scale bytes (110 bytes).
+    IQ3S,
+    /// GGUF IQ4_NL: 32 weights, f16 d + 16 nibble bytes (18 bytes), non-linear table.
+    IQ4NL,
+    /// GGUF IQ4_XS: 256 weights, f16 d + u16 high scales + 4 low scale bytes + 128 nibble
+    /// bytes (136 bytes).
+    IQ4XS,
+    /// GGUF Q1_0 (ggml type id 41): 128 weights, f16 d + 16 sign bytes (18 bytes).
+    /// Element j uses bit `j & 7` of byte `qs[j >> 3]` (LSB-first); 1 -> +d, 0 -> -d.
+    Q1_0,
 }
 
 impl DType {
@@ -44,8 +62,15 @@ impl DType {
             DType::Q8_0 => 32,
             DType::QG { group, .. } => group as usize,
             DType::Q4K | DType::Q5K | DType::Q6K => 256,
-            DType::Q4_0 | DType::Q5_0 => 32,
-            DType::Q2K | DType::IQ1S | DType::IQ2XXS => 256,
+            DType::Q4_0 | DType::Q5_0 | DType::IQ4NL => 32,
+            DType::Q1_0 => 128,
+            DType::Q2K
+            | DType::IQ1S
+            | DType::IQ1M
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ3S
+            | DType::IQ4XS => 256,
         }
     }
 
@@ -63,7 +88,13 @@ impl DType {
             DType::Q5_0 => 22,
             DType::Q2K => 84,
             DType::IQ1S => 50,
+            DType::IQ1M => 56,
             DType::IQ2XXS => 66,
+            DType::IQ2XS => 74,
+            DType::IQ3S => 110,
+            DType::IQ4NL => 18,
+            DType::IQ4XS => 136,
+            DType::Q1_0 => 18,
         }
     }
 

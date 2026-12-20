@@ -2,6 +2,33 @@
 // Copyright (c) 2023-2024 The ggml authors. Reformatted for Rust; IQ1_S entries offset by +1
 // per byte so each lane is an unsigned code in 0..=2.
 
+/// Bit-planes of the IQ1_S grid: `IQ1S_PLANES[idx] = lo | (hi << 8)`, where bit `j` of `lo` is
+/// `(byte j of IQ1S_GRID_U[idx]) != 0` and bit `j` of `hi` is `(byte j == 2)`. The grid is
+/// 3-valued, so `code = lo_bit + hi_bit`. 4 KB, computed at compile time from the same table
+/// so the two can never disagree.
+pub const IQ1S_PLANES: [u16; 2048] = {
+    let mut out = [0u16; 2048];
+    let mut i = 0;
+    while i < 2048 {
+        let mut lo = 0u16;
+        let mut hi = 0u16;
+        let mut j = 0;
+        while j < 8 {
+            let b = ((IQ1S_GRID_U[i] >> (8 * j)) & 0xff) as u16;
+            if b != 0 {
+                lo |= 1 << j;
+            }
+            if b == 2 {
+                hi |= 1 << j;
+            }
+            j += 1;
+        }
+        out[i] = lo | (hi << 8);
+        i += 1;
+    }
+    out
+};
+
 pub const IQ1S_GRID_U: [u64; 2048] = [
     0x0000000000000000, 0x0000000000000002, 0x0000000000000101, 0x0000000000000200,
     0x0000000000000202, 0x0000000000010001, 0x0000000000010101, 0x0000000000020000,

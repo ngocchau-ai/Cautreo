@@ -5,6 +5,18 @@ use cautreo_tensor::{f16_to_f32, DType, WeightView};
 
 pub mod kquant;
 pub mod iq;
+#[cfg(target_arch = "x86_64")]
+mod iq_avx2;
+/// Bit-exact AVX2 replicas of the per-row scalar loops (dot/axpy/exp/sigmoid/silu).
+pub mod fast;
+#[cfg(target_arch = "x86_64")]
+mod kquant_avx2;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod vnni;
+
+#[cfg(target_arch = "x86_64")]
+pub use vnni::{iq1s_bench_codes, iq1s_set_mode};
+
 mod iq_tables;
 #[cfg(target_arch = "x86_64")]
 pub mod amx;
@@ -291,7 +303,14 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
                 cautreo_tensor::kquant::dequant_q6k_block(blk, o);
             }
         }
-        DType::Q4_0 | DType::Q5_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS => crate::iq::dequant_row(dtype, row, out),
+        DType::Q4_0 | DType::Q5_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS | DType::IQ4NL | DType::Q1_0 => {
+            crate::iq::dequant_row(dtype, row, out)
+        }
+        // IQ types without a fused kernel: ggml's reference dequantiser (also drives `iq::unpack`
+        // for the fast int8 kernels)
+        DType::IQ1M | DType::IQ2XS | DType::IQ3S | DType::IQ4XS => {
+            cautreo_tensor::iq::dequant_row(dtype, row, out)
+        }
     }
 }
 

@@ -611,36 +611,49 @@ unsafe fn dot_i8_block_vnni(w: *const u8, xv: __m256i) -> __m256 {
     _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), ax, sy))
 }
 
-/// `tile_q8_0_i8` with VNNI. Same integer block sums, so results are bit-identical to it.
-#[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512vl")]
-#[allow(clippy::needless_range_loop)]
-pub(crate) unsafe fn tile_q8_0_i8_vnni<const R: usize>(
-    rows: [*const u8; R],
-    rb: usize,
-    xq: &[i8],
-    xd: &[f32],
-) -> [f32; R] {
-    let n = xq.len();
-    assert!(n.is_multiple_of(32) && xd.len() == n / 32 && rb >= n / 32 * 34, "bad Q8_0 row");
-    let mut acc = [_mm256_setzero_ps(); R];
-    // SAFETY: as in `tile_q8_0_i8`.
-    unsafe {
-        for b in 0..n / 32 {
-            let xv = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
-            let dx = _mm256_set1_ps(*xd.get_unchecked(b));
-            for r in 0..R {
-                let blk = rows[r].add(b * 34);
-                let d = _mm256_mul_ps(bcast_f16(blk), dx);
-                acc[r] = _mm256_fmadd_ps(d, dot_i8_block_vnni(blk.add(2), xv), acc[r]);
+/// 256-bit `vpdpbusd` (AVX-VNNI, VEX-encoded) or the AVX-512-VL form, chosen at compile time:
+/// both compute the same integer block sums (u8 x i8 -> i32 per 4 bytes), so the tiles that
+/// call it are bit-identical whichever one is available.
+macro_rules! vnni_body {
+    ($name:ident, $feat:literal, $dp:ident) => {
+        #[target_feature(enable = $feat)]
+        #[allow(clippy::needless_range_loop)]
+        pub(crate) unsafe fn $name<const R: usize>(
+            rows: [*const u8; R],
+            rb: usize,
+            xq: &[i8],
+            xd: &[f32],
+        ) -> [f32; R] {
+            let n = xq.len();
+            assert!(n.is_multiple_of(32) && xd.len() == n / 32 && rb >= n / 32 * 34, "bad Q8_0 row");
+            let mut acc = [_mm256_setzero_ps(); R];
+            // SAFETY: as in `tile_q8_0_i8`.
+            unsafe {
+                for b in 0..n / 32 {
+                    let xv = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
+                    let dx = _mm256_set1_ps(*xd.get_unchecked(b));
+                    for r in 0..R {
+                        let blk = rows[r].add(b * 34);
+                        let d = _mm256_mul_ps(bcast_f16(blk), dx);
+                        let wv = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+                        let ax = _mm256_sign_epi8(wv, wv);
+                        let sy = _mm256_sign_epi8(xv, wv);
+                        let v = $dp(_mm256_setzero_si256(), ax, sy);
+                        acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(v), acc[r]);
+                    }
+                }
             }
+            let mut out = [0f32; R];
+            for r in 0..R {
+                out[r] = hsum(acc[r]);
+            }
+            out
         }
-    }
-    let mut out = [0f32; R];
-    for r in 0..R {
-        out[r] = hsum(acc[r]);
-    }
-    out
+    };
 }
+
+vnni_body!(tile_q8_0_i8_vnni, "avx2,fma,f16c,avx512vnni,avx512vl", _mm256_dpbusd_epi32);
+vnni_body!(tile_q8_0_i8_vnni256, "avx2,fma,f16c,avxvnni", _mm256_dpbusd_avx_epi32);
 
 /// A1b switch: VNNI when the CPU has it (`CAUTREO_VNNI=0` disables).
 pub(crate) fn use_vnni() -> bool {
@@ -652,6 +665,18 @@ pub(crate) fn use_vnni() -> bool {
     })
 }
 
+/// AVX-VNNI (256-bit VEX `vpdpbusd`) when the CPU has it (`CAUTREO_AVXVNNI=0` disables).
+pub(crate) fn use_avxvnni() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CAUTREO_AVXVNNI").as_deref() != Ok("0")
+            && is_x86_feature_detected!("avxvnni")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+    })
+}
+
 /// Picks the VNNI or the maddubs tile.
 #[inline]
 unsafe fn tile_i8<const R: usize>(rows: [*const u8; R], rb: usize, xq: &[i8], xd: &[f32]) -> [f32; R] {
@@ -659,6 +684,8 @@ unsafe fn tile_i8<const R: usize>(rows: [*const u8; R], rb: usize, xq: &[i8], xd
     unsafe {
         if use_vnni() {
             tile_q8_0_i8_vnni::<R>(rows, rb, xq, xd)
+        } else if use_avxvnni() {
+            tile_q8_0_i8_vnni256::<R>(rows, rb, xq, xd)
         } else {
             tile_q8_0_i8::<R>(rows, rb, xq, xd)
         }

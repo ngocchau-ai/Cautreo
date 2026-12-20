@@ -79,6 +79,6 @@ pub mod testutil;
 
 pub use config::{config_from_source, RopeStyle, Scalars};
 pub use decoder::{DecoderModel, Mark, Snapshot};
-pub use qwen4::Qwen4Model;
+pub use qwen4::{Q4Mark, Qwen4Model};
 pub use prompt_cache::{PromptCache, Reply};
 pub use layers::{AttnKind, LayerPlan, LinearShape};

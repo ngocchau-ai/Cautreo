@@ -1,8 +1,8 @@
 //! `cautreo membw` (STREAM-like memory bandwidth) and `cautreo bench` (decode/prefill tok/s
 //! against the memory-bandwidth ceiling, plan/01 goal B). Pure std.
 use super::{cpu_features, cpu_name, git_commit, model_label, ram_gb, today, Opts};
-use cautreo_formats::ModelSource;
-use cautreo_models::{AttnKind, DecoderModel, LayerPlan, Model, ModelConfig};
+use cautreo_formats::{MetaValue, ModelSource};
+use cautreo_models::{AttnKind, DecoderModel, LayerPlan, Model, ModelConfig, Qwen4Model};
 use cautreo_runtime::{Sampler, SamplerConfig};
 use std::hint::black_box;
 use std::path::Path;
@@ -362,6 +362,185 @@ pub fn run_bench<S: ModelSource + Send + Sync>(
     })
 }
 
+// ---------------------------------------------------------------- qwen4 bench
+
+/// Attention plan of a `qwen4exp` model: `attention.recurrent_layers` marks the gated
+/// DeltaNet layers (linear attention); every other layer is full attention.
+pub fn q4_plan(src: &dyn ModelSource, n_layers: usize) -> Result<LayerPlan, String> {
+    let rec: Vec<i64> = match src.meta("qwen4exp.attention.recurrent_layers") {
+        Some(v) => match v.ints() {
+            Some(v) => v,
+            // Some converters write the flags as an array of bools.
+            None => match v {
+                MetaValue::Array(a) => a
+                    .iter()
+                    .map(|x| match x {
+                        MetaValue::Int(i) => Some(*i),
+                        MetaValue::Bool(b) => Some(*b as i64),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<i64>>>()
+                    .ok_or("`qwen4exp.attention.recurrent_layers` is not an integer array")?,
+                _ => return Err("`qwen4exp.attention.recurrent_layers` is not an integer array".into()),
+            },
+        },
+        None => vec![0; n_layers],
+    };
+    if rec.len() < n_layers {
+        return Err(format!(
+            "`attention.recurrent_layers` has {} entries, model has {n_layers} layers",
+            rec.len()
+        ));
+    }
+    let kinds: Vec<AttnKind> = (0..n_layers)
+        .map(|i| if rec[i] != 0 { AttnKind::Linear } else { AttnKind::Full })
+        .collect();
+    let linear = if kinds.contains(&AttnKind::Linear) {
+        let need = |k: &str| -> Result<usize, String> {
+            match src.meta(&format!("qwen4exp.{k}")) {
+                Some(MetaValue::Int(v)) if *v > 0 => Ok(*v as usize),
+                o => Err(format!("qwen4exp: metadata `{k}`: {o:?}")),
+            }
+        };
+        let n_v = need("ssm.time_step_rank")?;
+        let inner = need("ssm.inner_size")?;
+        Some(cautreo_models::LinearShape {
+            n_k_heads: need("ssm.group_count")?,
+            n_v_heads: n_v,
+            d_k: need("ssm.state_size")?,
+            d_v: inner / n_v,
+            conv_kernel: need("ssm.conv_kernel")?,
+            v_tiled: true,
+        })
+    } else {
+        None
+    };
+    Ok(LayerPlan { kinds, linear })
+}
+
+/// Bytes per token of a `qwen4exp` model (Qwen4Model).
+///
+/// `weights` = every tensor read per token: MoE expert stacks count `top_k / n_experts`, the
+/// tied-free `token_embd` counts one row, the PLE table (`per_layer_token_embd`) counts the
+/// `(ngram - 1) * heads_per_ngram` rows gathered per token, and tensors of the MTP block
+/// (`blk.<n_layers>.*`, not run by Qwen4Model) count 0.
+/// `kv` = full-attention layers `2 * n_kv_heads * head_dim * 2` bytes (u16 cache) per position,
+/// plus the recurrent state of each linear layer (`n_v * d_k * d_v` f32) read and written every
+/// token.
+pub fn q4_bytes_per_token(
+    src: &dyn ModelSource,
+    cfg: &ModelConfig,
+    plan: &LayerPlan,
+    ctx: usize,
+) -> BytesPerToken {
+    let meta_int = |k: &str| match src.meta(k) {
+        Some(MetaValue::Int(v)) => Some(*v),
+        _ => None,
+    };
+    let n_ple_rows = match (meta_int("qwen4exp.ple.ngram_size"), meta_int("qwen4exp.ple.heads_per_ngram")) {
+        (Some(a), Some(b)) if a > 1 && b > 0 => ((a - 1) * b) as usize,
+        _ => 0,
+    };
+    let ple_row = |t: &cautreo_formats::TensorInfo| -> u64 {
+        let rows = t.shape.first().copied().unwrap_or(1).max(1) as u64;
+        let row = if rows > 1 { t.len / rows } else { t.len };
+        row * n_ple_rows as u64
+    };
+    let mut weights = 0u64;
+    for t in src.tensors() {
+        // MTP block: blk.<n_layers> and above are loaded but never run.
+        let blk = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|v| v.parse::<usize>().ok());
+        if blk.is_some_and(|b| b >= cfg.n_layers) {
+            continue;
+        }
+        weights += if t.name == "token_embd.weight" {
+            t.len / cfg.vocab.max(1) as u64
+        } else if t.name == "per_layer_token_embd.weight" {
+            ple_row(t)
+        } else if let (true, Some(m)) = (t.name.contains("_exps."), &cfg.moe) {
+            t.len * m.top_k as u64 / m.n_experts.max(1) as u64
+        } else {
+            t.len
+        };
+    }
+    let kv_per_pos = 2 * (cfg.n_kv_heads * cfg.head_dim * 2) as u64;
+    let mut kv = 0u64;
+    for k in &plan.kinds {
+        kv += match k {
+            AttnKind::Full => ctx as u64 * kv_per_pos,
+            AttnKind::Sliding(w) => ctx.min(*w) as u64 * kv_per_pos,
+            AttnKind::Linear => plan
+                .linear
+                .as_ref()
+                .map_or(0, |sh| (sh.n_v_heads * sh.d_k * sh.d_v * 4 * 2) as u64),
+        };
+    }
+    BytesPerToken { weights, kv }
+}
+
+/// Warm-up, then one timed prefill of `prompt_len` tokens and `n` greedy decode steps on a
+/// `qwen4exp` model (`Qwen4Model` + `Model::forward`, the same path `run` / `CAUTREO_TIMING`
+/// uses; `forward_each` is its token-by-token core and `forward` batches prefill chunks).
+pub fn run_bench_q4<S: ModelSource + Send + Sync>(
+    model: &Qwen4Model<S>,
+    prompt_len: usize,
+    n: usize,
+) -> Result<Measured, String> {
+    let cfg = model.config();
+    if prompt_len == 0 || n == 0 {
+        return Err("bench: --prompt-len and -n must be >= 1".into());
+    }
+    if prompt_len + n > cfg.max_ctx {
+        return Err(format!(
+            "bench: prompt-len + n = {} exceeds the model context {}",
+            prompt_len + n,
+            cfg.max_ctx
+        ));
+    }
+    let prompt: Vec<u32> = (0..prompt_len)
+        .map(|i| ((i * 7 + 3) % cfg.vocab.max(1)) as u32)
+        .collect();
+    // Greedy decode of `steps` tokens from `logits`; returns (seconds, last logits).
+    let decode = |state: &mut dyn cautreo_models::State, mut logits: Vec<f32>, steps: usize| -> Result<(f64, Vec<f32>), String> {
+        let mut sampler = Sampler::new(SamplerConfig::greedy());
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            let tok = sampler.sample(&logits)?;
+            logits = model.forward(&[tok], state)?;
+        }
+        black_box(&logits);
+        Ok((t0.elapsed().as_secs_f64(), logits))
+    };
+    // Warm-up (page cache, thread start-up, caches) on a throwaway state.
+    let mut warm = model.new_state();
+    let wl = model.forward(&prompt, warm.as_mut())?;
+    drop(decode(warm.as_mut(), wl, n.min(4))?);
+    drop(warm);
+
+    let mut state = model.new_state();
+    let t0 = Instant::now();
+    let logits = black_box(model.forward(&prompt, state.as_mut())?);
+    let prefill_s = t0.elapsed().as_secs_f64();
+    let (decode_s, _) = decode(state.as_mut(), logits, n)?;
+
+    let ctx = prompt_len + n.div_ceil(2);
+    let src = model.source();
+    let plan = q4_plan(src, cfg.n_layers)?;
+    Ok(Measured {
+        decode_tok_s: n as f64 / decode_s.max(1e-9),
+        prefill_tok_s: prompt_len as f64 / prefill_s.max(1e-9),
+        bytes: q4_bytes_per_token(src, cfg, &plan, ctx),
+        ctx,
+        n_decode: n,
+        prompt_len,
+        peak_rss_gb: peak_rss_gb(),
+    })
+}
+
 pub struct ReportCtx<'a> {
     pub name: &'a str,
     pub model_id: &'a str,
@@ -382,21 +561,28 @@ pub fn report_json(m: &Measured, c: &ReportCtx<'_>) -> serde_json::Value {
     } else {
         0.0
     };
-    let mut metrics = serde_json::json!({
-        "tok_s": m.decode_tok_s,
-        "prefill_tok_s": m.prefill_tok_s,
-        "ceiling_tok_s": ceiling,
-        "mem_bw_gb_s": c.mem_bw_gb_s,
-        "ratio_to_ceiling": ratio,
-        "bytes_per_token": m.bytes.total(),
-        "weight_bytes_per_token": m.bytes.weights,
-        "kv_bytes_per_token": m.bytes.kv,
-        "ctx_len": m.ctx,
-        "prompt_len": m.prompt_len,
-        "decode_tokens": m.n_decode,
-    });
-    if let (Some(rss), Some(map)) = (m.peak_rss_gb, metrics.as_object_mut()) {
-        map.insert("peak_rss_gb".into(), rss.into());
+    // `bytes_per_token` can exceed 2^53 on models with a huge embedding table (qwen4exp PLE);
+    // serialize those as JSON numbers from their decimal text so the schema's "number" holds.
+    let mut metrics = serde_json::Map::new();
+    let mut num = |k: &str, v: f64| {
+        metrics.insert(
+            k.into(),
+            serde_json::from_str(&format!("{v}")).unwrap_or(serde_json::Value::Null),
+        );
+    };
+    num("tok_s", m.decode_tok_s);
+    num("prefill_tok_s", m.prefill_tok_s);
+    num("ceiling_tok_s", ceiling);
+    num("mem_bw_gb_s", c.mem_bw_gb_s);
+    num("ratio_to_ceiling", ratio);
+    num("bytes_per_token", m.bytes.total() as f64);
+    num("weight_bytes_per_token", m.bytes.weights as f64);
+    num("kv_bytes_per_token", m.bytes.kv as f64);
+    num("ctx_len", m.ctx as f64);
+    num("prompt_len", m.prompt_len as f64);
+    num("decode_tokens", m.n_decode as f64);
+    if let Some(rss) = m.peak_rss_gb {
+        num("peak_rss_gb", rss);
     }
     serde_json::json!({
         "schema": 1,
@@ -473,6 +659,47 @@ fn finish<S: ModelSource + Send + Sync>(
     Ok(())
 }
 
+fn finish_q4(
+    model: &Qwen4Model<super::source::AnySource>,
+    label: &str,
+    o: &Opts,
+    argv: &[String],
+) -> Result<(), String> {
+    let kind = o.runner_kind.as_deref().unwrap_or("local-dev");
+    if !["cloud", "workstation", "local-dev"].contains(&kind) {
+        return Err(format!(
+            "--runner-kind `{kind}`: want cloud|workstation|local-dev"
+        ));
+    }
+    let m = run_bench_q4(model, o.prompt_len.unwrap_or(32), o.n.unwrap_or(128))?;
+    let bw = match o.mem_bw {
+        Some(b) => b,
+        None => measure_read(o.mb.unwrap_or(512) * 1024 * 1024 / 8, o.threads, 5),
+    };
+    let src = model.source();
+    let (bpw, dtype) = weight_stats(src);
+    let report = report_json(
+        &m,
+        &ReportCtx {
+            name: &format!("bench_{label}"),
+            model_id: label,
+            weights_sha256: src.weights_sha256(),
+            dtype: &dtype,
+            true_bpw: bpw,
+            threads: o.threads,
+            runner_kind: kind,
+            mem_bw_gb_s: bw,
+            command: format!("cautreo {}", argv.join(" ")),
+        },
+    );
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{text}");
+    if let Some(out) = &o.out {
+        std::fs::write(out, format!("{text}\n")).map_err(|e| format!("{out}: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn cmd_bench(o: &Opts, argv: &[String]) -> Result<(), String> {
     use cautreo_models::testutil::{SynthModel, SynthSpec};
     let path = o.positional.first().ok_or("bench: missing model path")?;
@@ -483,8 +710,18 @@ pub fn cmd_bench(o: &Opts, argv: &[String]) -> Result<(), String> {
         )?;
         return finish(&model, &format!("synth-{arch}"), o, argv);
     }
-    let model = super::load_model(Path::new(path), o.threads)?;
-    finish(&model, &model_label(Path::new(path)), o, argv)
+    let p = Path::new(path);
+    let src = super::source::open_source(p)?;
+    let is_q4 = matches!(
+        src.meta("general.architecture"),
+        Some(MetaValue::Str(a)) if a == "qwen4exp"
+    );
+    if is_q4 {
+        let model = Qwen4Model::load_with_backend(src, super::backend(o.threads))?;
+        return finish_q4(&model, &model_label(p), o, argv);
+    }
+    let model = DecoderModel::load_with_backend(src, super::backend(o.threads))?;
+    finish(&model, &model_label(p), o, argv)
 }
 
 #[cfg(test)]
@@ -604,5 +841,113 @@ mod tests {
         let model = DecoderModel::load(SynthModel::build(&SynthSpec::tiny("llama"))).unwrap();
         assert!(run_bench(&model, 60, 10).is_err());
         assert!(run_bench(&model, 0, 10).is_err());
+    }
+
+    /// Minimal `qwen4exp` source: 4 layers (3 linear + 1 full), MTP block 4 (never run),
+    /// 256 experts with top_k 8, a tied-free embedding, a PLE table of 100 rows x 8 bytes.
+    struct FakeQ4;
+
+    const FAKE_Q4_META: [(&str, i64); 8] = [
+        ("qwen4exp.ple.ngram_size", 3),
+        ("qwen4exp.ple.heads_per_ngram", 2),
+        ("qwen4exp.ssm.time_step_rank", 2),
+        ("qwen4exp.ssm.inner_size", 16),
+        ("qwen4exp.ssm.group_count", 2),
+        ("qwen4exp.ssm.state_size", 4),
+        ("qwen4exp.ssm.conv_kernel", 4),
+        ("qwen4exp.ple.layers", 1),
+    ];
+
+    impl ModelSource for FakeQ4 {
+        fn tensors(&self) -> &[cautreo_formats::TensorInfo] {
+            use cautreo_tensor::DType;
+            static T: std::sync::OnceLock<Vec<cautreo_formats::TensorInfo>> = std::sync::OnceLock::new();
+            T.get_or_init(|| {
+                let t = |name: &str, shape: Vec<usize>, len: u64| cautreo_formats::TensorInfo {
+                    name: name.into(),
+                    dtype: DType::F32,
+                    shape,
+                    offset: 0,
+                    len,
+                };
+                vec![
+                    t("token_embd.weight", vec![100, 8], 100 * 8 * 4),
+                    t("output.weight", vec![100, 8], 100 * 8 * 4),
+                    t("blk.0.ffn_gate_exps.weight", vec![8, 16, 16], 8 * 16 * 16 * 4),
+                    t("blk.0.ffn_gate_shexp.weight", vec![16, 8], 16 * 8 * 4),
+                    t("blk.1.attn_q.weight", vec![32, 8], 32 * 8 * 4),
+                    t("blk.4.ffn_gate_exps.weight", vec![8, 16, 16], 8 * 16 * 16 * 4),
+                    t("per_layer_token_embd.weight", vec![100, 8], 100 * 8 * 4),
+                ]
+            })
+        }
+        fn meta(&self, key: &str) -> Option<&cautreo_formats::MetaValue> {
+            static M: std::sync::OnceLock<Vec<(String, cautreo_formats::MetaValue)>> = std::sync::OnceLock::new();
+            M.get_or_init(|| {
+                let mut v: Vec<(String, cautreo_formats::MetaValue)> = FAKE_Q4_META
+                    .iter()
+                    .map(|(k, x)| (k.to_string(), cautreo_formats::MetaValue::Int(*x)))
+                    .collect();
+                v.push((
+                    "qwen4exp.attention.recurrent_layers".into(),
+                    cautreo_formats::MetaValue::Array(vec![
+                        cautreo_formats::MetaValue::Bool(true),
+                        cautreo_formats::MetaValue::Bool(true),
+                        cautreo_formats::MetaValue::Bool(true),
+                        cautreo_formats::MetaValue::Bool(false),
+                    ]),
+                ));
+                v
+            })
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+        }
+        fn tensor_bytes(&self, _info: &cautreo_formats::TensorInfo) -> std::io::Result<&[u8]> {
+            Err(std::io::Error::other("fake"))
+        }
+        fn weights_sha256(&self) -> &str {
+            "fake"
+        }
+    }
+
+    #[test]
+    fn qwen4_plan_and_bytes_match_hand_computation() {
+        let cfg = ModelConfig {
+            arch: cautreo_models::Arch::Other("qwen4exp".into()),
+            n_layers: 4,
+            d_model: 8,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 4,
+            ffn_dim: 16,
+            vocab: 100,
+            max_ctx: 2048,
+            rope_theta: 1e4,
+            norm_eps: 1e-6,
+            tie_embeddings: false,
+            qk_norm: true,
+            moe: Some(cautreo_models::MoeConfig {
+                n_experts: 8,
+                top_k: 2,
+                expert_ffn_dim: 16,
+                n_shared_experts: 0,
+                norm_topk_prob: true,
+            }),
+        };
+        let plan = q4_plan(&FakeQ4, cfg.n_layers).unwrap();
+        assert_eq!(
+            plan.kinds,
+            vec![AttnKind::Linear, AttnKind::Linear, AttnKind::Linear, AttnKind::Full]
+        );
+        let b = q4_bytes_per_token(&FakeQ4, &cfg, &plan, 10);
+        // per token: token_embd one row 8*4 + output 100*8*4 + gate_exps 2/8 of 8*16*16*4
+        //            + shexp 16*8*4 + attn_q 32*8*4 + PLE (ngram-1)*heads rows = 4 rows of 8*4.
+        // blk.4 (MTP) counts 0.
+        let want = 8 * 4 + 100 * 8 * 4 + (8 * 16 * 16 * 4) * 2 / 8 + 16 * 8 * 4 + 32 * 8 * 4 + 4 * 8 * 4;
+        assert_eq!(b.weights, want as u64);
+        // kv: 1 full layer * 2 (K,V) * 1 kv head * 4 dim * 2 bytes (u16) * 10 positions
+        //     + 3 linear layers * (2 v heads * 4 d_k * 8 d_v * 4 bytes * 2 r/w).
+        assert_eq!(b.kv, 2 * 1 * 4 * 2 * 10 + 3 * (2 * 4 * 8 * 4 * 2) as u64);
     }
 }

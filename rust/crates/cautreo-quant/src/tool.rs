@@ -444,6 +444,12 @@ fn dtype_name(d: DType) -> String {
         DType::Q2K => "Q2_K".into(),
         DType::IQ1S => "IQ1_S".into(),
         DType::IQ2XXS => "IQ2_XXS".into(),
+        DType::IQ1M => "IQ1_M".into(),
+        DType::IQ2XS => "IQ2_XS".into(),
+        DType::IQ3S => "IQ3_S".into(),
+        DType::IQ4NL => "IQ4_NL".into(),
+        DType::IQ4XS => "IQ4_XS".into(),
+        DType::Q1_0 => "Q1_0".into(),
     }
 }
 
