@@ -78,7 +78,7 @@ unsafe fn iq2_unpack_block(
     dt: DType,
     rows: [*const u8; TILE],
     off: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     k: usize,
 ) -> bool {
     // SAFETY: caller guarantees the block's bytes at every row + off; sc has nb*16*TILE slots.
@@ -126,10 +126,10 @@ unsafe fn iq2_unpack_block(
                     let b = _mm256_mul_ps(m64, db);
                     for g in [2 * ib, 2 * ib + 1] {
                         let o = (k * 16 + g) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, db);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, b);
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), db);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), b);
                     }
                 }
             }
@@ -148,10 +148,10 @@ unsafe fn iq2_unpack_block(
                     let db = _mm256_mul_ps(_mm256_mul_ps(dv, _mm256_add_ps(half, p1)), quarter);
                     for (j, v) in [da, db].into_iter().enumerate() {
                         let o = (k * 16 + 2 * ib + j) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, v);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, _mm256_mul_ps(m64, v));
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), v);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), _mm256_mul_ps(m64, v));
                     }
                 }
             }
@@ -175,10 +175,10 @@ unsafe fn iq2_unpack_block(
                     for (half, v) in [da, db].into_iter().enumerate() {
                         for j in 0..2 {
                             let o = (k * 16 + 4 * pair + 2 * half + j) * TILE;
-                            let p = sc.ah.as_ptr().add(o) as *mut f32;
-                            store_split(p, sc.al.as_ptr().add(o) as *mut f32, v);
-                            let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                            store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, _mm256_mul_ps(m64, v));
+                            let p = sc.ah.as_mut_ptr().add(o);
+                            store_split(p, sc.al.as_mut_ptr().add(o), v);
+                            let pb = sc.bh.as_mut_ptr().add(o);
+                            store_split(pb, sc.bl.as_mut_ptr().add(o), _mm256_mul_ps(m64, v));
                         }
                     }
                 }
@@ -205,10 +205,10 @@ unsafe fn iq2_unpack_block(
                         let av = _mm256_mul_ps(dl, eighth);
                         let bv = _mm256_mul_ps(_mm256_mul_ps(m9, dl), eighth);
                         let o = (k * 16 + 2 * ib + j) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, av);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, bv);
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), av);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), bv);
                     }
                 }
             }
@@ -230,7 +230,7 @@ unsafe fn iq2_dot_tile_1(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -312,7 +312,7 @@ fn _unused_iq2() {}
 unsafe fn iq1s_unpack_block(
     rows: [*const u8; TILE],
     off: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     k: usize,
 ) -> bool {
     let hmask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -369,10 +369,10 @@ unsafe fn iq1s_unpack_block(
             let bv = tb[ib];
             let ah = _mm256_and_ps(av, hmask);
             let bh = _mm256_and_ps(bv, hmask);
-            _mm256_storeu_ps(sc.ah.as_ptr().add(o) as *mut f32, ah);
-            _mm256_storeu_ps(sc.al.as_ptr().add(o) as *mut f32, _mm256_sub_ps(av, ah));
-            _mm256_storeu_ps(sc.bh.as_ptr().add(o) as *mut f32, bh);
-            _mm256_storeu_ps(sc.bl.as_ptr().add(o) as *mut f32, _mm256_sub_ps(bv, bh));
+            _mm256_storeu_ps(sc.ah.as_mut_ptr().add(o), ah);
+            _mm256_storeu_ps(sc.al.as_mut_ptr().add(o), _mm256_sub_ps(av, ah));
+            _mm256_storeu_ps(sc.bh.as_mut_ptr().add(o), bh);
+            _mm256_storeu_ps(sc.bl.as_mut_ptr().add(o), _mm256_sub_ps(bv, bh));
         }
         true
     }
@@ -596,7 +596,7 @@ unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) 
 unsafe fn iq1s_dot_tile_1(
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -718,7 +718,7 @@ unsafe fn iq_dot_tile_g<const G: usize>(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     qs: [*const i8; G],
     ds: [*const f32; G],
     bss: [*const i16; G],
@@ -796,7 +796,7 @@ unsafe fn iq_dot_tile_1(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -887,7 +887,7 @@ unsafe fn iq_dot_tile_1_fast(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
