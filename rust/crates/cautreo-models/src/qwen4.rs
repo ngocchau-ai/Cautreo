@@ -1626,7 +1626,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             // SAFETY: the raw pointers are only used inside `par_sessions` closures, where a
             // session is touched by the one chunk that owns it (rows of different sessions are
             // disjoint). `step_multi` uses the same pattern.
-            let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
             for (li, l) in self.layers.iter().enumerate() {
                 if let Some(p) = &self.ple {
                     if p.layer == li {
@@ -1641,6 +1640,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                     }
                 }
+                // Taken after any `&mut caches` reborrow above, so no stale raw pointer is used.
+                let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
                 {
                     let _sp = crate::prof::span(9);
                     self.hc_mix_b(&l.attn_mix, n, &res, &mut h, &mut inj)?;
