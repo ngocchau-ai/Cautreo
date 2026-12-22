@@ -1358,10 +1358,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get(&key).ok_or("state does not belong to this model")?;
-        into.len = c.len;
-        crate::layers::copy_states_par(&mut into.lin, &c.lin);
-        into.ple_hist.clear();
-        into.ple_hist.extend_from_slice(&c.ple_hist);
+        Self::mark_cache(c, into);
         Ok(())
     }
 
@@ -1370,6 +1367,17 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get_mut(&key).ok_or("state does not belong to this model")?;
+        Self::rollback_cache(c, mk)
+    }
+
+    fn mark_cache(c: &Q4Cache, into: &mut Q4Mark) {
+        into.len = c.len;
+        crate::layers::copy_states_par(&mut into.lin, &c.lin);
+        into.ple_hist.clear();
+        into.ple_hist.extend_from_slice(&c.ple_hist);
+    }
+
+    fn rollback_cache(c: &mut Q4Cache, mk: &Q4Mark) -> Result<(), String> {
         if mk.len > c.len || mk.lin.len() != c.lin.len() {
             return Err("rollback: mark is not from this session's past".into());
         }
@@ -1392,6 +1400,48 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         c.len = mk.len;
         crate::layers::copy_states_par(&mut c.lin, &mk.lin);
         Ok(())
+    }
+
+    /// Batched step guard: with `CAUTREO_Q4_SAFE_STEP` != "0" (default on) every session is
+    /// marked before a batched call and rolled back if the call fails, so one failure never
+    /// wipes the other sessions' history. "0" skips the marks (one DeltaNet state copy per
+    /// session per call) and clears every session on failure instead.
+    fn safe_step() -> bool {
+        static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *S.get_or_init(|| std::env::var("CAUTREO_Q4_SAFE_STEP").as_deref() != Ok("0"))
+    }
+
+    /// Runs one batched call over `refs`; on failure every session goes back to where it was
+    /// (or, with the guard off, is cleared) and the error says which.
+    fn guarded<R>(
+        &self,
+        refs: &mut [&mut Q4Cache],
+        f: impl FnOnce(&mut [&mut Q4Cache]) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let marks: Option<Vec<Q4Mark>> = Self::safe_step().then(|| {
+            refs.iter()
+                .map(|c| {
+                    let mut mk = Q4Mark::default();
+                    Self::mark_cache(c, &mut mk);
+                    mk
+                })
+                .collect()
+        });
+        match f(refs) {
+            Ok(r) => Ok(r),
+            Err(e) => match marks {
+                Some(ms) => {
+                    for (c, mk) in refs.iter_mut().zip(&ms) {
+                        Self::rollback_cache(c, mk)?;
+                    }
+                    Err(format!("{e} (all {} sessions rolled back to before this call)", refs.len()))
+                }
+                None => {
+                    refs.iter_mut().for_each(|c| self.reset_cache(c));
+                    Err(format!("{e} (all {} sessions in the batch were cleared)", refs.len()))
+                }
+            },
+        }
     }
 
     /// Logits and final hidden state of every input position (`tokens.len()` vectors of `vocab`
@@ -1899,6 +1949,10 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         // the backend's own threads. Both give identical bits (th only splits independent heads).
         let inner_th = if sess_par_off() { self.be.threads() } else { 1 };
         for (li, l) in self.layers.iter().enumerate() {
+            #[cfg(test)]
+            if tests::FAIL_AT_LAYER.with(|f| f.get()) == Some(li) {
+                return Err(format!("test: injected failure at layer {li}"));
+            }
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
@@ -2101,11 +2155,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         });
         let res = checked.and_then(|_| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips);
-            if r.is_err() {
-                refs.into_iter().for_each(|c| self.reset_cache(c));
-            }
-            r
+            self.guarded(&mut refs, |r| self.step_prefill_multi_logits(toks, r, Self::prefill_multi_chunk(), skips))
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -2177,15 +2227,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let res = checked.and_then(|toks1| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let r = if single {
-                self.step_multi(&toks1, &mut refs)
-            } else {
-                self.step_prefill_multi(toks, &mut refs, Self::prefill_multi_chunk())
-            };
-            if r.is_err() {
-                refs.into_iter().for_each(|c| self.reset_cache(c));
-            }
-            r
+            self.guarded(&mut refs, |r| {
+                if single {
+                    self.step_multi(&toks1, r)
+                } else {
+                    self.step_prefill_multi(toks, r, Self::prefill_multi_chunk())
+                }
+            })
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -2462,6 +2510,38 @@ mod tests {
     /// Several sessions advanced in one batched `forward_multi` step give the same logits as
     /// running each session on its own (bit for bit), through prefill and decode; a bad input
     /// changes no session.
+    thread_local! {
+        pub(super) static FAIL_AT_LAYER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A batched step that fails part way (after earlier layers already wrote KV and DeltaNet
+    /// state) leaves every session exactly where it was: the next step still matches solo.
+    #[test]
+    fn failed_batched_step_rolls_every_session_back() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let prompts: [&[u32]; 3] = [&[1, 2, 3, 4], &[6, 7], &[9, 10, 11]];
+        let mut solo: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+        let mut want: Vec<Vec<f32>> = prompts.iter().zip(solo.iter_mut()).map(|(p, s)| m.forward(p, s.as_mut()).unwrap()).collect();
+        let mut sts: Vec<_> = prompts.iter().map(|_| m.new_state()).collect();
+        m.forward_multi(&prompts, &mut sts).unwrap();
+        let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+        let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+        let last = m.layers.len() - 1;
+        FAIL_AT_LAYER.with(|f| f.set(Some(last)));
+        let e = m.forward_multi(&toks, &mut sts).unwrap_err();
+        FAIL_AT_LAYER.with(|f| f.set(None));
+        assert!(e.contains("rolled back"), "{e}");
+        for i in 0..prompts.len() {
+            want[i] = m.forward(&[next[i]], solo[i].as_mut()).unwrap();
+        }
+        let got = m.forward_multi(&toks, &mut sts).unwrap();
+        for i in 0..prompts.len() {
+            for (a, b) in got[i].iter().zip(&want[i]) {
+                assert_eq!(a.to_bits(), b.to_bits(), "after failed step, session {i}");
+            }
+        }
+    }
+
     #[test]
     fn forward_multi_matches_separate_sessions_bit_exact() {
         let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
