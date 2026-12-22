@@ -606,6 +606,9 @@ fn cmd_multi_q4_ngram(
     // session's feed is at most 1 + k drafts (pending is replayed in the same pass)
     while outs.iter().any(|v| v.len() < n) {
         for s in 0..ns {
+            if outs[s].len() >= n {
+                continue; // finished: not fed, so no draft, no mark, no replay count
+            }
             idx[s].update(&hist[s]);
             let room = n - outs[s].len() - 1;
             drafts[s].clear();
@@ -692,8 +695,10 @@ fn cmd_multi_q4_ngram(
             let next = predtok[j];
             if j < d.len() {
                 model.rollback(sts[s].as_mut(), &marks[s])?;
+                // the mark was taken before `pending` was fed: replay pending + tok + accepted
+                let keep = pending[s].len() + 1 + j;
                 pending[s].clear();
-                pending[s].extend_from_slice(&feed[s][..1 + j]);
+                pending[s].extend_from_slice(&feed[s][..keep]);
             } else {
                 pending[s].clear();
             }
