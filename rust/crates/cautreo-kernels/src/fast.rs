@@ -387,7 +387,8 @@ fn sigm_scalar(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// `out[i] = 1.0 / (1.0 + (-x[i]).exp())`, started from `out[i]` when `acc` is true.
+/// `out[i] = sigm(x[i])`, or `out[i] += x[i] * sigm(x[i])` when `acc` is true (same as the
+/// AVX2 path), with `sigm(x) = 1.0 / (1.0 + (-x).exp())`.
 fn sigm_impl(x: &[f32], out: &mut [f32], acc: bool) {
     let n = x.len().min(out.len());
     #[cfg(target_arch = "x86_64")]
@@ -400,7 +401,7 @@ fn sigm_impl(x: &[f32], out: &mut [f32], acc: bool) {
     }
     for i in 0..n {
         if acc {
-            out[i] += x[i];
+            out[i] += x[i] * sigm_scalar(x[i]);
         } else {
             out[i] = sigm_scalar(x[i]);
         }

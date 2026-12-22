@@ -278,7 +278,7 @@ unsafe fn iq2_dot_tile_1(
                     let bh = _mm256_loadu_ps(sc.bh.as_ptr().add(o));
                     let bl = _mm256_loadu_ps(sc.bl.as_ptr().add(o));
                     let sv = _mm256_cvtepi32_ps(sums[k][g]);
-                    // same bits as `fmaf_sw_plain(sv, ah, al, f)`: `fmadd(yh, xh, z)` equals
+                    // same bits as the plain Dekker chain `fmaf(sv, ah + al, f)`: `fmadd(yh, xh, z)` equals
                     // `add(mul(yh, xh), z)` because the split operands' product is exact
                     // (<= 22 bits), so the 6-op plain chain collapses to `fma_sw_gen`.
                     let (svh, svl) = split_hi_lo(sv);
@@ -301,10 +301,6 @@ unsafe fn iq2_dot_tile_1(
     }
     Some(acc)
 }
-
-/// `i` is kept for symmetry with the other assist helpers.
-#[allow(dead_code)]
-fn _unused_iq2() {}
 
 /// Zero if the 8 f16 scales (one per row, for block `off` of each row) are all finite.
 #[inline]
@@ -418,8 +414,9 @@ use crate::iq_tables::IQ1S_PLANES;
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn iq1s_codes_shuf(ix: __m128i) -> __m256i {
-    // SAFETY: indices < 2048 (11-bit); tables are 2048 u16; AVX2 checked by the caller.
-    unsafe {
+    // indices < 2048 (11-bit) and the tables hold 2048 entries, so the plain indexing below is
+    // in bounds; AVX2 checked by the caller. No raw-pointer access, so no unsafe block.
+    {
         let i0 = (_mm_cvtsi128_si32(ix) & 0x7ff) as usize;
         let i1 = (_mm_extract_epi32::<1>(ix) & 0x7ff) as usize;
         let i2 = (_mm_extract_epi32::<2>(ix) & 0x7ff) as usize;
@@ -1017,33 +1014,7 @@ unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> 
     _mm256_blendv_ps(res, r, nle)
 }
 
-/// The Dekker-split FMA replica WITHOUT the Inf/NaN guard: same bits as [`fmaf_sw_y`] unless an
-/// intermediate overflows f32 or is NaN (in which case the outputs are non-finite either way,
-/// see `iq_tile_rows_pre`).
-///
-/// # Safety
-/// `avx2` must be available.
-#[cfg(not(all(windows, target_env = "gnu")))]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
-    _mm256_fmadd_ps(x, _mm256_add_ps(yh, yl), z)
-}
 
-/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
-#[cfg(all(windows, target_env = "gnu"))]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
-    let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
-    let xh = _mm256_and_ps(x, hi_mask);
-    let xl = _mm256_sub_ps(x, xh);
-    let p0 = _mm256_add_ps(_mm256_mul_ps(yh, xh), z);
-    let p1 = _mm256_mul_ps(yl, xh);
-    let p2 = _mm256_mul_ps(yh, xl);
-    let t = _mm256_add_ps(_mm256_add_ps(p1, p2), p0);
-    _mm256_add_ps(t, _mm256_mul_ps(xl, yl))
-}
 
 /// Splits `y` into the Dekker high/low halves used by [`fmaf_sw_y`].
 #[inline]
@@ -1199,7 +1170,7 @@ pub unsafe fn iq_tile_rows_pre<const R: usize>(
                                         f[k] = fmaf_sw_y(sum, av, ah, al, f[k]);
                                         f[k] = fmaf_sw_y(bsv, bv, bh, bl, f[k]);
                                     } else {
-                                        // Same bits as `fmaf_sw_plain(.., ah, al, ..)`: the split
+                                        // Same bits as the plain Dekker chain `fmaf(.., ah + al, ..)`: the split
                                         // operands' product is exact in f32 (<= 22 bits), so
                                         // `fmadd(yh, xh, z)` equals `add(mul(yh, xh), z)`; and
                                         // `|bs16| <= 2032 < 2048` is an integer, so its low Dekker

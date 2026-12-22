@@ -5,14 +5,19 @@
 //! * The per-block scales `a`, `b` are computed with the same f32 operations in the same order
 //!   as `iq::unpack`.
 //! * The codes are never materialised: each 8-value grid lookup feeds `vpmaddubsw` + `vpmaddwd`
-//!   directly against the token's activations (`q` in [-127, 127] is signed, codes are unsigned
-//!   in 0..=241, so a pair sum stays below i16 saturation), giving the reference's exact i32
-//!   partial sums `sum(c . q)` over each 16-value group.
+//!   directly against the token's activations (`q` in [-127, 127] is signed, codes are unsigned).
+//!   `vpmaddubsw` adds two `c * q` products in i16, so it is exact only while `2 * c * 127 < 32768`,
+//!   i.e. codes <= 128: true for the IQ1/IQ2 codes built here (IQ1_S codes are 0..=18). IQ4_NL/IQ4_XS
+//!   values (up to 127 in magnitude, 241 after offset) must never reach these kernels
+//!   (`block_bytes` is `unreachable!` for IQ4_XS). The i32 partial sums `sum(c . q)` over each
+//!   16-value group then equal the reference's.
 //! * The f32 chain is replayed in the reference's order: `f = fma(s, a[g], f)`,
 //!   `f = fma(B, b[g], f)` for g = 0..16, then `acc += f * d[b]` per block, blocks in order.
 //!
-//! The chain uses [`fmaf_sw`], a vector replica of the C runtime's software `fmaf` (Dekker
-//! split into 13-bit halves), because that is what the scalar reference's `f32::mul_add`
+//! The chain uses [`fmaf_sw`], a vector replica of the scalar reference's `f32::mul_add`: the
+//! hardware `vfmadd` where `mul_add` is a correctly rounded FMA (glibc, MSVC, `+fma` builds), and
+//! on windows-gnu the C runtime's software `fmaf` (Dekker split into 13-bit halves), because that
+//! is what the scalar reference's `f32::mul_add`
 //! compiles to on this target (mingw-w64's `fmaf` is not correctly rounded and differs from a
 //! hardware FMA on ~23% of inputs). `avail()` checks that the platform's `f32::mul_add` really
 //! matches this emulation on fixed inputs; where it does not, these kernels are not used and
@@ -607,7 +612,6 @@ unsafe fn block_group_sums(
 pub(crate) unsafe fn codes32(dt: DType, blk: *const u8, ib: usize) -> __m256i {
     match dt {
         DType::IQ1S => {
-            let grid = IQ1S_GRID_U.as_ptr() as *const i64;
             // SAFETY: 50-byte block, `ib` < 8.
             unsafe {
                 let qs = blk.add(2);
