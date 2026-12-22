@@ -514,7 +514,7 @@ static void handle_completions(ct_sock_t fd, ct_server_t *srv, const char *body,
                                     (uint32_t)max_tokens, 0.0f,
                                     stream_callback, &ctx);
 
-        if (!gen_ok || !client_alive) {
+        if (!gen_ok) {
             srv->stats.n_errors++;
             free(ctx.tokens); free(ctx.decoded);
             ct_engine_free_tokens(tokens);
