@@ -39,14 +39,14 @@ pub fn avail() -> bool {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn h16(p: *const u8) -> f32 {
     // SAFETY: caller guarantees two readable bytes at `p`.
     f16_to_f32(unsafe { (p as *const u16).read_unaligned() })
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn ld256(p: *const u8) -> __m256i {
     // SAFETY: caller guarantees 32 readable bytes at `p`.
     unsafe { _mm256_loadu_si256(p as *const __m256i) }
@@ -54,7 +54,7 @@ pub(crate) unsafe fn ld256(p: *const u8) -> __m256i {
 
 /// 8x8 i32 transpose: out[j] lane i = in[i] dword j.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn transpose8_i32(r: [__m256i; 8]) -> [__m256i; 8] {
     let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
     let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -87,7 +87,7 @@ pub(crate) unsafe fn transpose8_i32(r: [__m256i; 8]) -> [__m256i; 8] {
 /// The 8 sub-block scales and 8 sub-block mins of a Q4_K/Q5_K block's 12 scale bytes (at
 /// `p` = block bytes 4..16), one byte per sub-block, exactly as `scale_min_k4` computes them.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn scales_k4(p: *const u8) -> (u64, u64) {
     // SAFETY: 12 readable bytes at `p` (the caller passes block offset 4 of a 144/176-byte block).
     unsafe {
@@ -106,7 +106,7 @@ pub(crate) unsafe fn scales_k4(p: *const u8) -> (u64, u64) {
 
 /// The original one-token Q4_K/Q5_K kernel, kept for single-token batches (exactly the
 /// pre-GEMM code path).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q45k_1<const FIVE: bool>(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256 {
     let bb: usize = if FIVE { 176 } else { 144 };
@@ -206,7 +206,7 @@ unsafe fn dot_q45k_1<const FIVE: bool>(rows: &[*const u8; TILE], nb: usize, x: &
 }
 
 /// The original one-token Q6_K kernel, kept for single-token batches.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q6k_1(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256 {
     const BB: usize = 210;
@@ -299,7 +299,7 @@ unsafe fn dot_q6k_1(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256
 /// once and reused by every token; each token dots its own activations against them and keeps
 /// its own exact i32 / f32 chains, so every value is bit-identical to the scalar reference (and
 /// to the `G = 1` kernel).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q45k_g<const FIVE: bool, const G: usize>(
     rows: &[*const u8; TILE],
@@ -417,7 +417,7 @@ unsafe fn dot_q45k_g<const FIVE: bool, const G: usize>(
 /// Q6_K: one tile of 8 rows against `G` tokens at once, sharing the transposed weight dwords,
 /// the -32 offset codes and each scale-times-d across the tokens (bit-identical per token to
 /// `dot_q6k_g::<1>` and the scalar reference).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q6k_g<const G: usize>(
     rows: &[*const u8; TILE],
@@ -523,7 +523,7 @@ unsafe fn dot_q6k_g<const G: usize>(
 /// Runs the `G`-token kernel for `dt` on one tile and reports its `R` kept rows for each token
 /// (token `t0 + t`, where `t0` is the group's first token in the caller's batch).
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn emit_tile<const G: usize>(
     dt: DType,
     rows: &[*const u8; TILE],
@@ -584,7 +584,7 @@ pub(crate) fn gmax() -> usize {
 /// groups of 16, 8, 4, 3, 2 or 1 (capped by `CAUTREO_KQ_GMAX`) so each tile's weights are
 /// unpacked and translated into codes once for the whole group (the per-token arithmetic is
 /// independent of the group size, so every group size gives the same bits).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn tile_rows<const R: usize>(
     dt: DType,
     rows: [*const u8; R],
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn transpose8_is_a_transpose() {
-        if !is_x86_feature_detected!("avx2") {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             return;
         }
         let mut m = [unsafe { _mm256_setzero_si256() }; 8];
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn scales_k4_matches_ref() {
-        if !is_x86_feature_detected!("avx2") {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             return;
         }
         let mut rng = Rng::new(0x5ca1e5);

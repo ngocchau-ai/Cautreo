@@ -57,7 +57,7 @@ pub fn iq2_fast() -> bool {
 
 /// Splits `v` into the Dekker high/low halves used by [`fmaf_sw_y`] and stores them.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn store_split(hi: *mut f32, lo: *mut f32, v: __m256) {
     // SAFETY: `hi` and `lo` are 8 writable floats (checked by the caller).
     unsafe {
@@ -73,7 +73,7 @@ unsafe fn store_split(hi: *mut f32, lo: *mut f32, v: __m256) {
 /// `(k * 16 + g) * TILE` (one vector = the 8 rows of one group), which is the same value the
 /// scalar `unpack` computes for `a[g]`, `b[g]`, bit for bit.
 #[inline]
-#[target_feature(enable = "avx2,f16c")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn iq2_unpack_block(
     dt: DType,
     rows: [*const u8; TILE],
@@ -308,7 +308,7 @@ fn _unused_iq2() {}
 
 /// Zero if the 8 f16 scales (one per row, for block `off` of each row) are all finite.
 #[inline]
-#[target_feature(enable = "avx2,f16c")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn iq1s_unpack_block(
     rows: [*const u8; TILE],
     off: usize,
@@ -416,7 +416,7 @@ use crate::iq_tables::IQ1S_PLANES;
 /// `vpshufb` broadcasts of the per-group bit planes: one pshufb to smear each group's 8-bit
 /// "nonzero" plane over its 8 output bytes, one for the "== 2" plane, then two masked compares.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn iq1s_codes_shuf(ix: __m128i) -> __m256i {
     // SAFETY: indices < 2048 (11-bit); tables are 2048 u16; AVX2 checked by the caller.
     unsafe {
@@ -446,7 +446,7 @@ unsafe fn iq1s_codes_shuf(ix: __m128i) -> __m256i {
 
 /// Same codes via 4 independent scalar table loads (no gather).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn iq1s_codes_ld(ix: __m128i) -> __m256i {
     // SAFETY: indices < 2048; table is 2048 u64.
     unsafe {
@@ -482,7 +482,7 @@ pub(crate) unsafe fn iq1s_index(blk: *const u8, ib: usize) -> __m128i {
 /// IQ1_S codes from a 4-lane vector of 11-bit grid indices (see [`iq1s_codes`]): 4 scalar table
 /// loads (default), the `vpshufb` bit-plane expansion (1) or one 4-qword gather (2).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn iq1s_codes_from_index(ix: __m128i) -> __m256i {
     // SAFETY: indices < 2048; AVX2 checked by the callers (`avail()` / `iq1s_fast()`).
     unsafe {
@@ -546,6 +546,15 @@ pub unsafe fn iq1s_bench_codes(mode: u32, rows: [*const u8; TILE], nb: usize) ->
 /// `|x| < 2048`: then `x - (x & 0xFFFFE000) == 0`, `yh * x` is exact in f32 (<= 21 significant
 /// bits), so `fma(yh, x, z)` equals `fmaf_sw`'s `add(mul(yh, x), z)` bit for bit and the rest
 /// of the chain collapses to `add(mul(yl, x), p0)`.
+#[cfg(not(all(windows, target_env = "gnu")))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    _mm256_fmadd_ps(x, _mm256_add_ps(yh, yl), z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
@@ -558,6 +567,15 @@ unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
 /// `fmaf_sw(x, y, z)` with `y = yh + yl` pre-split and `x = xh + xl` pre-split: identical
 /// operation order and rounding to `fmaf_sw` (whose `mul(yh, xh)` is exact for pre-split
 /// operands, hence equal to `fmadd(yh, xh, z)`).
+#[cfg(not(all(windows, target_env = "gnu")))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    _mm256_fmadd_ps(_mm256_add_ps(xh, xl), _mm256_add_ps(yh, yl), z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
@@ -973,8 +991,17 @@ unsafe fn iq_dot_tile_1_fast(
 ///
 /// # Safety
 /// `avx2` must be available (the caller has checked `avail()`).
+#[cfg(not(all(windows, target_env = "gnu")))]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    let _ = (yh, yl); _mm256_fmadd_ps(x, y, z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
     let r = _mm256_add_ps(_mm256_mul_ps(x, y), z);
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -996,8 +1023,17 @@ unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> 
 ///
 /// # Safety
 /// `avx2` must be available.
+#[cfg(not(all(windows, target_env = "gnu")))]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    _mm256_fmadd_ps(x, _mm256_add_ps(yh, yl), z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
     let xh = _mm256_and_ps(x, hi_mask);
@@ -1011,7 +1047,7 @@ unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 
 
 /// Splits `y` into the Dekker high/low halves used by [`fmaf_sw_y`].
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn split_hi_lo(y: __m256) -> (__m256, __m256) {
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
     let yh = _mm256_and_ps(y, hi_mask);
