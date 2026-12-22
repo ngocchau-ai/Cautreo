@@ -573,14 +573,14 @@ pub fn moe_ffn_batch(
     // A/B switch (`CAUTREO_MOE_GROUP=0`): skip the per-expert grouping and run the
     // ungrouped pooled-matvec path (one matvec per (token, expert) choice), for measuring
     // what the expert grouping buys. Output is the same bits either way.
-    let group_on = std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0");
+    let group_on = env_once!(bool, std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0"));
     let _sp2e = crate::prof::span2(9);
     if group_on
         && be.kquant_mode() == Some(false)
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0")
+        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"))
     {
         let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
         order.sort_by_key(|&e| std::cmp::Reverse(users[e].len()));
@@ -653,8 +653,8 @@ pub fn moe_ffn_batch(
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0");
-    let mv_max: usize = if done_par || !group_on { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
+        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"));
+    let mv_max: usize = if done_par || !group_on { usize::MAX } else { env_once!(usize, std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4)) };
     let small: Vec<(usize, usize, usize)> = users
         .iter()
         .enumerate()

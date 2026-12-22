@@ -143,7 +143,13 @@ const QSA_TOP: usize = 2048 / QSA_POOL;
 
 fn qsa_dense() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1");
+        if on {
+            eprintln!("cautreo: CAUTREO_Q4_DENSE=1: dense attention past 2048 tokens, output is NOT the reference model's (QSA)");
+        }
+        on
+    })
 }
 
 /// `true` when the per-session parts of `step_multi` must run sequentially (`CAUTREO_SESS_PAR=0`).
@@ -414,7 +420,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let mut cfg = cfg;
         if layers.iter().any(|l| l.idx.is_some()) || qsa_dense() {
-            cfg.max_ctx = std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+            cfg.max_ctx = match std::env::var("CAUTREO_Q4_MAX_CTX") {
+                Err(_) => 32768,
+                Ok(v) => match v.trim().parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return Err(format!("CAUTREO_Q4_MAX_CTX={v:?}: want a positive integer")),
+                },
+            };
         }
         let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new() };
         if std::env::var("CAUTREO_Q4_HC8").map_or(true, |v| v != "0") {
@@ -1141,7 +1153,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
-                    if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
+                    if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
                         for t in 0..n {
                             self.ple(p, cache, pos0 + t, &mut res[t * hcd..(t + 1) * hcd])?;
                         }
@@ -1680,7 +1692,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 if let Some(p) = &self.ple {
                     if p.layer == li {
                         let _sp = crate::prof::span(8);
-                        if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
+                        if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
                             for t in 0..n {
                                 let s = row_sess[t];
                                 self.ple(p, caches[s], row_pos[t], &mut res[t * hcd..(t + 1) * hcd])?;
@@ -2179,7 +2191,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let single = toks.iter().all(|t| t.len() == 1);
-        if !single && std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0") {
+        if !single && env_once!(bool, std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0")) {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let keys: Vec<usize> =
