@@ -4,9 +4,11 @@
 //! hash embedding (a large table of 128-wide rows read in place from the memory-mapped file, so
 //! only the rows a token hashes to are ever paged in).
 //!
-//! Ported from the llama.cpp `qwen4exp` graph (MIT). Token-by-token; the QSA sparse attention
-//! selector is not run: with <= 2048 cached tokens it selects every cell, so plain causal
-//! attention is exact there. Longer contexts are refused.
+//! Ported from the llama.cpp `qwen4exp` graph (MIT). With <= 2048 cached tokens the QSA sparse
+//! attention selector keeps every cell, so plain causal attention is used and is exact. Past
+//! 2048 tokens the QSA selector runs when the file has the indexer tensors (context up to
+//! `CAUTREO_Q4_MAX_CTX`, default 32768); without them longer contexts are refused, unless
+//! `CAUTREO_Q4_DENSE=1` forces dense attention (not the reference model's output; warned once).
 use crate::attention::{attend_par, kv_push, AttnShape};
 use crate::config::RopeStyle;
 use crate::decoder::{find, load_mat};
@@ -2181,7 +2183,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// list holds exactly one token, all sessions go through ONE batched step (`step_multi`), so
     /// the dense weights are read once per step for every session. Longer lists (prefill) go
     /// through `step_prefill_multi`, which batches all sessions' rows in chunks of at most
-    /// `CAUTREO_Q4_BATCH` rows (default 128). Returns the last position's logits of every
+    /// `CAUTREO_Q4_BATCH` rows (default 512). Returns the last position's logits of every
     /// session. On any input error nothing is changed.
     pub fn forward_multi(&self, toks: &[&[u32]], states: &mut [Box<dyn State>]) -> Result<Vec<Vec<f32>>, String> {
         if toks.len() != states.len() || toks.iter().any(|t| t.is_empty()) {

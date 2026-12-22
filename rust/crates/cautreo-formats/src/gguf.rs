@@ -356,10 +356,13 @@ fn read_tensor_info(c: &mut Cur) -> Result<GgufTensor> {
         shape.push(d);
     }
     shape.reverse(); // GGUF is innermost-first
-    // llama.cpp's quantizer pads every tensor to 4 dims, so the extra unit dims show up as
-    // leading 1s here. Drop them so a 2-D matrix is `[rows, cols]` and a vector is `[n]`.
-    while shape.len() > 1 && shape.first() == Some(&1) {
-        shape.remove(0);
+    // Some quantizers pad every tensor to 4 dims, so the extra unit dims show up as leading 1s
+    // here. Drop them so a 2-D matrix is `[rows, cols]` and a vector is `[n]`. Only for 4-dim
+    // entries: a real `[1, n]` matrix written with n_dims = 2 keeps its shape.
+    if nd == 4 {
+        while shape.len() > 1 && shape.first() == Some(&1) {
+            shape.remove(0);
+        }
     }
     let ggml_type = GgmlType::from_id(c.u32("tensor type")?)?;
     let offset = c.u64("tensor offset")?;
