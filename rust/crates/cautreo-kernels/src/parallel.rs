@@ -16,7 +16,137 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 
 /// Spin iterations before a worker (or the caller) parks on a condvar.
-const SPIN: u32 = 20_000;
+///
+/// Measured on i5-12450H: one `spin_loop` is ~23 ns, so 20k spins = ~460 µs of busy-waiting
+/// between matvec calls — shorter than the inter-call gap of a decode step, so workers parked
+/// on nearly every barrier and the condvar wake-up cost ~40% of decode (7.14 vs 9.42 tok/s at
+/// s1 n=64, quiet machine). 200k spins (~4.6 ms) keeps workers hot across every gap inside a
+/// decode step while still parking quickly between requests, so an idle process does not spin
+/// forever (`u32::MAX` never parks: same 9.45 tok/s, but busy-waits until shutdown).
+const SPIN: u32 = 200_000;
+
+/// Spin limit actually used (`CAUTREO_SPIN=<n>`, default [`SPIN`]).
+///
+/// `0` parks immediately, `u32::MAX` never parks (workers stay hot; they still exit on drop
+/// because the spin loop checks the shutdown flag). Read once per process so the value is
+/// stable for the whole run.
+pub fn spin_limit() -> u64 {
+    static LIM: OnceLock<u64> = OnceLock::new();
+    *LIM.get_or_init(|| match std::env::var("CAUTREO_SPIN") {
+        Ok(v) => match v.trim().parse::<u32>() {
+            Ok(n) => n as u64,
+            Err(_) => SPIN as u64,
+        },
+        Err(_) => SPIN as u64,
+    })
+}
+
+/// Spin limit for the *caller* waiting for `remaining == 0` (`CAUTREO_SPIN_CALLER`, default
+/// [`spin_limit`]). The caller waiting on workers should park early when the machine is shared:
+/// a spinning caller holds a core a lagging worker may need, which turns a slow worker into a
+/// convoy.
+pub fn caller_spin_limit() -> u64 {
+    static LIM: OnceLock<u64> = OnceLock::new();
+    *LIM.get_or_init(|| match std::env::var("CAUTREO_SPIN_CALLER") {
+        Ok(v) => match v.trim().parse::<u32>() {
+            Ok(n) => n as u64,
+            Err(_) => spin_limit(),
+        },
+        Err(_) => spin_limit(),
+    })
+}
+
+/// Spin budget for a pool with `workers + 1` runnable threads on this CPU.
+///
+/// Busy-waiting only pays when every thread has a core of its own. A pool larger than the CPU
+/// (e.g. `threads = 64` on 12 logical CPUs, which the bit-identity tests do) would have dozens
+/// of threads spinning at once, each stealing the core a worker needs to finish: the kernels
+/// suite went from 0.6 s to 78 s with an unconditional 200k spin. Oversubscribed pools park
+/// immediately.
+fn pool_spin_limit(workers: usize) -> u64 {
+    // `available_parallelism` is not affinity-aware on Windows, so prefer the pinned P-core mask
+    // when the pool has one.
+    let cpus = match affinity::mask() {
+        Some(m) if m != 0 => m.count_ones() as usize,
+        _ => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+    };
+    if workers + 1 > cpus {
+        0
+    } else {
+        spin_limit()
+    }
+}
+
+/// Pool counters (always cheap: relaxed atomics on a handful of cache lines).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolStats {
+    /// `ThreadPool::run` calls that dispatched to workers (`nchunks > 1`).
+    pub runs: u64,
+    /// Total wall nanoseconds spent inside those `run` calls.
+    pub run_ns: u64,
+    /// Worker park events (worker spun out its budget and went to sleep on the condvar).
+    pub parks: u64,
+    /// Caller park events (caller spun out its budget waiting for `remaining == 0`).
+    pub caller_parks: u64,
+}
+
+static STATS_RUNS: AtomicU64 = AtomicU64::new(0);
+static STATS_RUN_NS: AtomicU64 = AtomicU64::new(0);
+static STATS_PARKS: AtomicU64 = AtomicU64::new(0);
+static STATS_CALLER_PARKS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the pool counters since process start (or the last [`reset_pool_stats`]).
+pub fn pool_stats() -> PoolStats {
+    PoolStats {
+        runs: STATS_RUNS.load(Ordering::Relaxed),
+        run_ns: STATS_RUN_NS.load(Ordering::Relaxed),
+        parks: STATS_PARKS.load(Ordering::Relaxed),
+        caller_parks: STATS_CALLER_PARKS.load(Ordering::Relaxed),
+    }
+}
+
+/// Zeroes the pool counters.
+pub fn reset_pool_stats() {
+    STATS_RUNS.store(0, Ordering::Relaxed);
+    STATS_RUN_NS.store(0, Ordering::Relaxed);
+    STATS_PARKS.store(0, Ordering::Relaxed);
+    STATS_CALLER_PARKS.store(0, Ordering::Relaxed);
+}
+
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("CAUTREO_POOL_STATS").map(|v| v.trim() == "1").unwrap_or(false);
+        if on {
+            register_exit_hook();
+        }
+        on
+    })
+}
+
+/// Prints `pool_stats ...` on stderr at process exit when `CAUTREO_POOL_STATS=1`.
+fn register_exit_hook() {
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn dump() {
+        let s = pool_stats();
+        let us = if s.runs > 0 { s.run_ns as f64 / s.runs as f64 / 1000.0 } else { 0.0 };
+        eprintln!(
+            "pool_stats runs={} run_ns={} us_per_run={:.2} parks={} caller_parks={} spin={}",
+            s.runs,
+            s.run_ns,
+            us,
+            s.parks,
+            s.caller_parks,
+            spin_limit()
+        );
+    }
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| unsafe {
+        atexit(dump);
+    });
+}
 
 /// Hybrid-CPU affinity (Intel P-cores / E-cores, ARM big.LITTLE).
 ///
@@ -213,6 +343,10 @@ struct Shared {
     done_lock: Mutex<()>,
     done: Condvar,
     panicked: AtomicBool,
+    /// Set on drop so a worker in an unbounded spin (`CAUTREO_SPIN=u32::MAX`) leaves promptly.
+    shutting_down: AtomicBool,
+    /// Spin budget for this pool (0 when it is oversubscribed; see [`pool_spin_limit`]).
+    spin_lim: u64,
 }
 
 /// A persistent pool of `workers` threads plus the calling thread.
@@ -223,15 +357,25 @@ pub struct ThreadPool {
 
 fn worker(sh: Arc<Shared>, idx: usize) {
     affinity::pin_thread();
+    let lim = sh.spin_lim;
     let mut seen = 0u64;
     loop {
-        let mut spins = 0;
-        while sh.epoch.load(Ordering::Acquire) == seen && spins < SPIN {
+        let mut spins = 0u64;
+        while sh.epoch.load(Ordering::Acquire) == seen && spins < lim {
+            // The shutdown flag is only polled every 256 spins so an unbounded spin stays hot
+            // yet still exits within microseconds when the pool is dropped.
+            if spins & 255 == 0 && sh.shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
             std::hint::spin_loop();
             spins += 1;
         }
         let (job, n) = {
             let mut g = lock(&sh.slot);
+            if g.epoch == seen && !g.shutdown {
+                // Worker exhausted its spin budget and has to sleep.
+                STATS_PARKS.fetch_add(1, Ordering::Relaxed);
+            }
             while g.epoch == seen && !g.shutdown {
                 g = sh.wake.wait(g).unwrap_or_else(|e| e.into_inner());
             }
@@ -268,6 +412,8 @@ impl ThreadPool {
         // Hybrid CPU: keep the whole process (caller + workers) on the performance cores.
         affinity::pin_process();
         affinity::pin_thread();
+        let _ = stats_on();
+        let spin_lim = pool_spin_limit(workers);
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot {
                 epoch: 0,
@@ -281,6 +427,8 @@ impl ThreadPool {
             done_lock: Mutex::new(()),
             done: Condvar::new(),
             panicked: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            spin_lim,
         });
         let handles = (1..=workers)
             .map(|idx| {
@@ -310,6 +458,7 @@ impl ThreadPool {
             f(0);
             return;
         }
+        let t0 = std::time::Instant::now();
         let sh = &*self.shared;
         // SAFETY: only erases the lifetime; we wait for all workers below before returning
         // (also when chunk 0 panics), so the pointer is never used after `f` is gone.
@@ -333,18 +482,22 @@ impl ThreadPool {
             let _g = JobGuard::enter();
             catch_unwind(AssertUnwindSafe(|| f(0)))
         };
-        let mut spins = 0;
-        while sh.remaining.load(Ordering::Acquire) != 0 && spins < SPIN {
+        let lim = caller_spin_limit().min(sh.spin_lim);
+        let mut spins = 0u64;
+        while sh.remaining.load(Ordering::Acquire) != 0 && spins < lim {
             std::hint::spin_loop();
             spins += 1;
         }
         if sh.remaining.load(Ordering::Acquire) != 0 {
+            STATS_CALLER_PARKS.fetch_add(1, Ordering::Relaxed);
             let mut g = lock(&sh.done_lock);
             while sh.remaining.load(Ordering::Acquire) != 0 {
                 g = sh.done.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
         lock(&sh.slot).job = None;
+        STATS_RUNS.fetch_add(1, Ordering::Relaxed);
+        STATS_RUN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Err(p) = own {
             resume_unwind(p);
         }
@@ -554,6 +707,7 @@ pub unsafe fn matmul_parallel(
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
+        self.shared.shutting_down.store(true, Ordering::Release);
         lock(&self.shared.slot).shutdown = true;
         self.shared.wake.notify_all();
         for h in self.handles.drain(..) {
@@ -596,10 +750,21 @@ pub fn matvec_parallel(
 /// As for `Backend::matvec_many`.
 pub unsafe fn matvec_many_parallel(backend: &dyn Backend, jobs: &[crate::MvJob<'_>], threads: usize) {
     let total: usize = jobs.iter().map(|j| j.w.rows).sum();
+    let prof = crate::mprof::on();
+    let t0 = if prof {
+        crate::mprof::JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        crate::mprof::DISPATCH_N.fetch_add(1, Ordering::Relaxed);
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     let t = threads.max(1).min(total.div_ceil(TILE_ROWS)).max(1);
     if t == 1 {
         // SAFETY: forwarded contract.
         unsafe { backend.matvec_many(jobs) };
+        if let Some(t) = t0 {
+            crate::mprof::DISPATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         return;
     }
     let per = total.div_ceil(t).div_ceil(TILE_ROWS) * TILE_ROWS;
@@ -628,6 +793,9 @@ pub unsafe fn matvec_many_parallel(backend: &dyn Backend, jobs: &[crate::MvJob<'
             backend.matvec(&sub, j.x, y);
         }
     });
+    if let Some(t) = t0 {
+        crate::mprof::DISPATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 // Depth of pool jobs running on this thread (a worker inside `ThreadPool::run`, or the caller
@@ -670,7 +838,25 @@ pub fn run_chunks(chunks: usize, f: &(dyn Fn(usize) + Sync)) {
         *g = Some(ThreadPool::new(chunks - 1));
     }
     if let Some(p) = g.as_ref() {
-        p.run(chunks, f);
+        if !crate::mprof::on() {
+            p.run(chunks, f);
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let timed = |ci: usize| {
+            let tc = std::time::Instant::now();
+            f(ci);
+            let d = tc.elapsed().as_nanos() as u64;
+            crate::mprof::CHUNK_BUSY_NS.fetch_add(d, Ordering::Relaxed);
+            if ci < 64 {
+                crate::mprof::CHUNK_NS[ci].fetch_add(d, Ordering::Relaxed);
+                crate::mprof::CHUNK_N[ci].fetch_add(1, Ordering::Relaxed);
+            }
+            crate::mprof::flush_thread();
+        };
+        p.run(chunks, &timed);
+        crate::mprof::RUN_CHUNKS.fetch_add(chunks as u64, Ordering::Relaxed);
+        let _ = t0;
     }
 }
 

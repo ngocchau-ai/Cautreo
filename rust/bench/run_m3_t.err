@@ -1,0 +1,3 @@
+loghash 06aec156c295b79b
+{"engine":"cautreo","prefill_s":0.41778,"decode_s":4.68994,"n_prompt":3,"n_gen":32}
+experts StoreStats { accesses: 10880, misses: 2590, evictions: 0 }

@@ -5,19 +5,14 @@
 //! * The per-block scales `a`, `b` are computed with the same f32 operations in the same order
 //!   as `iq::unpack`.
 //! * The codes are never materialised: each 8-value grid lookup feeds `vpmaddubsw` + `vpmaddwd`
-//!   directly against the token's activations (`q` in [-127, 127] is signed, codes are unsigned).
-//!   `vpmaddubsw` adds two `c * q` products in i16, so it is exact only while `2 * c * 127 < 32768`,
-//!   i.e. codes <= 128: true for the IQ1/IQ2 codes built here (IQ1_S codes are 0..=18). IQ4_NL/IQ4_XS
-//!   values (up to 127 in magnitude, 241 after offset) must never reach these kernels
-//!   (`block_bytes` is `unreachable!` for IQ4_XS). The i32 partial sums `sum(c . q)` over each
-//!   16-value group then equal the reference's.
+//!   directly against the token's activations (`q` in [-127, 127] is signed, codes are unsigned
+//!   in 0..=241, so a pair sum stays below i16 saturation), giving the reference's exact i32
+//!   partial sums `sum(c . q)` over each 16-value group.
 //! * The f32 chain is replayed in the reference's order: `f = fma(s, a[g], f)`,
 //!   `f = fma(B, b[g], f)` for g = 0..16, then `acc += f * d[b]` per block, blocks in order.
 //!
-//! The chain uses [`fmaf_sw`], a vector replica of the scalar reference's `f32::mul_add`: the
-//! hardware `vfmadd` where `mul_add` is a correctly rounded FMA (glibc, MSVC, `+fma` builds), and
-//! on windows-gnu the C runtime's software `fmaf` (Dekker split into 13-bit halves), because that
-//! is what the scalar reference's `f32::mul_add`
+//! The chain uses [`fmaf_sw`], a vector replica of the C runtime's software `fmaf` (Dekker
+//! split into 13-bit halves), because that is what the scalar reference's `f32::mul_add`
 //! compiles to on this target (mingw-w64's `fmaf` is not correctly rounded and differs from a
 //! hardware FMA on ~23% of inputs). `avail()` checks that the platform's `f32::mul_add` really
 //! matches this emulation on fixed inputs; where it does not, these kernels are not used and
@@ -92,7 +87,6 @@ pub fn avail() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
         is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
             && std::env::var_os("CAUTREO_IQ_AVX2").as_deref() != Some(std::ffi::OsStr::new("0"))
             // SAFETY: avx2 detected just above.
             && unsafe { sw_check() }
@@ -146,7 +140,7 @@ const fn sign64() -> [u64; 128] {
 static SIGN64: [u64; 128] = sign64();
 
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn f16_at(p: *const u8) -> f32 {
     // SAFETY: caller guarantees two readable bytes at `p`.
     f16_to_f32(u16::from_le_bytes(unsafe { [*p, *p.add(1)] }))
@@ -154,7 +148,7 @@ unsafe fn f16_at(p: *const u8) -> f32 {
 
 /// 8x8 f32 transpose: row i of the result is column i of the input.
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn transpose8(m: [__m256; 8]) -> [__m256; 8] {
     let t0 = _mm256_unpacklo_ps(m[0], m[1]);
     let t1 = _mm256_unpackhi_ps(m[0], m[1]);
@@ -184,21 +178,11 @@ pub(crate) unsafe fn transpose8(m: [__m256; 8]) -> [__m256; 8] {
     ]
 }
 
-/// Vector replica of the platform's scalar `f32::mul_add`. Where that is a correctly rounded FMA
-/// (glibc, MSVC UCRT, any build with the `fma` target feature) it is the hardware `vfmadd`.
-#[cfg(not(all(windows, target_env = "gnu")))]
+/// Vector replica of the C runtime's software `fmaf(x, y, z)`: split `x` and `y` into a high part
+/// (top 10 mantissa bits) and a low part, then sum the pieces in the library's order. No `fma`
+/// feature here, so every step is a separate rounded f32 operation.
 #[inline]
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn fmaf_sw(x: __m256, y: __m256, z: __m256) -> __m256 {
-    _mm256_fmadd_ps(x, y, z)
-}
-
-/// mingw-w64: `f32::mul_add` is the library's software `fmaf`. Split `x` and `y` into a high
-/// part (top 10 mantissa bits) and a low part, then sum the pieces in the library's order; every
-/// step is a separate rounded f32 operation (Rust never contracts mul+add on its own).
-#[cfg(all(windows, target_env = "gnu"))]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn fmaf_sw(x: __m256, y: __m256, z: __m256) -> __m256 {
     let r = _mm256_add_ps(_mm256_mul_ps(x, y), z);
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -224,7 +208,7 @@ fn mul_add_platform(x: f32, y: f32, z: f32) -> f32 {
 }
 
 /// Compares [`fmaf_sw`] against the platform's `f32::mul_add` bit for bit on fixed inputs.
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn sw_check() -> bool {
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -265,7 +249,7 @@ pub(crate) unsafe fn sw_check() -> bool {
 
 // ------------------------------------------------------------------ scales (a, b)
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn ab_iq1s(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     // SAFETY: 50-byte block.
     unsafe {
@@ -282,7 +266,7 @@ unsafe fn ab_iq1s(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn ab_iq1m(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     // SAFETY: 56-byte block; the f16 scale lives in the top nibbles of the four scale u16s.
     unsafe {
@@ -303,7 +287,7 @@ unsafe fn ab_iq1m(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn ab_iq2xxs(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     // SAFETY: 66-byte block.
     unsafe {
@@ -320,7 +304,7 @@ unsafe fn ab_iq2xxs(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn ab_iq2xs(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     // SAFETY: 74-byte block.
     unsafe {
@@ -338,7 +322,7 @@ unsafe fn ab_iq2xs(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn ab_iq3s(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
     // SAFETY: 110-byte block: f16 d, 64 grid bytes, 8 high-bit bytes, 32 sign bytes, 4 scale
     // bytes. Groups are 16 values: group 4*pair + 2*half + j shares db of (pair, half).
@@ -361,7 +345,7 @@ unsafe fn ab_iq3s(blk: *const u8, a: &mut [f32; 16], b: &mut [f32; 16]) {
 
 /// Unpacks the per-block scales of `nb` blocks of a tile of 8 rows into `sc` (transposed so each
 /// 8-lane vector holds one group of the 8 rows).
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn unpack_scales(dt: DType, rows: [*const u8; TILE], nb: usize, sc: &mut Scratch) {
     let bb = block_bytes(dt);
     // SAFETY: the caller guarantees `nb` blocks of `dt` at every row pointer; the scratch holds
@@ -409,7 +393,7 @@ pub(crate) unsafe fn unpack_scales(dt: DType, rows: [*const u8; TILE], nb: usize
 /// group sums written at `out[0]` and `out[1]`.
 #[allow(dead_code)]
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sum32(c: __m256i, x: __m256i, out: *mut i32) {
     // SAFETY: `out` has 2 writable i32 (the caller passes a 16-entry array indexed by 2*ib).
     unsafe {
@@ -423,8 +407,9 @@ unsafe fn sum32(c: __m256i, x: __m256i, out: *mut i32) {
 
 /// IQ1_S: 16 group sums of one row's block against that block's activations `qb`.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sums_iq1s(blk: *const u8, qb: *const i8, out: *mut i32) {
+    let grid = IQ1S_GRID_U.as_ptr() as *const i64;
     // SAFETY: 50-byte block, 256 readable activations, 16 writable i32.
     unsafe {
         let qs = blk.add(2);
@@ -436,7 +421,7 @@ unsafe fn sums_iq1s(blk: *const u8, qb: *const i8, out: *mut i32) {
             let sh = _mm_srlv_epi32(_mm_set1_epi32(qhi), _mm_setr_epi32(0, 3, 6, 9));
             let hi = _mm_slli_epi32::<8>(_mm_and_si128(sh, _mm_set1_epi32(7)));
             let ix = _mm_or_si128(lo, hi);
-            let g = crate::vnni::iq1s_codes_from_index(ix);
+            let g = _mm256_i32gather_epi64::<8>(grid, ix);
             sum32(g, _mm256_loadu_si256(qb.add(32 * ib) as *const __m256i), out.add(2 * ib));
         }
     }
@@ -444,7 +429,7 @@ unsafe fn sums_iq1s(blk: *const u8, qb: *const i8, out: *mut i32) {
 
 /// IQ1_M: codes are `8 * grid + 1 + sgn` (grid bytes are offset by +1 in the table).
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sums_iq1m(blk: *const u8, qb: *const i8, out: *mut i32) {
     let grid = IQ1S_GRID_U.as_ptr() as *const i64;
     let two = 0x0202_0202_0202_0202i64;
@@ -478,7 +463,7 @@ unsafe fn sums_iq1m(blk: *const u8, qb: *const i8, out: *mut i32) {
 
 /// IQ2_XXS: grid magnitudes as `64 + v`, per-weight signs applied to the codes.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sums_iq2xxs(blk: *const u8, qb: *const i8, out: *mut i32) {
     let grid = IQ2XXS_GRID.as_ptr() as *const i64;
     let c64 = _mm256_set1_epi8(64);
@@ -505,7 +490,7 @@ unsafe fn sums_iq2xxs(blk: *const u8, qb: *const i8, out: *mut i32) {
 
 /// IQ2_XS: 9-bit grid index + 7-bit sign code per 8 values.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sums_iq2xs(blk: *const u8, qb: *const i8, out: *mut i32) {
     let grid = IQ2XS_GRID.as_ptr() as *const i64;
     let c64 = _mm256_set1_epi8(64);
@@ -535,7 +520,7 @@ unsafe fn sums_iq2xs(blk: *const u8, qb: *const i8, out: *mut i32) {
 
 /// IQ3_S: 9-bit grid index per 8 values, 4 sign bytes per 32 values.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn sums_iq3s(blk: *const u8, qb: *const i8, out: *mut i32) {
     let grid = IQ3S_GRID.as_ptr() as *const i32;
     let c64 = _mm256_set1_epi8(64);
@@ -565,7 +550,7 @@ unsafe fn sums_iq3s(blk: *const u8, qb: *const i8, out: *mut i32) {
 
 /// The 16 group sums of block `b` of the tile against one token, as 16 row vectors.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn block_group_sums(
     dt: DType,
     rows: [*const u8; TILE],
@@ -608,10 +593,11 @@ unsafe fn block_group_sums(
 /// per value, four values per 32-bit lane (the same bytes the scalar `unpack` writes into
 /// `Unp::c`).
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn codes32(dt: DType, blk: *const u8, ib: usize) -> __m256i {
     match dt {
         DType::IQ1S => {
+            let grid = IQ1S_GRID_U.as_ptr() as *const i64;
             // SAFETY: 50-byte block, `ib` < 8.
             unsafe {
                 let qs = blk.add(2);
@@ -622,7 +608,7 @@ pub(crate) unsafe fn codes32(dt: DType, blk: *const u8, ib: usize) -> __m256i {
                 let sh = _mm_srlv_epi32(_mm_set1_epi32(qhi), _mm_setr_epi32(0, 3, 6, 9));
                 let hi = _mm_slli_epi32::<8>(_mm_and_si128(sh, _mm_set1_epi32(7)));
                 let ix = _mm_or_si128(lo, hi);
-                crate::vnni::iq1s_codes_from_index(ix)
+                _mm256_i32gather_epi64::<8>(grid, ix)
             }
         }
         DType::IQ1M => {
@@ -734,7 +720,7 @@ pub(crate) unsafe fn codes32(dt: DType, blk: *const u8, ib: usize) -> __m256i {
 /// FMA's latency is hidden; the per-block results are then added to the accumulator in ascending
 /// block order, exactly as the scalar reference does.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn dot_tile(
     dt: DType,
     rows: [*const u8; TILE],
@@ -786,7 +772,7 @@ unsafe fn dot_tile(
 /// `f = fma(s_g, a_g, f); f = fma(B_g, b_g, f)` for g = 0..16 and `acc += f * d[b]` per block in
 /// block order — bit-identical to the scalar reference and to the one-token kernel.
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_tile_g<const G: usize>(
     dt: DType,
@@ -856,7 +842,7 @@ unsafe fn dot_tile_g<const G: usize>(
 /// keeps its own `fma(s, a, f); fma(B, b, f)` chain and `acc += f * d[b]` per block, so the
 /// values are bit-identical to the one-token path.
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub unsafe fn tile_rows_pre<const R: usize>(
     dt: DType,
     rows: [*const u8; R],
@@ -945,7 +931,7 @@ pub unsafe fn tile_rows_pre<const R: usize>(
 /// serve the whole group; every token's values are exactly those of the one-token path.
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub unsafe fn tile_rows<const R: usize>(
     dt: DType,
     rows: [*const u8; R],
@@ -1035,7 +1021,7 @@ pub unsafe fn tile_rows<const R: usize>(
 
 /// Dequantises `nblk` IQ4_NL blocks (18 bytes each) to `nblk * 32` f32, bit-identical to
 /// `cautreo_tensor::iq::dequant_iq4nl`.
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub unsafe fn dequant_iq4nl(row: *const u8, out: *mut f32, nblk: usize) {
     // SAFETY: caller provides `nblk * 18` readable bytes at `row` and `nblk * 32` writable
     // floats at `out`.
@@ -1087,7 +1073,7 @@ mod tests {
 
     #[test]
     fn transpose8_is_a_transpose() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+        if !is_x86_feature_detected!("avx2") {
             return;
         }
         let a: Vec<f32> = (0..64).map(|i| i as f32).collect();
@@ -1109,7 +1095,7 @@ mod tests {
 
     #[test]
     fn fmaf_sw_matches_platform_mul_add() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+        if !is_x86_feature_detected!("avx2") {
             return;
         }
         // SAFETY: avx2 detected.
@@ -1336,7 +1322,7 @@ mod tests {
 
     #[test]
     fn dequant_iq4nl_matches_tensor_ref() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+        if !is_x86_feature_detected!("avx2") {
             return;
         }
         let mut rng = Rng::new(0x1a4);

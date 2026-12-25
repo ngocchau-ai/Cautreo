@@ -8,6 +8,7 @@ pub mod hf;
 pub mod safetensors;
 pub mod spm;
 pub mod tokenizer;
+pub mod z3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TensorInfo {

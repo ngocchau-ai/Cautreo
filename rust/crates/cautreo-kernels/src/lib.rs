@@ -13,15 +13,19 @@ pub mod fast;
 mod kquant_avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod vnni;
-
+/// Hardware-FMA IQ chain (`CAUTREO_IQ_FMA=1`) and the IQ1_S code-expansion mode
+/// (`CAUTREO_IQ1S_SHUF`), from cautreo-iqm2.
 #[cfg(target_arch = "x86_64")]
-pub use vnni::{iq1s_bench_codes, iq1s_set_mode};
-
+pub use vnni::{iq1s_bench_codes, iq1s_set_mode, iq1s_shuf, iq_fma_set};
 mod iq_tables;
 #[cfg(target_arch = "x86_64")]
 pub mod amx;
 pub mod packed;
 pub mod parallel;
+/// Opt-in MoE-path profiler counters (`CAUTREO_MOE_PROF=1`).
+pub mod mprof;
+/// QSA indexer score scan (bit-exact AVX2 + FMA reduction variants).
+pub mod qsa;
 pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]

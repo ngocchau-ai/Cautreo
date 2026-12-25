@@ -1,14 +1,5 @@
 //! Generic decoder. CONTRACT (WS0): `ModelConfig` + `Model`; WS3 owns implementations.
 
-/// Reads an environment knob once per process (one `OnceLock` per call site), so hot paths
-/// never call `std::env::var` per layer or per token.
-macro_rules! env_once {
-    ($t:ty, $e:expr) => {{
-        static V: std::sync::OnceLock<$t> = std::sync::OnceLock::new();
-        *V.get_or_init(|| $e)
-    }};
-}
-
 pub mod prof;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +68,7 @@ pub mod decoder;
 pub mod ffn_probe;
 #[cfg(test)]
 mod hf_families;
+pub mod kv1k;
 pub mod layers;
 pub mod moe;
 pub mod prompt_cache;
@@ -88,6 +80,6 @@ pub mod testutil;
 
 pub use config::{config_from_source, RopeStyle, Scalars};
 pub use decoder::{DecoderModel, Mark, Snapshot};
-pub use qwen4::{Q4Mark, Qwen4Model};
+pub use qwen4::{MtpCache, MtpMark, Q4Mark, Qwen4Model};
 pub use prompt_cache::{PromptCache, Reply};
 pub use layers::{AttnKind, LayerPlan, LinearShape};

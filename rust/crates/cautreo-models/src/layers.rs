@@ -304,6 +304,14 @@ impl LinearState {
     pub fn bytes(&self) -> usize {
         (self.s.len() + self.conv.len()) * 4
     }
+    /// Raw recurrent matrix (`[n_v_heads][d_k][d_v]`, f32 LE on disk) and conv history.
+    pub fn parts(&self) -> (&[f32], &[f32]) {
+        (&self.s, &self.conv)
+    }
+    /// Rebuilds a linear state from its two raw f32 buffers (state-file load).
+    pub fn from_parts(s: Vec<f32>, conv: Vec<f32>) -> Self {
+        LinearState { s, conv }
+    }
     /// The state is written once here (not left to lazily-zeroed pages), so the first prefill
     /// does not pay the page faults inside its timed, parallel recurrence.
     pub fn new(sh: &LinearShape) -> Self {

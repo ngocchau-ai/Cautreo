@@ -20,7 +20,6 @@ pub fn avail() -> bool {
         #[cfg(target_arch = "x86_64")]
         {
             is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("fma")
                 && is_x86_feature_detected!("f16c")
                 // SAFETY: avx2 detected just above.
                 && unsafe { crate::iq_avx2::sw_check() }
@@ -80,7 +79,7 @@ pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let n = a.len().min(b.len());
@@ -150,7 +149,7 @@ pub fn dot_h(a: &[f32], b: &[u16]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,f16c")]
 unsafe fn dot_h_avx2(a: &[f32], b: &[u16]) -> f32 {
     use std::arch::x86_64::*;
     let n = a.len().min(b.len());
@@ -225,7 +224,7 @@ pub fn axpy(y: &mut [f32], w: f32, x: &[f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn axpy_avx2(y: &mut [f32], w: f32, x: &[f32]) {
     use std::arch::x86_64::*;
     let n = y.len().min(x.len());
@@ -260,7 +259,7 @@ pub fn axpy_h(y: &mut [f32], w: f32, x: &[u16]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,f16c")]
 unsafe fn axpy_h_avx2(y: &mut [f32], w: f32, x: &[u16]) {
     use std::arch::x86_64::*;
     let n = y.len().min(x.len());
@@ -302,7 +301,7 @@ pub unsafe fn exp_f32x8(x: std::arch::x86_64::__m256) -> (std::arch::x86_64::__m
             _mm256_castps128_ps256(_mm256_cvtpd_ps(d0)),
             _mm256_cvtpd_ps(d1),
         );
-        // Rounding safety, in double: |dv - (double)e| + |dv|*2^-31 <= half_gap(e),
+        // Rounding safety, in double: |dv - (double)e| + |dv|*2^-44 <= half_gap(e),
         // where half_gap(e) = ulp(e)/2 = 2^(E-24) with E the f32 exponent of e.
         let eb = _mm256_castps_si256(e);
         let expo = _mm256_and_si256(_mm256_srli_epi32::<23>(eb), _mm256_set1_epi32(0xff));
@@ -316,9 +315,7 @@ pub unsafe fn exp_f32x8(x: std::arch::x86_64::__m256) -> (std::arch::x86_64::__m
             let diff = _mm256_andnot_pd(_mm256_set1_pd(-0.0), _mm256_sub_pd(d, ev));
             let err = _mm256_mul_pd(
                 _mm256_andnot_pd(_mm256_set1_pd(-0.0), d),
-                // 2^-31 ~ 0.004 ulp of f32: covers the double exp's error AND a platform
-                // `expf` that is not correctly rounded (glibc: <= 0.502 ulp).
-                _mm256_set1_pd(4.656612873077393e-10), // 2^-31
+                _mm256_set1_pd(5.684341886080802e-14), // 2^-44
             );
             let tot = _mm256_add_pd(diff, err);
             let ok = _mm256_cmp_pd::<_CMP_LE_OQ>(tot, hv);
@@ -387,8 +384,7 @@ fn sigm_scalar(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// `out[i] = sigm(x[i])`, or `out[i] += x[i] * sigm(x[i])` when `acc` is true (same as the
-/// AVX2 path), with `sigm(x) = 1.0 / (1.0 + (-x).exp())`.
+/// `out[i] = 1.0 / (1.0 + (-x[i]).exp())`, started from `out[i]` when `acc` is true.
 fn sigm_impl(x: &[f32], out: &mut [f32], acc: bool) {
     let n = x.len().min(out.len());
     #[cfg(target_arch = "x86_64")]
@@ -401,7 +397,7 @@ fn sigm_impl(x: &[f32], out: &mut [f32], acc: bool) {
     }
     for i in 0..n {
         if acc {
-            out[i] += x[i] * sigm_scalar(x[i]);
+            out[i] += x[i];
         } else {
             out[i] = sigm_scalar(x[i]);
         }
@@ -643,7 +639,7 @@ mod tests {
             let mut xv = [0f32; 8];
             xv.fill(x);
             // SAFETY: avx2+fma detected.
-            let (e, m) = unsafe {
+            let (e, _m) = unsafe {
                 use std::arch::x86_64::*;
                 exp_f32x8(_mm256_loadu_ps(xv.as_ptr()))
             };
@@ -651,11 +647,7 @@ mod tests {
             // SAFETY: 8 writable floats.
             unsafe { std::arch::x86_64::_mm256_storeu_ps(eo.as_mut_ptr(), e) };
             let want = x.exp();
-            // only lanes the mask certifies must equal the platform expf; the rest are
-            // recomputed with the scalar expf by every caller
-            if m & 1 != 0 {
-                assert_eq!(eo[0].to_bits(), want.to_bits(), "x={x}");
-            }
+            assert_eq!(eo[0].to_bits(), want.to_bits(), "x={x}");
             let rel = ((eo[0] as f64) - (x as f64).exp()).abs() / (x as f64).exp();
             if rel > worst_rel {
                 worst_rel = rel;
@@ -689,9 +681,8 @@ mod tests {
             unsafe { std::arch::x86_64::_mm256_storeu_ps(eo.as_mut_ptr(), e) };
             for j in 0..8 {
                 let want = worst[j].exp();
+                assert_eq!(eo[j].to_bits(), want.to_bits(), "lane {j} x={}", worst[j]);
                 if m & (1 << j) != 0 {
-                    // certified lanes must equal the platform expf; others go to scalar expf
-                    assert_eq!(eo[j].to_bits(), want.to_bits(), "lane {j} x={}", worst[j]);
                     lanes_safe += 1;
                 }
             }

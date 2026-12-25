@@ -334,6 +334,12 @@ thread_local! {
     static XQ: std::cell::RefCell<XQ8K> = std::cell::RefCell::new(XQ8K::default());
 }
 
+/// Runs `f` with this thread's reusable quantised-activation buffer. Lets a caller quantise one
+/// activation and run several `matmul_q` on it without touching the thread-local directly.
+pub fn with_xq8k<R>(f: impl FnOnce(&mut XQ8K) -> R) -> R {
+    XQ.with(|c| f(&mut c.borrow_mut()))
+}
+
 /// `y_t = W x_t` for every token in `xs` (`ys[t][r]`, ld = rows of `w`).
 fn rows_many(w: &WeightView<'_>, xs: &[XTok<'_>], out: &mut dyn FnMut(usize, usize, f32), force_ref: bool) {
     if crate::iq::is_iq(w.dtype) {
@@ -482,10 +488,19 @@ fn rows_many(w: &WeightView<'_>, xs: &[XTok<'_>], out: &mut dyn FnMut(usize, usi
 /// `y = W x` for a Q4_K / Q6_K weight through the int8 path.
 pub fn matvec(w: &WeightView<'_>, x: &[f32], y: &mut [f32], force_ref: bool) {
     assert!(is_kquant(w.dtype) && x.len() == w.cols && y.len() == w.rows);
+    let prof = crate::mprof::on();
     XQ.with(|c| {
         let mut g = c.borrow_mut();
+        let tq = if prof { Some(std::time::Instant::now()) } else { None };
         g.quantize(x, 1);
+        if let Some(t) = tq {
+            crate::mprof::tl_quant_add(t.elapsed().as_nanos() as u64);
+        }
+        let tk = if prof { Some(std::time::Instant::now()) } else { None };
         rows_many(w, &[g.tok(0)], &mut |_, r, v| y[r] = v, force_ref);
+        if let Some(t) = tk {
+            crate::mprof::tl_kernel_add(t.elapsed().as_nanos() as u64);
+        }
     })
 }
 
@@ -504,7 +519,61 @@ pub unsafe fn matmul(w: &WeightView<'_>, xs: &[f32], n: usize, ys: *mut f32, ld:
     })
 }
 
-/// `matmul` on activations already quantised (`XQ8K::quantize` or block-parallel
+/// `matmul_q` on tokens `[tok0, tok0 + n)` of `xq` (for callers that hold one quantised buffer
+/// for several experts and hand each expert's rows to a banded worker).
+///
+/// # Safety
+/// As for [`matmul_q`]; `xq` holds at least `tok0 + n` tokens of `w.cols` values.
+pub unsafe fn matmul_q_at(
+    w: &WeightView<'_>,
+    xq: &XQ8K,
+    tok0: usize,
+    n: usize,
+    ys: *mut f32,
+    ld: usize,
+    force_ref: bool,
+) {
+    assert!(is_kquant(w.dtype) && xq.cols == w.cols && xq.q.len() >= (tok0 + n) * w.cols);
+    let toks: Vec<XTok<'_>> = (tok0..tok0 + n).map(|t| xq.tok(t)).collect();
+    let rb = w.row_bytes();
+    static BAND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let band = *BAND.get_or_init(|| std::env::var("CAUTREO_KQ_BAND").ok().and_then(|v| v.parse().ok()).unwrap_or(32));
+    let mut r0 = 0;
+    while r0 < w.rows {
+        let len = band.min(w.rows - r0);
+        let sub = WeightView { dtype: w.dtype, rows: len, cols: w.cols, bytes: &w.bytes[r0 * rb..(r0 + len) * rb] };
+        // SAFETY: caller contract, ys writable at t*ld + r for r < rows.
+        rows_many(&sub, &toks, &mut |t, r, v| unsafe { *ys.add(t * ld + r0 + r) = v }, force_ref);
+        r0 += len;
+    }
+}
+
+/// Quantises `xs` (`n` tokens of `cols`) into `xq`, splitting the 256-value blocks over
+/// `parallel::run_chunks` (`threads` chunks). Same values as `XQ8K::quantize` (blocks are
+/// independent); lets a caller quantise once and share the buffer across row-banded workers.
+pub fn quantize_par(xq: &mut XQ8K, xs: &[f32], n: usize, threads: usize) {
+    xq.prepare(xs, n);
+    let nb = xs.len() / QK;
+    let t = threads.max(1).min(nb).max(1);
+    if t == 1 {
+        // SAFETY: `prepare` sized every block; one chunk owns all of them.
+        unsafe { xq.raw().quant_blocks(xs, 0..nb) };
+        return;
+    }
+    struct Raw(crate::kquant::XQRaw);
+    // SAFETY: chunks write disjoint block ranges only (the contract of `quant_blocks`).
+    unsafe impl Sync for Raw {}
+    let raw = Raw(xq.raw());
+    let raw = &raw;
+    crate::parallel::run_chunks(t, &move |ci| {
+        let a = nb * ci / t;
+        let b = nb * (ci + 1) / t;
+        // SAFETY: block range [a, b) is this chunk's alone and inside the prepared buffers.
+        unsafe { raw.0.quant_blocks(xs, a..b) };
+    });
+}
+
+/// `matmul_q` on activations already quantised (`XQ8K::quantize` or block-parallel
 /// `quant_blocks`), so a row-split over threads quantises once instead of once per thread.
 ///
 /// # Safety

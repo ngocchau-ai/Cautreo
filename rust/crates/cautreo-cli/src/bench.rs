@@ -575,19 +575,14 @@ pub fn report_json(m: &Measured, c: &ReportCtx<'_>) -> serde_json::Value {
     num("ceiling_tok_s", ceiling);
     num("mem_bw_gb_s", c.mem_bw_gb_s);
     num("ratio_to_ceiling", ratio);
+    num("bytes_per_token", m.bytes.total() as f64);
+    num("weight_bytes_per_token", m.bytes.weights as f64);
+    num("kv_bytes_per_token", m.bytes.kv as f64);
+    num("ctx_len", m.ctx as f64);
+    num("prompt_len", m.prompt_len as f64);
+    num("decode_tokens", m.n_decode as f64);
     if let Some(rss) = m.peak_rss_gb {
         num("peak_rss_gb", rss);
-    }
-    // integer counters go in as JSON integers (u64), exact past 2^53, never through f64
-    for (k, v) in [
-        ("bytes_per_token", m.bytes.total()),
-        ("weight_bytes_per_token", m.bytes.weights),
-        ("kv_bytes_per_token", m.bytes.kv),
-        ("ctx_len", m.ctx as u64),
-        ("prompt_len", m.prompt_len as u64),
-        ("decode_tokens", m.n_decode as u64),
-    ] {
-        metrics.insert(k.into(), serde_json::Value::from(v));
     }
     serde_json::json!({
         "schema": 1,

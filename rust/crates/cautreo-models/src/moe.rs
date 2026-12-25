@@ -573,14 +573,260 @@ pub fn moe_ffn_batch(
     // A/B switch (`CAUTREO_MOE_GROUP=0`): skip the per-expert grouping and run the
     // ungrouped pooled-matvec path (one matvec per (token, expert) choice), for measuring
     // what the expert grouping buys. Output is the same bits either way.
-    let group_on = env_once!(bool, std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0"));
+    let group_on = std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0");
+    // Fine banded work-stealing (`CAUTREO_MOE_FINE=0` restores the one-job-per-expert loop):
+    // each expert's gate/up and down are split into row bands so the pool's tail is a band, not
+    // a whole expert. Rows are independent in the kernel, so the values are bit-identical.
+    // Only for decode-sized batches (`n <= CAUTREO_MOE_FINE_MAX`, default 8): prefill already
+    // has long per-expert jobs, and banding there only adds per-band quantise/copy work.
+    let fine_max = std::env::var("CAUTREO_MOE_FINE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+    let fine_on = std::env::var("CAUTREO_MOE_FINE").as_deref() != Ok("0") && n <= fine_max && n > 0;
     let _sp2e = crate::prof::span2(9);
-    if group_on
+    if fine_on
+        && group_on
         && be.kquant_mode() == Some(false)
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"))
+        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0")
+    {
+        let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
+        order.sort_by_key(|&e| std::cmp::Reverse(users[e].len()));
+        struct Ej {
+            e: usize,
+            m: usize,
+            xoff: usize,
+            goff: usize,
+            aoff: usize,
+        }
+        let mut ej: Vec<Ej> = Vec::with_capacity(order.len());
+        let (mut xoff, mut goff, mut aoff) = (0usize, 0usize, 0usize);
+        for &e in &order {
+            let m = users[e].len();
+            ej.push(Ej { e, m, xoff, goff, aoff });
+            xoff += m * d;
+            goff += 2 * m * f;
+            aoff += m * f;
+        }
+        // x: the activation rows of every expert (also reused as the down output buffer after
+        // phase A); gbu: gate+up rows; acts: silu(gate)*up rows.
+        let mut xall = vec![0f32; xoff];
+        for j in &ej {
+            for (r, &(t, _)) in users[j.e].iter().enumerate() {
+                xall[j.xoff + r * d..j.xoff + (r + 1) * d].copy_from_slice(&h[t * d..(t + 1) * d]);
+            }
+        }
+        let mut gbu = vec![0f32; goff];
+        let mut acts = vec![0f32; aoff];
+        let band = |name: &str, def: usize| -> usize {
+            std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(def)
+        };
+        let band_gu = band("CAUTREO_MOE_BAND_GU", 128);
+        let band_dn = band("CAUTREO_MOE_BAND_DN", 512);
+        let mut items_gu: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, _) in ej.iter().enumerate() {
+            let mut lo = 0;
+            while lo < f {
+                let hi = (lo + band_gu).min(f);
+                items_gu.push((i, lo, hi));
+                lo = hi;
+            }
+        }
+        let mut items_dn: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, _) in ej.iter().enumerate() {
+            let mut lo = 0;
+            while lo < d {
+                let hi = (lo + band_dn).min(d);
+                items_dn.push((i, lo, hi));
+                lo = hi;
+            }
+        }
+        struct Yp(*mut f32);
+        // SAFETY: every (token, choice) slot of `ys` is written by exactly one expert item.
+        unsafe impl Sync for Yp {}
+        impl Yp {
+            fn at(&self, i: usize) -> *mut f32 {
+                self.0.wrapping_add(i)
+            }
+        }
+        let yp = Yp(ys.as_mut_ptr());
+        // Quantise every expert's activation rows once per phase (the same values each band
+        // would compute on its own), then let the row bands read the shared buffer.
+        let mut xq = cautreo_kernels::kquant::XQ8K::default();
+        struct Ptrs {
+            gbu: *mut f32,
+            xall: *mut f32,
+        }
+        // SAFETY: each item writes a disjoint row band of its expert's buffers; the caller waits
+        // for all items of a phase before the buffers are read again.
+        unsafe impl Sync for Ptrs {}
+        impl Ptrs {
+            fn g(&self, i: usize) -> *mut f32 {
+                self.gbu.wrapping_add(i)
+            }
+            fn x(&self, i: usize) -> *mut f32 {
+                self.xall.wrapping_add(i)
+            }
+        }
+        let ptrs = Ptrs { gbu: gbu.as_mut_ptr(), xall: xall.as_mut_ptr() };
+        let err = std::sync::Mutex::new(None::<String>);
+        let tp = std::time::Instant::now();
+        let mp = cautreo_kernels::mprof::on();
+        let mut busy_acc = 0u64;
+        let th_all = be.threads().max(1);
+        if mp {
+            cautreo_kernels::mprof::PAR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_JOBS.fetch_add((items_gu.len() + items_dn.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // ---- phase A: gate/up ----
+        let xq_tokens = xoff / d;
+        cautreo_kernels::kquant::quantize_par(&mut xq, &xall, xq_tokens, th_all);
+        {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let th = th_all.min(items_gu.len()).max(1);
+            let ph_t0 = if mp { Some(std::time::Instant::now()) } else { None };
+            if mp {
+                cautreo_kernels::mprof::PAR_TH.fetch_add(th as u64, std::sync::atomic::Ordering::Relaxed);
+                busy_acc = cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed);
+            }
+            let xq = &xq;
+            cautreo_kernels::parallel::run_chunks(th, &|_| {
+                loop {
+                    let wk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(i, lo, hi)) = items_gu.get(wk) else { break };
+                    let j = &ej[i];
+                    let (e, m) = (j.e, j.m);
+                    let r = (|| -> Result<(), String> {
+                        let vg = view(&layer.gate, gb, e, f, d)?;
+                        let vu = view(&layer.up, ub, e, f, d)?;
+                        let rb = vg.row_bytes();
+                        let sub_g = WeightView { dtype: vg.dtype, rows: hi - lo, cols: d, bytes: &vg.bytes[lo * rb..hi * rb] };
+                        let sub_u = WeightView { dtype: vu.dtype, rows: hi - lo, cols: d, bytes: &vu.bytes[lo * rb..hi * rb] };
+                        let t0 = if mp { Some(std::time::Instant::now()) } else { None };
+                        // SAFETY: rows [lo, hi) of this expert's gate/up are written by this item
+                        // only (items partition the row range); tokens [tok0, tok0+m) of `xq`
+                        // hold this expert's activation rows.
+                        let tok0 = j.xoff / d;
+                        unsafe {
+                            cautreo_kernels::kquant::matmul_q_at(&sub_g, xq, tok0, m, ptrs.g(j.goff + lo), f, false);
+                            cautreo_kernels::kquant::matmul_q_at(&sub_u, xq, tok0, m, ptrs.g(j.goff + m * f + lo), f, false);
+                        }
+                        if let Some(t) = t0 {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            cautreo_kernels::mprof::tl_gu_add(ns, 3);
+                            cautreo_kernels::mprof::tl_dt_add(ns, cautreo_kernels::mprof::dt_tag(vg.dtype));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        break;
+                    }
+                }
+            });
+            if let Some(t0) = ph_t0 {
+                // phase tail: threads * wall - busy, i.e. idle time at the end of this phase
+                let wall = t0.elapsed().as_nanos() as u64;
+                let busy = cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(busy_acc);
+                let cap = wall * th as u64;
+                let tail = cap.saturating_sub(busy);
+                cautreo_kernels::mprof::PHASE_TAIL_NS.fetch_add(tail, std::sync::atomic::Ordering::Relaxed);
+                cautreo_kernels::mprof::PHASE_TAIL_A_NS.fetch_add(tail, std::sync::atomic::Ordering::Relaxed);
+                cautreo_kernels::mprof::PHASE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Some(e) = err.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(e);
+        }
+        // silu(gate)*up per expert (cheap: k*m*f floats)
+        for j in &ej {
+            let m = j.m;
+            let (g, u) = gbu[j.goff..j.goff + 2 * m * f].split_at_mut(m * f);
+            for r in 0..m {
+                be.silu_mul(&mut g[r * f..(r + 1) * f], &u[r * f..(r + 1) * f]);
+            }
+            crate::ffn_probe::hist_rows(layer_idx, 0, m, f, g);
+            crate::ffn_probe::nskip_rows(m, f, g);
+            acts[j.aoff..j.aoff + m * f].copy_from_slice(g);
+        }
+        // ---- phase B: down ----
+        let aq_tokens = aoff / f;
+        cautreo_kernels::kquant::quantize_par(&mut xq, &acts, aq_tokens, th_all);
+        {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let th = th_all.min(items_dn.len()).max(1);
+            let ph_t0 = if mp { Some(std::time::Instant::now()) } else { None };
+            let busy_b = if mp { cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+            if mp {
+                cautreo_kernels::mprof::PAR_TH.fetch_add(th as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let xq = &xq;
+            cautreo_kernels::parallel::run_chunks(th, &|_| {
+                loop {
+                    let wk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(i, lo, hi)) = items_dn.get(wk) else { break };
+                    let j = &ej[i];
+                    let (e, m) = (j.e, j.m);
+                    let r = (|| -> Result<(), String> {
+                        let vd = view(&layer.down, db, e, d, f)?;
+                        let rb = vd.row_bytes();
+                        let sub = WeightView { dtype: vd.dtype, rows: hi - lo, cols: f, bytes: &vd.bytes[lo * rb..hi * rb] };
+                        let t0 = if mp { Some(std::time::Instant::now()) } else { None };
+                        // SAFETY: rows [lo, hi) of this expert's down output are written by this
+                        // item only; tokens [tok0, tok0+m) of `xq` hold its silu(gate)*up rows.
+                        let tok0 = j.aoff / f;
+                        unsafe {
+                            cautreo_kernels::kquant::matmul_q_at(&sub, xq, tok0, m, ptrs.x(j.xoff + lo), d, false);
+                        }
+                        if let Some(t) = t0 {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            cautreo_kernels::mprof::tl_gu_add(ns, 1);
+                            cautreo_kernels::mprof::tl_dt_add(ns, cautreo_kernels::mprof::dt_tag(vd.dtype));
+                        }
+                        // copy this band's rows into every (token, choice) slot of the expert
+                        for (rr, &(t, ii)) in users[e].iter().enumerate() {
+                            // SAFETY: slot (t, ii) belongs to this expert only, and rows
+                            // [lo, hi) of it are written by this item only.
+                            let dst = unsafe { std::slice::from_raw_parts_mut(yp.at((t * k + ii) * d + lo), hi - lo) };
+                            dst.copy_from_slice(&xall[j.xoff + rr * d + lo..j.xoff + rr * d + hi]);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        break;
+                    }
+                }
+            });
+            if let Some(t0) = ph_t0 {
+                let wall = t0.elapsed().as_nanos() as u64;
+                let busy = cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(busy_b);
+                let tail = (wall * th as u64).saturating_sub(busy);
+                cautreo_kernels::mprof::PHASE_TAIL_NS.fetch_add(tail, std::sync::atomic::Ordering::Relaxed);
+                cautreo_kernels::mprof::PHASE_TAIL_B_NS.fetch_add(tail, std::sync::atomic::Ordering::Relaxed);
+                cautreo_kernels::mprof::PHASE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        stats::T_PAR.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if mp {
+            let wall = tp.elapsed().as_nanos() as u64;
+            let work = cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(busy_acc);
+            cautreo_kernels::mprof::PAR_WALL_NS.fetch_add(wall, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_CAPACITY_NS.fetch_add(wall * th_all as u64, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_WORK_NS.fetch_add(work, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        let _ = (&gbu, &acts, &xall);
+    }
+    if !fine_on
+        && group_on
+        && be.kquant_mode() == Some(false)
+        && kq(layer.gate.info.dtype)
+        && kq(layer.up.info.dtype)
+        && kq(layer.down.info.dtype)
+        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0")
     {
         let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
         order.sort_by_key(|&e| std::cmp::Reverse(users[e].len()));
@@ -597,11 +843,28 @@ pub fn moe_ffn_batch(
         let err = std::sync::Mutex::new(None::<String>);
         let th = be.threads().max(1).min(order.len()).max(1);
         let tp = std::time::Instant::now();
-        cautreo_kernels::parallel::run_chunks(th, &|_| {
+        let mp = cautreo_kernels::mprof::on();
+        if mp {
+            cautreo_kernels::mprof::PAR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_JOBS.fetch_add(order.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_TH.fetch_add(th as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let par_experts = std::sync::atomic::AtomicU64::new(0);
+        let busy_before = if mp { cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        cautreo_kernels::parallel::run_chunks(th, &|ci| {
+            if mp && ci < 64 {
+                cautreo_kernels::mprof::PAR_CHUNK_JOBS[ci].fetch_add(0, std::sync::atomic::Ordering::Relaxed);
+            }
             let (mut xs, mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(&e) = order.get(j) else { break };
+                if mp {
+                    par_experts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci < 64 {
+                        cautreo_kernels::mprof::PAR_CHUNK_JOBS[ci].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 let us = &users[e];
                 let m = us.len();
                 xs.clear();
@@ -617,16 +880,29 @@ pub fn moe_ffn_batch(
                     // gate and up share the same activation rows: quantise them once and run both
                     // through `matmul_q` (same bits as two `matmul` calls, which quantise each).
                     // SAFETY: g/u/dn hold m rows of f/f/d floats, owned by this worker.
+                    let mp = cautreo_kernels::mprof::on();
+                    let t0 = if mp { Some(std::time::Instant::now()) } else { None };
                     unsafe {
                         cautreo_kernels::kquant::matmul2_q(&vg, &vu, &xs, m, g.as_mut_ptr(), f, u.as_mut_ptr(), f);
+                    }
+                    if let Some(t) = t0 {
+                        let ns = t.elapsed().as_nanos() as u64;
+                        cautreo_kernels::mprof::tl_gu_add(ns, 3);
+                        cautreo_kernels::mprof::tl_dt_add(ns, cautreo_kernels::mprof::dt_tag(vg.dtype));
                     }
                     for r in 0..m {
                         be.silu_mul(&mut g[r * f..(r + 1) * f], &u[r * f..(r + 1) * f]);
                     }
                     crate::ffn_probe::hist_rows(layer_idx, 0, m, f, &g);
                     crate::ffn_probe::nskip_rows(m, f, &mut g);
+                    let t1 = if mp { Some(std::time::Instant::now()) } else { None };
                     // SAFETY: as above.
                     unsafe { cautreo_kernels::kquant::matmul(&vd, &g, m, dn.as_mut_ptr(), d, false) };
+                    if let Some(t) = t1 {
+                        let ns = t.elapsed().as_nanos() as u64;
+                        cautreo_kernels::mprof::tl_gu_add(ns, 1);
+                        cautreo_kernels::mprof::tl_dt_add(ns, cautreo_kernels::mprof::dt_tag(vd.dtype));
+                    }
                     Ok(())
                 })();
                 if let Some(tk) = tk {
@@ -644,6 +920,14 @@ pub fn moe_ffn_batch(
             }
         });
         stats::T_PAR.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if mp {
+            let wall = tp.elapsed().as_nanos() as u64;
+            let gsum = cautreo_kernels::mprof::CHUNK_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(busy_before);
+            cautreo_kernels::mprof::PAR_WALL_NS.fetch_add(wall, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_CAPACITY_NS.fetch_add(wall * th as u64, std::sync::atomic::Ordering::Relaxed);
+            cautreo_kernels::mprof::PAR_WORK_NS.fetch_add(gsum, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = par_experts.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
@@ -653,8 +937,8 @@ pub fn moe_ffn_batch(
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"));
-    let mv_max: usize = if done_par || !group_on { usize::MAX } else { env_once!(usize, std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4)) };
+        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0");
+    let mv_max: usize = if done_par || !group_on { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
     let small: Vec<(usize, usize, usize)> = users
         .iter()
         .enumerate()

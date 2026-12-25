@@ -4,18 +4,22 @@
 //! hash embedding (a large table of 128-wide rows read in place from the memory-mapped file, so
 //! only the rows a token hashes to are ever paged in).
 //!
-//! Ported from the llama.cpp `qwen4exp` graph (MIT). With <= 2048 cached tokens the QSA sparse
-//! attention selector keeps every cell, so plain causal attention is used and is exact. Past
-//! 2048 tokens the QSA selector runs when the file has the indexer tensors (context up to
-//! `CAUTREO_Q4_MAX_CTX`, default 32768); without them longer contexts are refused, unless
-//! `CAUTREO_Q4_DENSE=1` forces dense attention (not the reference model's output; warned once).
-use crate::attention::{attend_par, kv_push, AttnShape};
+//! Ported from the llama.cpp `qwen4exp` graph (MIT). Token-by-token; with <= 512 pooled QSA
+//! blocks (2048 tokens) every cell is selected, so plain causal attention is exact there; longer
+//! contexts go through the QSA top-k cell selection (`qsa_cells`).
+//!
+//! `CAUTREO_KV1` turns the full-attention layers into a split cache: the newest `w` positions
+//! stay f16, older ones live in a 1-bit plane (`KvWin`/`Kv1`), optionally per-head rotated.
+//! `save_state_file`/`load_state_file` write and read the full post-prefill state of a set of
+//! sessions (`C4ST` format, little-endian; see the metadata `layout` string).
+use crate::attention::{attend_par, kv_push, AttnShape, Kv1, KvWin, Rot};
 use crate::config::RopeStyle;
 use crate::decoder::{find, load_mat};
 use crate::layers::{linear_prefill, linear_step_th, LinearParams, LinearShape, LinearState};
 use crate::moe::{moe_ffn, moe_ffn_batch, ExpertStore, MoeLayer};
 use crate::rope::{rope_heads_ext, RopeParams};
 use crate::{Arch, Model, ModelConfig, MoeConfig, State};
+use cautreo_formats::z3::Z3Table;
 use cautreo_formats::{MetaValue, ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
 use cautreo_tensor::WeightView;
@@ -40,6 +44,7 @@ impl CachePtrs {
     }
 }
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// QSA selects every cell up to this many cached tokens (512 blocks of 4 + tail).
@@ -145,19 +150,23 @@ const QSA_TOP: usize = 2048 / QSA_POOL;
 
 fn qsa_dense() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1");
-        if on {
-            eprintln!("cautreo: CAUTREO_Q4_DENSE=1: dense attention past 2048 tokens, output is NOT the reference model's (QSA)");
-        }
-        on
-    })
+    *ON.get_or_init(|| std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1"))
 }
 
 /// `true` when the per-session parts of `step_multi` must run sequentially (`CAUTREO_SESS_PAR=0`).
 fn sess_par_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("CAUTREO_SESS_PAR").as_deref() == Ok("0"))
+}
+
+/// `CAUTREO_MTP=1`: load the nextn/MTP draft block (`blk.<n_layers>`) and allow `mtp_step`.
+fn mtp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CAUTREO_MTP")
+            .map(|v| !matches!(v.trim(), "" | "0" | "off" | "false"))
+            .unwrap_or(false)
+    })
 }
 
 fn qsa_probe() -> Option<(usize, usize)> {
@@ -169,12 +178,96 @@ fn qsa_probe() -> Option<(usize, usize)> {
     })
 }
 
+/// 1-bit KV cache config: `CAUTREO_KV1=<window>` enables the 1-bit plane with that f16 window
+/// (`1` means the default window of 128 tokens; `0`/unset = plain f16 cache).
+/// `CAUTREO_KV1_GROUP` sets both scale group sizes, `CAUTREO_KV1_KG`/`CAUTREO_KV1_VG` override
+/// the K and V plane separately (1 = per-channel). `CAUTREO_KV1_ROT=1` rotates the plane rows
+/// per head (Hadamard-256 × fixed sign) so the RMS-norm channel outliers of K spread out and
+/// bigger groups keep the KL; default on. `CAUTREO_KV1_DUMP=<path>` writes the plane K rows
+/// (raw and rotated) for the outlier histogram.
+fn kv1_cfg() -> Option<(usize, usize, usize, bool)> {
+    let v = std::env::var("CAUTREO_KV1").ok()?;
+    let w = match v.trim() {
+        "" | "0" => return None,
+        "1" | "on" | "true" => 128,
+        s => s.parse().ok()?,
+    };
+    if w == 0 {
+        return None;
+    }
+    let num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(d).max(1);
+    let both = std::env::var("CAUTREO_KV1_GROUP").ok().and_then(|v| v.parse::<usize>().ok());
+    let rot = std::env::var("CAUTREO_KV1_ROT").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
+    let (kg, vg) = match both {
+        Some(g) => (g.max(1), g.max(1)),
+        None => (num("CAUTREO_KV1_KG", 4), num("CAUTREO_KV1_VG", 4)),
+    };
+    Some((w, kg, vg, rot))
+}
+
 struct QLayer {
     attn_mix: HcMix,
     ffn_mix: HcMix,
     attn: QAttn,
     idx: Option<QIdx>,
     moe: MoeLayer,
+}
+
+/// The `qwen4exp` MTP (nextn) draft block (`blk.<n_layers>`, only loaded with `CAUTREO_MTP=1`).
+///
+/// Same shape as a trunk layer (full attention + QSA indexer + 256-expert MoE + hyper-connection
+/// mixers) plus the nextn tensors that fuse the embedding of the next token with the trunk
+/// residual. Follows the reference graph (`llama.cpp src/models/qwen4exp.cpp::graph_mtp`):
+///
+/// ```text
+///   e_norm = rmsnorm(embd(tok_next),          enorm)              // [d]
+///   h_norm = rmsnorm(hidden_prev,              hnorm)              // [hc*d], ONE global RMS
+///   res[s] = eh_proj @ concat(e_norm, h_norm[s*d..(s+1)*d])       // [hc][d], one row per stream
+///   ... one trunk layer on res (attn_mix, full attn, ffn_mix, MoE) ...
+///   logits = output @ hc_mix(head, res)                           // the model's shared lm head
+/// ```
+///
+/// `hidden_prev` is the trunk's residual *before* the head mixer (`Qwen4Model::step_hidden`'s
+/// third return value, `hc*d` floats), not the lm-head input. The block keeps its own KV /
+/// indexer cache (a one-layer [`Q4Cache`] attached to the session), position-shifted by one
+/// relative to the trunk (position 0 is never drafted, as in the reference).
+struct MtpBlock {
+    layer: QLayer,
+    /// `[d, 2d]`
+    eh: TensorInfo,
+    /// `[d]` (RMS over the embedding)
+    enorm: Vec<f32>,
+    /// `[hc*d]` (one RMS over the whole trunk residual, not per stream)
+    hnorm: Vec<f32>,
+    /// `nextn.hc_head_*`: the block's own hyper-connection head mixer
+    head: HcMix,
+}
+
+/// One PLE table row source: the GGUF tensor row (dequantised) or a z3 row (decoded).
+struct PleSrc<'a> {
+    tw: WeightView<'a>,
+    z3: Option<&'a Z3Table>,
+}
+
+impl PleSrc<'_> {
+    #[inline]
+    fn row(&self, r: usize, out: &mut [f32]) -> Result<(), String> {
+        match self.z3 {
+            Some(t) => t.decode_row(r as u64, out),
+            None => {
+                dequant_row(self.tw.dtype, self.tw.row(r), out);
+                Ok(())
+            }
+        }
+    }
+    /// Drops the row from the page cache (`CAUTREO_RAM_LIMIT`); the z3 path reads with `pread`
+    /// from its own file, so there is no mapped page to advise.
+    #[inline]
+    fn cold(&self, r: usize) {
+        if self.z3.is_none() {
+            crate::residency::advise(self.tw.row(r), crate::residency::Advice::Cold);
+        }
+    }
 }
 
 struct Ple {
@@ -201,25 +294,391 @@ struct Ple {
 struct Q4Cache {
     k: Vec<Vec<u16>>,
     v: Vec<Vec<u16>>,
+    /// per-layer split KV (f16 window + 1-bit plane) when `CAUTREO_KV1` is on; empty otherwise
+    kv: Vec<Option<KvWin>>,
     lin: Vec<Option<LinearState>>,
     /// every token of the sequence (PLE n-gram predecessors)
     toks: Vec<u32>,
     /// PLE conv input history, newest last: `hist` vectors of `hc*d`
     ple_hist: Vec<f32>,
     len: usize,
-    /// QSA per layer: raw indexer keys (`QSA_HD` per token) and pooled block keys.
-    ik: Vec<Vec<f32>>,
-    pk: Vec<Vec<f32>>,
+    /// QSA per layer: ring of the last `QSA_POOL` raw indexer keys (`QsaRing`) and pooled
+    /// block keys. The raw keys are only ever read to pool one block of `QSA_POOL` tokens
+    /// (mean, rmsnorm, rope), right after the block's last token is written, so the full
+    /// per-token history is dead weight; the ring keeps just those `QSA_POOL` rows.
+    ik: Vec<QsaRing>,
+    pk: Vec<PkVec>,
+}
+
+/// Per-layer QSA pooled block keys, either raw f32 rows or int8-quantised rows.
+///
+/// Each block key is `QSA_HD` (128) floats. Stored as f32 that is 512 B per block, 128 B per
+/// token-position (10 indexed layers => 1,280 B/pos => 335.5 MB @256k), and `qsa_cells` streams
+/// *every* byte of it for every token: at 256k the indexer scan alone is ~335 MB of pure read
+/// bandwidth per token. `CAUTREO_PK8=1` stores each block as 128 i8 + one f16 scale (130 B, 4x
+/// smaller) and `CAUTREO_PK4=1` as 64 packed nibbles + one f16 scale (66 B, 8x smaller); the
+/// score is accumulated straight from the compressed row so the scan reads 4x / 8x less.
+///
+/// Default (both env vars unset) is the untouched f32 path, bit-exact.
+#[derive(Clone)]
+enum PkVec {
+    F32(Vec<f32>),
+    /// `n` int8-quantised blocks; each block is 128 bytes of `q` followed by one f16 scale
+    /// (the max-abs of the f32 row, so `f32 ~= q * scale`).
+    I8 { q: Vec<i8>, sc: Vec<u16> },
+    /// `n` 4-bit blocks; each block is 128 signed 4-bit values packed two per byte (low nibble
+    /// first) followed by one f16 scale.
+    I4 { q: Vec<u8>, sc: Vec<u16> },
+}
+
+impl Default for PkVec {
+    fn default() -> Self {
+        PkVec::F32(Vec::new())
+    }
+}
+
+/// `CAUTREO_PK8=1`: QSA pooled block keys as int8 + f16 scale.
+fn pk8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CAUTREO_PK8").map_or(false, |v| v == "1"))
+}
+/// `CAUTREO_PK4=1`: QSA pooled block keys as 4-bit + f16 scale (takes precedence over PK8).
+fn pk4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CAUTREO_PK4").map_or(false, |v| v == "1"))
+}
+
+impl PkVec {
+    fn new() -> Self {
+        if pk4_on() {
+            PkVec::I4 { q: Vec::new(), sc: Vec::new() }
+        } else if pk8_on() {
+            PkVec::I8 { q: Vec::new(), sc: Vec::new() }
+        } else {
+            PkVec::F32(Vec::new())
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            PkVec::F32(v) => v.len() / QSA_HD,
+            PkVec::I8 { sc, .. } => sc.len(),
+            PkVec::I4 { sc, .. } => sc.len(),
+        }
+    }
+    fn clear(&mut self) {
+        match self {
+            PkVec::F32(v) => v.clear(),
+            PkVec::I8 { q, sc } => {
+                q.clear();
+                sc.clear();
+            }
+            PkVec::I4 { q, sc } => {
+                q.clear();
+                sc.clear();
+            }
+        }
+    }
+    /// Keep only the first `nblocks` block keys.
+    fn truncate_blocks(&mut self, nblocks: usize) {
+        match self {
+            PkVec::F32(v) => v.truncate(nblocks * QSA_HD),
+            PkVec::I8 { q, sc } => {
+                q.truncate(nblocks * QSA_HD);
+                sc.truncate(nblocks);
+            }
+            PkVec::I4 { q, sc } => {
+                q.truncate(nblocks * (QSA_HD / 2));
+                sc.truncate(nblocks);
+            }
+        }
+    }
+    fn bytes(&self) -> usize {
+        match self {
+            PkVec::F32(v) => v.len() * 4,
+            PkVec::I8 { q, sc } => q.len() + sc.len() * 2,
+            PkVec::I4 { q, sc } => q.len() + sc.len() * 2,
+        }
+    }
+    /// Append one pooled block key (`QSA_HD` f32), quantising in the compressed modes.
+    fn push(&mut self, row: &[f32]) {
+        debug_assert_eq!(row.len(), QSA_HD);
+        match self {
+            PkVec::F32(v) => v.extend_from_slice(row),
+            PkVec::I8 { q, sc } => {
+                let mut amax = 0f32;
+                for x in row {
+                    amax = amax.max(x.abs());
+                }
+                let scale = amax / 127.0;
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                q.reserve(QSA_HD);
+                for x in row {
+                    let v = (x * inv).round();
+                    q.push(v.clamp(-127.0, 127.0) as i8);
+                }
+                sc.push(cautreo_tensor::f32_to_f16(scale));
+            }
+            PkVec::I4 { q, sc } => {
+                let mut amax = 0f32;
+                for x in row {
+                    amax = amax.max(x.abs());
+                }
+                let scale = amax / 7.0;
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                q.reserve(QSA_HD / 2);
+                for c in row.chunks_exact(2) {
+                    let a = (c[0] * inv).round().clamp(-7.0, 7.0) as i32;
+                    let b = (c[1] * inv).round().clamp(-7.0, 7.0) as i32;
+                    q.push((((a & 0xf) | ((b & 0xf) << 4)) as u8) as u8);
+                }
+                sc.push(cautreo_tensor::f32_to_f16(scale));
+            }
+        }
+    }
+    /// Bit-for-bit equality of two block-key buffers (used by the rollback test).
+    fn bit_eq(&self, o: &PkVec) -> bool {
+        match (self, o) {
+            (PkVec::F32(a), PkVec::F32(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (PkVec::I8 { q: a, sc: sa }, PkVec::I8 { q: b, sc: sb }) => a == b && sa == sb,
+            (PkVec::I4 { q: a, sc: sa }, PkVec::I4 { q: b, sc: sb }) => a == b && sa == sb,
+            _ => false,
+        }
+    }
+}
+
+/// Horizontal sum of 8 f32 lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(s)
+}
+
+/// `sum_h max(0, q_h . k)` from an int8 row (`k = row * scale`, the positive scale is applied by
+/// the caller). One dequant (`cvtepi8_epi32` -> `cvtepi32_ps`) feeds all `QSA_NH` heads: the row
+/// is converted once per 8 elements and the four query heads multiply the same registers, so the
+/// scan touches 1 byte per element instead of 4 and is bound by the compressed read stream.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pk_i8_score_avx2(q: &[f32], row: *const i8) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(q.len(), QSA_NH * QSA_HD);
+    debug_assert_eq!(QSA_NH, 4);
+    unsafe {
+        let (q0, q1, q2, q3) = (
+            q.as_ptr(),
+            q.as_ptr().add(QSA_HD),
+            q.as_ptr().add(2 * QSA_HD),
+            q.as_ptr().add(3 * QSA_HD),
+        );
+        let z = _mm256_setzero_ps();
+        let (mut a00, mut a01) = (z, z);
+        let (mut a10, mut a11) = (z, z);
+        let (mut a20, mut a21) = (z, z);
+        let (mut a30, mut a31) = (z, z);
+        let mut g = 0usize;
+        while g < QSA_HD {
+            let mut u = 0usize;
+            while u < 16 {
+                let off = g + u;
+                let raw = _mm_loadl_epi64(row.add(off) as *const __m128i);
+                let kf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+                if u == 0 {
+                    a00 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(off)), kf, a00);
+                    a10 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(off)), kf, a10);
+                    a20 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(off)), kf, a20);
+                    a30 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(off)), kf, a30);
+                } else {
+                    a01 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(off)), kf, a01);
+                    a11 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(off)), kf, a11);
+                    a21 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(off)), kf, a21);
+                    a31 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(off)), kf, a31);
+                }
+                u += 8;
+            }
+            g += 16;
+        }
+        // sum the two accumulator halves per head, then relu each head's dot
+        let d0 = hsum256(_mm256_add_ps(a00, a01));
+        let d1 = hsum256(_mm256_add_ps(a10, a11));
+        let d2 = hsum256(_mm256_add_ps(a20, a21));
+        let d3 = hsum256(_mm256_add_ps(a30, a31));
+        d0.max(0.0) + d1.max(0.0) + d2.max(0.0) + d3.max(0.0)
+    }
+}
+
+/// Scalar twin of `pk_i8_score_avx2` (same value up to f32 summation order).
+fn pk_i8_score_scalar(q: &[f32], row: &[i8]) -> f32 {
+    let mut s = 0f32;
+    for qh in q.chunks_exact(QSA_HD) {
+        let mut d = 0f32;
+        for (a, b) in qh.iter().zip(row) {
+            d += a * *b as f32;
+        }
+        s += d.max(0.0);
+    }
+    s
+}
+
+/// Unpacks a 4-bit row (low nibble first) into 128 sign-extended i8.
+fn unpack_i4(row: &[u8], out: &mut [i8; QSA_HD]) {
+    for (i, b) in row.iter().enumerate() {
+        let lo = (b & 0xf) as i8;
+        let hi = (b >> 4) as i8;
+        out[2 * i] = (lo << 4) >> 4;
+        out[2 * i + 1] = (hi << 4) >> 4;
+    }
+}
+
+/// Scores of every pooled block key of one layer: `out[j] = sum_h max(0, q_h . pk_j) / sqrt(128)`.
+///
+/// The f32 variant goes through the QSA kernel (`cautreo_kernels::qsa::scan`: AVX2 bit-exact
+/// `scan_exact`, or `scan_fma` with `CAUTREO_QSA_FMA=1`, or the scalar reference with
+/// `CAUTREO_QSA_SCALAR=1`) so the merge keeps the qscan branch's indexer speed-up. The int8 and
+/// 4-bit variants have no `qsa::scan` kernel (the kernel reads f32 rows); they keep their own
+/// AVX2+FMA int8 dot (`pk_i8_score_avx2`, which converts the compressed row once for all four
+/// query heads) and fall back to a scalar twin (`pk_i8_score_scalar`) when AVX2 is absent. The
+/// 4-bit path unpacks a row into a 128-byte stack buffer and feeds that same int8 dot kernel.
+fn qsa_scores(q: &[f32], pk: &PkVec, out: &mut [(f32, u32)]) {
+    let n_vis = out.len();
+    let sc = 1.0 / (QSA_HD as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    match pk {
+        PkVec::F32(v) => {
+            debug_assert!(v.len() >= n_vis * QSA_HD);
+            if n_vis > 0 {
+                cautreo_kernels::qsa::scan(v, q, n_vis, sc, out);
+            }
+        }
+        PkVec::I8 { q: q8, sc: scales } => {
+            debug_assert!(q8.len() >= n_vis * QSA_HD && scales.len() >= n_vis);
+            let mut j = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                while j < n_vis {
+                    // SAFETY: `avx2`/`fma` checked above; the row has QSA_HD bytes.
+                    let s = unsafe { pk_i8_score_avx2(q, q8.as_ptr().add(j * QSA_HD)) };
+                    out[j] = (s * cautreo_tensor::f16_to_f32(scales[j]) * sc, j as u32);
+                    j += 1;
+                }
+            }
+            while j < n_vis {
+                let s = pk_i8_score_scalar(q, &q8[j * QSA_HD..(j + 1) * QSA_HD]);
+                out[j] = (s * cautreo_tensor::f16_to_f32(scales[j]) * sc, j as u32);
+                j += 1;
+            }
+        }
+        PkVec::I4 { q: q4, sc: scales } => {
+            debug_assert!(q4.len() >= n_vis * (QSA_HD / 2) && scales.len() >= n_vis);
+            let mut buf = [0i8; QSA_HD];
+            let _ = avx2;
+            for j in 0..n_vis {
+                unpack_i4(&q4[j * (QSA_HD / 2)..(j + 1) * (QSA_HD / 2)], &mut buf);
+                #[cfg(target_arch = "x86_64")]
+                let s = if avx2 {
+                    // SAFETY: `avx2`/`fma` checked above; `buf` is 128 i8.
+                    unsafe { pk_i8_score_avx2(q, buf.as_ptr()) }
+                } else {
+                    pk_i8_score_scalar(q, &buf)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let s = pk_i8_score_scalar(q, &buf);
+                out[j] = (s * cautreo_tensor::f16_to_f32(scales[j]) * sc, j as u32);
+            }
+        }
+    }
+}
+
+/// Optional scan-speed measurement (`CAUTREO_PK_BENCH=1`): on the 32nd, 64th, ... `qsa_cells` call
+/// of a session, times the score scan over the session's own `pk` buffer and compares it with the
+/// same-length f32 scan, so both numbers come from the same process, same buffer size, same moment.
+/// Prints one line per `CAUTREO_PK_BENCH_AT` (default 4) samples, which the bench script parses.
+fn pk_bench(pk: &PkVec, q: &[f32], n_vis: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if std::env::var_os("CAUTREO_PK_BENCH").is_none() || n_vis <= QSA_TOP {
+        return;
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 32 != 0 {
+        return;
+    }
+    let iters = (8_000_000usize / (n_vis * QSA_HD)).clamp(1, 8);
+    let mut out = vec![(0f32, 0u32); n_vis];
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        qsa_scores(q, pk, &mut out);
+    }
+    let comp = t.elapsed().as_secs_f64() / iters as f64;
+    let f32pk = PkVec::F32(vec![0f32; n_vis * QSA_HD]);
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        qsa_scores(q, &f32pk, &mut out);
+    }
+    let ref32 = t.elapsed().as_secs_f64() / iters as f64;
+    let at = std::env::var("CAUTREO_PK_BENCH_AT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+    if n / 32 <= at {
+        eprintln!(
+            "PKBENCH n_vis={n_vis} comp_ns_per_vec={:.2} f32_ns_per_vec={:.2} speedup={:.2}",
+            comp * 1e9 / n_vis as f64,
+            ref32 * 1e9 / n_vis as f64,
+            ref32 / comp
+        );
+    }
+}
+
+/// Raw QSA indexer keys of the last `QSA_POOL` tokens of one layer: a `QSA_POOL` x `QSA_HD`
+/// ring, position `p` in row `p % QSA_POOL`. A block of `QSA_POOL` tokens is pooled the moment
+/// its last token arrives, and blocks are aligned on `QSA_POOL`, so the block's rows sit in
+/// rows `0..QSA_POOL` in position order — the same rows, read in the same order, as the old
+/// append-everything buffer. Rows older than the newest block are never read again.
+/// `rows` is empty for layers without an indexer.
+#[derive(Clone, Default)]
+struct QsaRing {
+    rows: Vec<f32>,
+}
+
+impl QsaRing {
+    fn clear(&mut self) {
+        self.rows.clear();
+    }
+    fn bytes(&self) -> usize {
+        self.rows.len() * 4
+    }
+}
+
+impl Q4Cache {
+    /// Appends one K/V row to layer `li`: f16 append, or the split f16-window / 1-bit push.
+    fn kv_add(&mut self, li: usize, k: &[f32], v: &[f32]) {
+        match self.kv.get_mut(li).and_then(|x| x.as_mut()) {
+            Some(w) => w.push(k, v),
+            None => {
+                kv_push(&mut self.k[li], k);
+                kv_push(&mut self.v[li], v);
+            }
+        }
+    }
 }
 
 /// Rollback point for speculative decoding on a Qwen4 session: the position, the linear-attention
-/// recurrence (DeltaNet state + conv history) and the PLE conv history. Attention KV, the QSA
-/// indexer keys and the token log are plain appends, so `rollback` truncates them back to `len`.
+/// recurrence (DeltaNet state), the PLE conv history and the QSA raw-key rings. Attention KV, the
+/// QSA pooled keys and the token log are plain appends, so `rollback` truncates them back to
+/// `len`; the rings are fixed-size and overwritten in place, so the mark carries their rows
+/// (`ik`, up to `QSA_POOL` x `QSA_HD` f32 per indexed layer) and `rollback` puts them back.
 #[derive(Default)]
 pub struct Q4Mark {
     len: usize,
     lin: Vec<Option<LinearState>>,
     ple_hist: Vec<f32>,
+    ik: Vec<Vec<f32>>,
 }
 
 impl Q4Mark {
@@ -231,7 +690,165 @@ impl Q4Mark {
     }
 }
 
+/// Per-session state of the MTP draft block: a one-layer [`Q4Cache`] (KV and QSA indexer ring of
+/// `blk.<n_layers>` only). Positions match the trunk's, so `len` is the number of trunk tokens the
+/// block has already consumed. `CAUTREO_MTP=1` only.
+pub struct MtpCache {
+    c: Q4Cache,
+}
+
+/// Rollback point of an [`MtpCache`]: the position and the QSA raw-key ring rows.
+#[derive(Default)]
+pub struct MtpMark {
+    len: usize,
+    ik: Vec<f32>,
+}
+
+impl MtpCache {
+    pub fn len(&self) -> usize {
+        self.c.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.c.len == 0
+    }
+    pub fn mark(&self, into: &mut MtpMark) {
+        into.len = self.c.len;
+        into.ik.clear();
+        into.ik.extend_from_slice(&self.c.ik[0].rows);
+    }
+    /// Bytes the draft block's cache holds (`CAUTREO_KV1` split cache counts its f16 window
+    /// plus its 1-bit planes).
+    pub fn bytes(&self) -> usize {
+        self.c.k.iter().chain(self.c.v.iter()).map(|x| x.len() * 2).sum::<usize>()
+            + self.c.kv.iter().flatten().map(|w| w.bytes()).sum::<usize>()
+            + self.c.ik.iter().map(|r| r.bytes()).sum::<usize>()
+            + self.c.pk.iter().map(|v| v.len() * 4).sum::<usize>()
+    }
+    /// Puts the draft cache back to the position `mk` recorded: truncates the block's KV rows and
+    /// restores the indexer ring (same rule as the trunk's `rollback`).
+    pub fn rollback(&mut self, mk: &MtpMark) -> Result<(), String> {
+        let old = self.c.len;
+        if mk.len > old {
+            return Err("mtp rollback: mark is not from this cache's past".into());
+        }
+        if old > 0 {
+            for w in self.c.kv.iter_mut().flatten() {
+                w.truncate(mk.len)?;
+            }
+            for v in self.c.k.iter_mut().chain(self.c.v.iter_mut()) {
+                let w = v.len() / old;
+                v.truncate(w * mk.len);
+            }
+        }
+        for v in self.c.pk.iter_mut() {
+            v.truncate_blocks(mk.len / QSA_POOL);
+        }
+        self.c.ik[0].rows.clear();
+        self.c.ik[0].rows.extend_from_slice(&mk.ik);
+        self.c.len = mk.len;
+        Ok(())
+    }
+}
+
 type Registry = Mutex<HashMap<usize, Q4Cache>>;
+
+/// FNV-1a 64-bit hash of a byte string (state-file fingerprints: config hash, rot sign hash).
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// The f32 values of `x` as little-endian bytes.
+fn f32s_le(x: &[f32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(x.len() * 4);
+    for a in x {
+        v.extend_from_slice(&a.to_le_bytes());
+    }
+    v
+}
+
+// Body writers for `C4ST` state files: every array is a u64 element count (LE) followed by the
+// raw little-endian elements (`u8` = one byte, `u16`/`u32`/`f32` = LE words, `f32` = LE IEEE).
+fn w_u8(b: &mut Vec<u8>, v: u8) {
+    b.push(v);
+}
+fn w_u64(b: &mut Vec<u8>, v: u64) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn w_u8s(b: &mut Vec<u8>, v: &[u8]) {
+    w_u64(b, v.len() as u64);
+    b.extend_from_slice(v);
+}
+fn w_u16s(b: &mut Vec<u8>, v: &[u16]) {
+    w_u64(b, v.len() as u64);
+    for x in v {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+}
+fn w_u32s(b: &mut Vec<u8>, v: &[u32]) {
+    w_u64(b, v.len() as u64);
+    for x in v {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+}
+fn w_f32s(b: &mut Vec<u8>, v: &[f32]) {
+    w_u64(b, v.len() as u64);
+    for x in v {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// Cursor over the body of a `C4ST` state file.
+struct Rd<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let s = self
+            .b
+            .get(self.p..self.p + n)
+            .ok_or_else(|| format!("body truncated at byte {} (need {n})", self.p))?;
+        self.p += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn count(&mut self, esz: usize) -> Result<usize, String> {
+        let n = self.u64()? as usize;
+        let room = (self.b.len() - self.p) / esz;
+        if n > room {
+            return Err(format!("array of {n} elements (x{esz} B) overruns the body"));
+        }
+        Ok(n)
+    }
+    fn u8s(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.count(1)?;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn u16s(&mut self) -> Result<Vec<u16>, String> {
+        let n = self.count(2)?;
+        let s = self.take(n * 2)?;
+        Ok(s.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    }
+    fn u32s(&mut self) -> Result<Vec<u32>, String> {
+        let n = self.count(4)?;
+        let s = self.take(n * 4)?;
+        Ok(s.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+    fn f32s(&mut self) -> Result<Vec<f32>, String> {
+        let n = self.count(4)?;
+        let s = self.take(n * 4)?;
+        Ok(s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+}
 
 pub struct Q4State {
     key: usize,
@@ -265,6 +882,13 @@ pub struct Qwen4Model<S: ModelSource + Send + Sync> {
     reg: Arc<Registry>,
     /// BF16 hyper-connection matrices re-quantised to Q8_0 at load (owned copies), by name
     owned: HashMap<String, Vec<u8>>,
+    /// `CAUTREO_KV1`: per-full-attn-layer split KV cache (f16 window + 1-bit plane)
+    kv1: Option<(usize, usize, usize, bool)>,
+    /// `CAUTREO_MTP=1`: the nextn (MTP) draft block (`blk.<n_layers>`), `None` otherwise
+    mtp: Option<MtpBlock>,
+    /// `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) read from a ZTAB3
+    /// file instead of the GGUF tensor (`None` = the GGUF tensor row, `dequant_row`)
+    ple_z3: Option<Z3Table>,
 }
 
 impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
@@ -284,7 +908,15 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hc = meta_int(s, &k("hyper_connection.count"))? as usize;
         let lo = meta_int(s, &k("hyper_connection.low_rank"))? as usize;
         let n_exp = meta_int(s, &k("expert_count"))? as usize;
-        let top_k = meta_int(s, &k("expert_used_count"))? as usize;
+        let top_k_meta = meta_int(s, &k("expert_used_count"))? as usize;
+        // `CAUTREO_MOE_TOPK` (1..=model top_k): route to fewer experts per token,
+        // renormalising router weights over the kept experts. Trades quality for
+        // proportionally less expert weight traffic (245 MB/row * k/8).
+        let top_k = std::env::var("CAUTREO_MOE_TOPK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0 && v <= top_k_meta)
+            .unwrap_or(top_k_meta);
         let eff = meta_int(s, &k("expert_feed_forward_length"))? as usize;
         let recur: Vec<bool> = meta_ints(s, &k("attention.recurrent_layers"))?
             .into_iter()
@@ -321,9 +953,12 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let head = mix("output_hc", false)?;
         let moe = MoeConfig { n_experts: n_exp, top_k, expert_ffn_dim: eff, n_shared_experts: 0, norm_topk_prob: true };
         let mut layers = Vec::with_capacity(n_layers);
-        for l in 0..n_layers {
+        // One trunk layer (block `l`): `recur[l]` picks the linear-attention variant; blocks at
+        // or past `n_layers` (the MTP block) are always full-attention.
+        let load_layer = |l: usize| -> Result<QLayer, String> {
             let p = |x: &str| format!("blk.{l}.{x}");
-            let attn = if recur[l] {
+            let rec = l < n_layers && recur[l];
+            let attn = if rec {
                 let (cd, vd, nv) = (lin.conv_dim(), lin.value_dim(), lin.n_v_heads);
                 QAttn::Linear {
                     qkvz: load_mat(s, &p("attn_qkv_gate.weight"), cd + vd, d)?,
@@ -347,10 +982,10 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     k_norm: vec_f32(s, &p("attn_k_norm.weight"), hd)?,
                 }
             };
-            layers.push(QLayer {
+            Ok(QLayer {
                 attn_mix: mix(&p("hc_attn"), true)?,
                 ffn_mix: mix(&p("hc_ffn"), true)?,
-                idx: if recur[l] {
+                idx: if rec {
                     None
                 } else if let Ok(kp) = load_mat(s, &p("indexer.k_proj.weight"), QSA_HD, d) {
                     Some(QIdx {
@@ -364,8 +999,25 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 },
                 attn,
                 moe: MoeLayer::load(s, l, &moe, d)?,
-            });
+            })
+        };
+        for l in 0..n_layers {
+            layers.push(load_layer(l)?);
         }
+        // `CAUTREO_MTP=1`: also load the nextn / MTP draft block (`blk.<n_layers>`) and its
+        // `nextn.*` tensors. Off by default: the draft block is dead weight for plain decoding.
+        let mtp = if mtp_on() && nextn >= 1 && n_block > n_layers {
+            let p = |x: &str| format!("blk.{n_layers}.{x}");
+            Some(MtpBlock {
+                layer: load_layer(n_layers)?,
+                eh: load_mat(s, &p("nextn.eh_proj.weight"), d, 2 * d)?,
+                enorm: vec_f32(s, &p("nextn.enorm.weight"), d)?,
+                hnorm: vec_f32(s, &p("nextn.hnorm.weight"), hcd)?,
+                head: mix(&p("nextn.hc_head"), false)?,
+            })
+        } else {
+            None
+        };
         let ple = match meta_ints(s, &k("ple.layers")) {
             Ok(v) if !v.is_empty() => {
                 let layer = v[0] as usize;
@@ -422,15 +1074,35 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let mut cfg = cfg;
         if layers.iter().any(|l| l.idx.is_some()) || qsa_dense() {
-            cfg.max_ctx = match std::env::var("CAUTREO_Q4_MAX_CTX") {
-                Err(_) => 32768,
-                Ok(v) => match v.trim().parse::<usize>() {
-                    Ok(n) if n > 0 => n,
-                    _ => return Err(format!("CAUTREO_Q4_MAX_CTX={v:?}: want a positive integer")),
-                },
-            };
+            cfg.max_ctx = std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
         }
-        let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new() };
+        let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new(), kv1: kv1_cfg(), mtp, ple_z3: None };
+        // `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) is read from a ZTAB3
+        // file instead of the GGUF tensor; the GGUF table stays in the file untouched.
+        if let Some(path) = std::env::var("CAUTREO_PLE_Z3").ok().filter(|v| !v.trim().is_empty()) {
+            let p = m.ple.as_ref().ok_or("CAUTREO_PLE_Z3 set but the model has no PLE table")?;
+            if p.row != cautreo_formats::z3::Z3_ROW_WIDTH {
+                return Err(format!("CAUTREO_PLE_Z3: PLE row is {} wide, z3 is 128", p.row));
+            }
+            let t = Z3Table::open(path.trim()).map_err(|e| format!("CAUTREO_PLE_Z3: {e}"))?;
+            if t.rows() != p.table.shape[0] as u64 {
+                return Err(format!(
+                    "CAUTREO_PLE_Z3: table has {} rows, the GGUF PLE table has {}",
+                    t.rows(),
+                    p.table.shape[0]
+                ));
+            }
+            eprintln!(
+                "{{\"ple_z3\":\"{}\",\"rows\":{},\"S\":{},\"ghead\":{},\"row_bytes\":{},\"z3_bytes\":{}}}",
+                path.trim().replace('\\', "/"),
+                t.rows(),
+                t.s(),
+                t.ghead(),
+                t.row_bytes(),
+                t.file_len()
+            );
+            m.ple_z3 = Some(t);
+        }
         if std::env::var("CAUTREO_Q4_HC8").map_or(true, |v| v != "0") {
             m.requant_hc()?;
         }
@@ -530,6 +1202,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             add(&l.attn_mix);
             add(&l.ffn_mix);
         }
+        if let Some(m) = &self.mtp {
+            add(&m.layer.attn_mix);
+            add(&m.layer.ffn_mix);
+            add(&m.head);
+        }
         add(&self.head);
         let mut owned = HashMap::new();
         for t in ts {
@@ -579,6 +1256,464 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         &self.experts
     }
 
+    // ---------------------------------------------------------------- state files (C4ST v1)
+
+    /// JSON description of this model's KV1 configuration (`{"enabled":false,...}` when the
+    /// plain f16 cache is used), plus the fingerprint of its rotation sign table.
+    fn state_kv1_desc(&self) -> (serde_json::Value, String) {
+        match self.kv1 {
+            Some((w, kg, vg, rot)) => {
+                let hd = self.shape.head_dim;
+                let sign_hash = match (rot, Rot::new(hd)) {
+                    (true, Some(r)) => format!("{:016x}", fnv64(&f32s_le(r.sign_pattern()))),
+                    _ => "none".to_string(),
+                };
+                (
+                    serde_json::json!({
+                        "enabled": true, "window": w, "kg": kg, "vg": vg, "rot": rot,
+                        "rot_hd": if rot { hd } else { 0 }, "rot_sign_hash": sign_hash,
+                    }),
+                    format!("kv1(w={w},kg={kg},vg={vg},rot={rot},hd={},sign={sign_hash})", if rot { hd } else { 0 }),
+                )
+            }
+            None => (serde_json::json!({ "enabled": false }), "f16".to_string()),
+        }
+    }
+
+    fn state_config_text(&self) -> (String, String, String) {
+        let (kvj, kvtext) = self.state_kv1_desc();
+        let pk = if pk4_on() {
+            "pk4"
+        } else if pk8_on() {
+            "pk8"
+        } else {
+            "pkf32"
+        };
+        let sha = self.src.weights_sha256().to_string();
+        let cfg = format!(
+            "qwen4exp;d={};nl={};nh={};nkv={};hd={};vocab={};maxctx={};sha={sha};{kvtext};{pk}",
+            self.cfg.d_model,
+            self.cfg.n_layers,
+            self.cfg.n_heads,
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.vocab,
+            self.cfg.max_ctx
+        );
+        let hash = format!("{:016x}", fnv64(cfg.as_bytes()));
+        (cfg, hash, kvj.to_string())
+    }
+
+    /// Fingerprint of the model + KV1 configuration a state file was written with
+    /// (`config_hash` in the metadata): a file whose hash differs is refused on load.
+    pub fn state_config_hash(&self) -> String {
+        self.state_config_text().1
+    }
+
+    /// Writes the full post-prefill state of every session in `states` to `path`:
+    /// `C4ST` + u32 version + u32 JSON-metadata length + JSON metadata + body bytes (all
+    /// integers little-endian). `last_logits[s]` (optional, one f32 row of `vocab` per
+    /// session) is stored as the next-token logits so a resumed session emits the very token
+    /// the uninterrupted run would. The body holds, per session in order: position `len`,
+    /// token log, PLE conv history, last logits, each linear recurrence (`s`, `conv`), each
+    /// attention layer's KV cache (f16 rows, or with `CAUTREO_KV1` the split cache: plane
+    /// positions/scales, plane group sizes, window `w`, `rot` flag, f16 window), each QSA
+    /// raw-key ring and each layer's pooled QSA keys. Returns the file size in bytes.
+    pub fn save_state_file(
+        &self,
+        states: &[Box<dyn State>],
+        last_logits: &[Vec<f32>],
+        path: &Path,
+    ) -> Result<usize, String> {
+        use std::io::Write;
+        let (cfg_text, cfg_hash, kv_json) = self.state_config_text();
+        let kv_meta: serde_json::Value = serde_json::from_str(&kv_json).map_err(|e| e.to_string())?;
+        let keys: Vec<usize> =
+            states.iter().map(|s| &**s as *const dyn State as *const () as usize).collect();
+        let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+        let mut caches: Vec<&Q4Cache> = Vec::with_capacity(keys.len());
+        for k in &keys {
+            caches.push(m.get(k).ok_or("state does not belong to this model")?);
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut sess_meta = Vec::with_capacity(caches.len());
+        for (si, c) in caches.iter().enumerate() {
+            sess_meta.push(serde_json::json!({
+                "len": c.len, "toks": c.toks.len(), "ple_hist": c.ple_hist.len(),
+                "logits": last_logits.get(si).map(|v| v.len()).unwrap_or(0),
+            }));
+            w_u64(&mut body, c.len as u64);
+            w_u32s(&mut body, &c.toks);
+            w_f32s(&mut body, &c.ple_hist);
+            w_f32s(&mut body, last_logits.get(si).map(|v| &v[..]).unwrap_or(&[]));
+            // linear recurrences
+            for i in 0..c.lin.len() {
+                match &c.lin[i] {
+                    Some(l) => {
+                        w_u8(&mut body, 1);
+                        let (s, cv) = l.parts();
+                        w_f32s(&mut body, s);
+                        w_f32s(&mut body, cv);
+                    }
+                    None => w_u8(&mut body, 0),
+                }
+            }
+            // attention KV
+            if c.kv.is_empty() {
+                for i in 0..c.k.len() {
+                    w_u16s(&mut body, &c.k[i]);
+                    w_u16s(&mut body, &c.v[i]);
+                }
+            } else {
+                for i in 0..c.kv.len() {
+                    match &c.kv[i] {
+                        Some(w) => {
+                            w_u8(&mut body, 1);
+                            w_u64(&mut body, w.n1() as u64);
+                            w_u64(&mut body, w.nf() as u64);
+                            w_u64(&mut body, w.w as u64);
+                            w_u64(&mut body, w.k1.group() as u64);
+                            w_u64(&mut body, w.v1.group() as u64);
+                            w_u8(&mut body, u8::from(w.rot.is_some()));
+                            let (kb, ks) = w.k1.raw_parts();
+                            let (vb, vs) = w.v1.raw_parts();
+                            w_u8s(&mut body, kb);
+                            w_u16s(&mut body, ks);
+                            w_u8s(&mut body, vb);
+                            w_u16s(&mut body, vs);
+                            w_u16s(&mut body, &w.kf);
+                            w_u16s(&mut body, &w.vf);
+                        }
+                        None => w_u8(&mut body, 0),
+                    }
+                }
+            }
+            // QSA raw-key rings and pooled keys
+            for i in 0..c.ik.len() {
+                w_f32s(&mut body, &c.ik[i].rows);
+            }
+            for i in 0..c.pk.len() {
+                // kind 0 = f32 rows, 1 = int8 + f16 scales, 2 = 4-bit + f16 scales
+                match &c.pk[i] {
+                    PkVec::F32(v) => {
+                        w_u8(&mut body, 0);
+                        w_f32s(&mut body, v);
+                    }
+                    PkVec::I8 { q, sc } => {
+                        w_u8(&mut body, 1);
+                        w_u8s(&mut body, &q.iter().map(|x| *x as u8).collect::<Vec<u8>>());
+                        w_u16s(&mut body, sc);
+                    }
+                    PkVec::I4 { q, sc } => {
+                        w_u8(&mut body, 2);
+                        w_u8s(&mut body, q);
+                        w_u16s(&mut body, sc);
+                    }
+                }
+            }
+        }
+        let meta = serde_json::json!({
+            "format": "C4ST",
+            "version": 1,
+            "endian": "little",
+            "arch": "qwen4exp",
+            "weights_sha256": self.src.weights_sha256(),
+            "config_hash": cfg_hash,
+            "config_text": cfg_text,
+            "kv1": kv_meta,
+            "dtype": "f16|kv1",
+            "sessions": sess_meta,
+            "body_bytes": body.len(),
+            "layout": "magic C4ST; u32 version; u32 meta_len; JSON metadata; body: per session \
+                       u64 len, u32s toks, f32s ple_hist, f32s last_logits, per layer u8 + f32s s \
+                       + f32s conv (linear), per layer attention KV (f16: u16s k, u16s v; kv1: \
+                       u8, u64 n1, nf, w, kg, vg, u8 rot, u8s k1 bits, u16s k1 scales, u8s v1 \
+                       bits, u16s v1 scales, u16s kf, u16s vf), per layer f32s ik ring, per layer \
+                       pooled pk (u8 kind 0 = f32s, 1 = i8: u8s q + u16s sc, 2 = i4: u8s q + \
+                       u16s sc)",
+        });
+        let ms = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        );
+        let mut hdr = Vec::with_capacity(12 + ms.len());
+        hdr.extend_from_slice(b"C4ST");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&(ms.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&ms);
+        f.write_all(&hdr).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&body).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(hdr.len() + body.len())
+    }
+
+    /// Loads a `C4ST` state file (see [`Qwen4Model::save_state_file`]) into `states` (one
+    /// saved session per state, in order) and returns the stored next-token logits of every
+    /// session. Refuses a file written with a different model or KV1 configuration
+    /// (`window`/group/`rot`/weight hash) before touching any state, and validates every
+    /// array length against the model shape and the file's own metadata.
+    pub fn load_state_file(
+        &self,
+        states: &mut [Box<dyn State>],
+        path: &Path,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bad = |m: String| format!("state file {}: {m}", path.display());
+        if raw.len() < 12 || &raw[..4] != b"C4ST" {
+            return Err(bad("not a C4ST file".into()));
+        }
+        let ver = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if ver != 1 {
+            return Err(bad(format!("version {ver}, this build reads version 1")));
+        }
+        let mlen = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        if raw.len() < 12 + mlen {
+            return Err(bad("metadata truncated".into()));
+        }
+        let meta: serde_json::Value = serde_json::from_slice(&raw[12..12 + mlen])
+            .map_err(|e| bad(format!("metadata is not JSON: {e}")))?;
+        let body = &raw[12 + mlen..];
+        let (cfg_text, cfg_hash, kv_json) = self.state_config_text();
+        let cur_kv: serde_json::Value = serde_json::from_str(&kv_json).map_err(|e| e.to_string())?;
+        let file_hash = meta["config_hash"].as_str().unwrap_or("");
+        if file_hash != cfg_hash {
+            return Err(bad(format!(
+                "KV1/model config mismatch: file was written with `{}` (kv1 {}), current is `{cfg_text}` (kv1 {})",
+                meta["config_text"].as_str().unwrap_or("?"),
+                meta["kv1"],
+                cur_kv
+            )));
+        }
+        let body_bytes = meta["body_bytes"].as_u64().unwrap_or(u64::MAX) as usize;
+        if body_bytes != body.len() {
+            return Err(bad(format!(
+                "body is {} bytes, metadata says {body_bytes}",
+                body.len()
+            )));
+        }
+        let sm = meta["sessions"].as_array().ok_or_else(|| bad("metadata has no `sessions`".into()))?;
+        if sm.len() != states.len() {
+            return Err(bad(format!(
+                "file holds {} session(s), {} state(s) given",
+                sm.len(),
+                states.len()
+            )));
+        }
+        let keys: Vec<usize> =
+            states.iter().map(|s| &**s as *const dyn State as *const () as usize).collect();
+        let mut caches: Vec<(usize, Q4Cache)> = Vec::with_capacity(keys.len());
+        {
+            let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+            for k in &keys {
+                match m.remove(k) {
+                    Some(c) => caches.push((*k, c)),
+                    None => {
+                        for (k, c) in caches.drain(..) {
+                            m.insert(k, c);
+                        }
+                        return Err(bad("state does not belong to this model (or is listed twice)".into()));
+                    }
+                }
+            }
+        }
+        let res = self.fill_states(&mut caches, body, sm);
+        if res.is_err() {
+            for (_, c) in caches.iter_mut() {
+                self.reset_cache(c);
+            }
+        }
+        if let Ok(mut m) = self.reg.lock() {
+            for (k, c) in caches {
+                m.insert(k, c);
+            }
+        }
+        res.map_err(bad)
+    }
+
+    fn fill_states(
+        &self,
+        caches: &mut [(usize, Q4Cache)],
+        body: &[u8],
+        sm: &[serde_json::Value],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let n = self.cfg.n_layers;
+        let nch = self.shape.kv_dim();
+        let mut rd = Rd { b: body, p: 0 };
+        let mut logits = Vec::with_capacity(caches.len());
+        for (si, (_, c)) in caches.iter_mut().enumerate() {
+            self.reset_cache(c);
+            let want_len = sm[si]["len"].as_u64().ok_or("session metadata lacks `len`")? as usize;
+            let len = rd.u64()? as usize;
+            if len != want_len {
+                return Err(format!("session {si}: body len {len}, metadata says {want_len}"));
+            }
+            if len > self.cfg.max_ctx {
+                return Err(format!("session {si}: len {len} over max_ctx {}", self.cfg.max_ctx));
+            }
+            c.len = len;
+            c.toks = rd.u32s()?;
+            if c.toks.len() != len {
+                return Err(format!("session {si}: {} tokens for len {len}", c.toks.len()));
+            }
+            c.ple_hist = rd.f32s()?;
+            match &self.ple {
+                Some(p) => {
+                    let hcd = self.hc * self.cfg.d_model;
+                    let hist = (p.kern - 1) * p.ngram * hcd;
+                    if !c.ple_hist.is_empty() && c.ple_hist.len() != hist {
+                        return Err(format!(
+                            "session {si}: ple_hist is {} floats, want {hist}",
+                            c.ple_hist.len()
+                        ));
+                    }
+                }
+                None => {
+                    if !c.ple_hist.is_empty() {
+                        return Err(format!("session {si}: ple_hist present without PLE"));
+                    }
+                }
+            }
+            let lg = rd.f32s()?;
+            if !lg.is_empty() && lg.len() != self.cfg.vocab {
+                return Err(format!("session {si}: last logits are {} floats, want {}", lg.len(), self.cfg.vocab));
+            }
+            logits.push(lg);
+            // linear recurrences
+            let want_s = self.lin.n_v_heads * self.lin.d_k * self.lin.d_v;
+            let want_conv = self.lin.conv_dim() * (self.lin.conv_kernel - 1);
+            for i in 0..n {
+                let has = rd.u8()?;
+                match (&c.lin[i], has) {
+                    (Some(_), 1) => {
+                        let s = rd.f32s()?;
+                        let cv = rd.f32s()?;
+                        if s.len() != want_s || cv.len() != want_conv {
+                            return Err(format!(
+                                "layer {i}: linear state is ({}, {}), want ({want_s}, {want_conv})",
+                                s.len(),
+                                cv.len()
+                            ));
+                        }
+                        c.lin[i] = Some(LinearState::from_parts(s, cv));
+                    }
+                    (None, 0) => {}
+                    _ => return Err(format!("layer {i}: linear state presence {has} does not match the model")),
+                }
+            }
+            // attention KV
+            if c.kv.is_empty() {
+                for i in 0..n {
+                    c.k[i] = rd.u16s()?;
+                    c.v[i] = rd.u16s()?;
+                    let full = matches!(self.layers[i].attn, QAttn::Full { .. });
+                    let want = if full { len * nch } else { 0 };
+                    if c.k[i].len() != want || c.v[i].len() != want {
+                        return Err(format!(
+                            "layer {i}: f16 KV is ({}, {}), want {want}",
+                            c.k[i].len(),
+                            c.v[i].len()
+                        ));
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let has = rd.u8()?;
+                    let Some(win) = c.kv[i].as_mut() else {
+                        if has != 0 {
+                            return Err(format!("layer {i}: KV1 window present for a layer without one"));
+                        }
+                        continue;
+                    };
+                    if has != 1 {
+                        return Err(format!("layer {i}: KV1 window missing"));
+                    }
+                    let n1 = rd.u64()? as usize;
+                    let nf = rd.u64()? as usize;
+                    let w = rd.u64()? as usize;
+                    let kg = rd.u64()? as usize;
+                    let vg = rd.u64()? as usize;
+                    let rot = rd.u8()?;
+                    let kb = rd.u8s()?;
+                    let ks = rd.u16s()?;
+                    let vb = rd.u8s()?;
+                    let vs = rd.u16s()?;
+                    let kf = rd.u16s()?;
+                    let vf = rd.u16s()?;
+                    if w != win.w || kg != win.k1.group() || vg != win.v1.group() {
+                        return Err(format!(
+                            "layer {i}: KV1 config (w={w}, kg={kg}, vg={vg}) differs from the model"
+                        ));
+                    }
+                    if (rot == 1) != win.rot.is_some() {
+                        return Err(format!("layer {i}: KV1 rot flag {rot} differs from the model"));
+                    }
+                    let nb = (nch + 7) / 8;
+                    let nsk = (nch + kg - 1) / kg;
+                    let nsv = (nch + vg - 1) / vg;
+                    if kb.len() != n1 * nb || ks.len() != n1 * nsk || vb.len() != n1 * nb || vs.len() != n1 * nsv {
+                        return Err(format!("layer {i}: KV1 plane sizes do not match n1={n1}"));
+                    }
+                    if kf.len() != nf * nch || vf.len() != nf * nch {
+                        return Err(format!("layer {i}: f16 window sizes do not match nf={nf}"));
+                    }
+                    if n1 + nf != len {
+                        return Err(format!("layer {i}: KV1 holds {} positions, session len is {len}", n1 + nf));
+                    }
+                    win.k1 = Kv1::from_raw_parts(nch, kg, kb, ks);
+                    win.v1 = Kv1::from_raw_parts(nch, vg, vb, vs);
+                    win.kf = kf;
+                    win.vf = vf;
+                }
+            }
+            // QSA raw-key rings and pooled keys (all rings, then all pooled keys, as written)
+            for i in 0..n {
+                c.ik[i].rows = rd.f32s()?;
+                if c.ik[i].rows.len() > QSA_POOL * QSA_HD || c.ik[i].rows.len() % QSA_HD != 0 {
+                    return Err(format!("layer {i}: QSA ring is {} floats", c.ik[i].rows.len()));
+                }
+            }
+            for i in 0..n {
+                match rd.u8()? {
+                    0 => c.pk[i] = PkVec::F32(rd.f32s()?),
+                    1 => {
+                        let q = rd.u8s()?.into_iter().map(|x| x as i8).collect();
+                        let sc = rd.u16s()?;
+                        c.pk[i] = PkVec::I8 { q, sc };
+                    }
+                    2 => {
+                        let q = rd.u8s()?;
+                        let sc = rd.u16s()?;
+                        c.pk[i] = PkVec::I4 { q, sc };
+                    }
+                    k => return Err(format!("layer {i}: unknown pooled-key kind {k}")),
+                }
+                // the model's own mode must match the file (config_hash already covers it)
+                let want_i8 = matches!(c.pk[i], PkVec::I8 { .. });
+                let want_i4 = matches!(c.pk[i], PkVec::I4 { .. });
+                if (want_i4 && !pk4_on()) || (want_i8 && !pk8_on() && !pk4_on()) {
+                    return Err(format!("layer {i}: pooled-key compression does not match CAUTREO_PK8/PK4"));
+                }
+                if self.layers[i].idx.is_none() {
+                    if c.pk[i].len() != 0 {
+                        return Err(format!("layer {i}: pooled QSA keys on a layer without an indexer"));
+                    }
+                    continue;
+                }
+                if c.pk[i].len() != len / QSA_POOL {
+                    return Err(format!(
+                        "layer {i}: {} pooled QSA keys for len {len}, want {}",
+                        c.pk[i].len(),
+                        len / QSA_POOL
+                    ));
+                }
+            }
+        }
+        if rd.p != body.len() {
+            return Err(format!("{} trailing body bytes", body.len() - rd.p));
+        }
+        Ok(logits)
+    }
+
     fn view<'a>(&'a self, t: &TensorInfo) -> Result<WeightView<'a>, String> {
         if let Some(b) = self.owned.get(&t.name) {
             return WeightView::new(cautreo_tensor::DType::Q8_0, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
@@ -620,41 +1755,68 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// Returns (mixed `[d]`, inject `[hc]`).
     fn hc_mix(&self, m: &HcMix, res: &[f32], mixed: &mut [f32], inject: &mut [f32]) -> Result<(), String> {
         let (d, hc) = (self.cfg.d_model, self.hc);
+        let _sp_alloc = crate::prof::span2(28);
         let mut xn = vec![0f32; hc * d];
-        self.gnorm(res, &m.norm, &mut xn);
+        drop(_sp_alloc);
+        {
+            let _sp = crate::prof::span2(29);
+            self.gnorm(res, &m.norm, &mut xn);
+        }
         let inv = 1.0 / hc as f32;
+        let _sp_alloc2 = crate::prof::span2(28);
         let mut lo = vec![0f32; m.lo];
+        drop(_sp_alloc2);
         if m.merged {
             let mut li = vec![0f32; m.lo + hc];
-            self.mv(&m.down, &xn, &mut li)?;
+            {
+                let _sp = crate::prof::span2(30);
+                self.mv(&m.down, &xn, &mut li)?;
+            }
             lo.copy_from_slice(&li[..m.lo]);
             for (o, v) in inject.iter_mut().zip(&li[m.lo..]) {
                 *o = v * inv;
             }
         } else {
-            match &m.inject {
-                Some(t) => self.mv_many(&mut [(&m.down, &xn, &mut lo), (t, &xn, &mut *inject)])?,
-                None => self.mv(&m.down, &xn, &mut lo)?,
+            {
+                let _sp = crate::prof::span2(30);
+                match &m.inject {
+                    Some(t) => self.mv_many(&mut [(&m.down, &xn, &mut lo), (t, &xn, &mut *inject)])?,
+                    None => self.mv(&m.down, &xn, &mut lo)?,
+                }
             }
             inject.iter_mut().for_each(|v| *v *= inv);
         }
-        for v in lo.iter_mut() {
-            let x = *v * inv;
-            *v = x * sigm(x);
-        }
-        let mut gate = vec![0f32; hc * d];
-        self.mv(&m.up, &lo, &mut gate)?;
-        mixed.iter_mut().for_each(|v| *v = 0.0);
-        for s in 0..hc {
-            for i in 0..d {
-                mixed[i] += xn[s * d + i] * sigm(gate[s * d + i]);
+        {
+            let _sp = crate::prof::span2(31);
+            for v in lo.iter_mut() {
+                let x = *v * inv;
+                *v = x * sigm(x);
             }
         }
-        mixed.iter_mut().for_each(|v| *v *= inv);
+        let _sp_alloc3 = crate::prof::span2(28);
+        let mut gate = vec![0f32; hc * d];
+        drop(_sp_alloc3);
+        {
+            let _sp = crate::prof::span2(32);
+            self.mv(&m.up, &lo, &mut gate)?;
+        }
+        {
+            let _sp = crate::prof::span2(33);
+            mixed.iter_mut().for_each(|v| *v = 0.0);
+            let xn_r: &[f32] = &xn;
+            let gate_r: &[f32] = &gate;
+            for s in 0..hc {
+                let xs = &xn_r[s * d..(s + 1) * d];
+                let g = &gate_r[s * d..(s + 1) * d];
+                cautreo_kernels::fast::sigm_mul_acc(mixed, xs, g);
+            }
+            mixed.iter_mut().for_each(|v| *v *= inv);
+        }
         Ok(())
     }
 
     fn hc_combine(&self, res: &mut [f32], out: &[f32], inject: &[f32]) {
+        let _sp = crate::prof::span2(34);
         let d = self.cfg.d_model;
         for s in 0..self.hc {
             let w = 2.0 * sigm(inject[s]);
@@ -662,6 +1824,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 res[s * d + i] += out[i] * w;
             }
         }
+    }
+
+    /// Row reader for the PLE table: the z3 table (`CAUTREO_PLE_Z3`) when on, else the GGUF
+    /// tensor (`dequant_row`).
+    fn ple_src<'a>(&'a self, p: &Ple, tb: &'a [u8]) -> Result<PleSrc<'a>, String> {
+        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        Ok(PleSrc { tw, z3: self.ple_z3.as_ref() })
     }
 
     /// PLE n-gram rows of the token at `cache.toks[pos]`.
@@ -696,13 +1865,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hcd = hc * d;
         let rows = self.ple_rows(p, &cache.toks, pos);
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let ps = self.ple_src(p, tb)?;
         let mut emb = vec![0f32; rows.len() * p.row];
         let cold = crate::residency::ram_limit().is_some();
         for (h, r) in rows.iter().enumerate() {
-            dequant_row(tw.dtype, tw.row(*r), &mut emb[h * p.row..(h + 1) * p.row]);
+            ps.row(*r, &mut emb[h * p.row..(h + 1) * p.row])?;
             if cold {
-                crate::residency::advise(tw.row(*r), crate::residency::Advice::Cold);
+                ps.cold(*r);
             }
         }
         q4dump("ple_embd", pos, &emb);
@@ -718,7 +1887,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let ps = self.ple_src(p, tb)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -728,11 +1897,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
         order.sort_unstable();
         for &(r, t, h) in &order {
-            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+            ps.row(r, &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row])?;
         }
         if cold {
             for &(r, _, _) in &order {
-                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+                ps.cold(r);
             }
         }
         let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);
@@ -786,29 +1955,44 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         cache.ple_hist.extend_from_slice(&nx);
     }
 
-    /// Store the raw indexer key of the token at `pos`; when it completes a block of
-    /// `QSA_POOL`, pool it: mean, rmsnorm, rotate to the block's first position.
-    fn qsa_push(&self, ix: &QIdx, ik: &mut Vec<f32>, pk: &mut Vec<f32>, kraw: &[f32], pos: usize) {
-        ik.extend_from_slice(kraw);
+    /// Pools the `QSA_POOL` raw keys `rows[0..QSA_POOL]` (position order) into one block key:
+    /// mean, rmsnorm, rope to `b0`, appended to `out`. The sum runs over rows `0..QSA_POOL` in
+    /// that order, so the result is bit-equal to pooling the same rows from a full history.
+    fn qsa_pool(&self, ix: &QIdx, rows: &[f32], b0: usize, out: &mut PkVec) {
+        let mut m = vec![0f32; QSA_HD];
+        for r in 0..QSA_POOL {
+            let row = &rows[r * QSA_HD..(r + 1) * QSA_HD];
+            m.iter_mut().zip(row).for_each(|(a, b)| *a += *b);
+        }
+        m.iter_mut().for_each(|a| *a /= QSA_POOL as f32);
+        let mut o = vec![0f32; QSA_HD];
+        self.be.rmsnorm(&m, &ix.k_norm, self.cfg.norm_eps, &mut o);
+        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, QSA_HD, &mut o, b0, false);
+        out.push(&o);
+    }
+
+    /// Store the raw indexer key of the token at `pos` in its layer's ring; when the token
+    /// completes a block of `QSA_POOL`, pool it: mean, rmsnorm, rotate to the block's first
+    /// position. `QSA_POOL` divides `pos + 1` at every pool, and every block starts at a
+    /// multiple of `QSA_POOL`, so the block's `QSA_POOL` rows are exactly the ring's rows
+    /// `0..QSA_POOL` (slot `pos % QSA_POOL`), and the sum runs over the same values in the same
+    /// order as a full append-only buffer would.
+    fn qsa_push(&self, ix: &QIdx, ik: &mut QsaRing, pk: &mut PkVec, kraw: &[f32], pos: usize) {
+        if ik.rows.is_empty() {
+            ik.rows.resize(QSA_POOL * QSA_HD, 0.0);
+        }
+        let slot = (pos % QSA_POOL) * QSA_HD;
+        ik.rows[slot..slot + QSA_HD].copy_from_slice(kraw);
         if (pos + 1) % QSA_POOL != 0 {
             return;
         }
         let b0 = pos + 1 - QSA_POOL;
-        let mut m = vec![0f32; QSA_HD];
-        for r in 0..QSA_POOL {
-            let row = &ik[(b0 + r) * QSA_HD..(b0 + r + 1) * QSA_HD];
-            m.iter_mut().zip(row).for_each(|(a, b)| *a += *b);
-        }
-        m.iter_mut().for_each(|a| *a /= QSA_POOL as f32);
-        let mut out = vec![0f32; QSA_HD];
-        self.be.rmsnorm(&m, &ix.k_norm, self.cfg.norm_eps, &mut out);
-        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, QSA_HD, &mut out, b0, false);
-        pk.extend_from_slice(&out);
+        self.qsa_pool(ix, &ik.rows, b0, pk);
     }
 
     /// Cells the token at `pos` attends to, or `None` when every cell is kept (dense).
     /// `qraw` is its raw indexer query (`QSA_NH * QSA_HD`).
-    fn qsa_cells(&self, ix: &QIdx, pk: &[f32], qraw: &[f32], pos: usize) -> Option<Vec<usize>> {
+    fn qsa_cells(&self, ix: &QIdx, pk: &PkVec, qraw: &[f32], pos: usize) -> Option<Vec<usize>> {
         let n_vis = (pos + 1) / QSA_POOL;
         if qsa_dense() || n_vis <= QSA_TOP {
             return None;
@@ -818,18 +2002,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             self.be.rmsnorm(src, &ix.q_norm, self.cfg.norm_eps, dst);
         }
         rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, QSA_HD, &mut q, pos, true);
-        let sc = 1.0 / (QSA_HD as f32).sqrt();
-        let mut score: Vec<(f32, u32)> = (0..n_vis)
-            .map(|j| {
-                let kj = &pk[j * QSA_HD..(j + 1) * QSA_HD];
-                let mut s = 0f32;
-                for qh in q.chunks_exact(QSA_HD) {
-                    let d: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
-                    s += d.max(0.0);
-                }
-                (s * sc, j as u32)
-            })
-            .collect();
+        let mut score: Vec<(f32, u32)> = vec![(0.0, 0); n_vis];
+        pk_bench(pk, &q, n_vis);
+        qsa_scores(&q, pk, &mut score);
         score.select_nth_unstable_by(QSA_TOP - 1, |a, b| b.0.total_cmp(&a.0));
         let n_tail = (pos + 1) % QSA_POOL;
         let mut cells = Vec::with_capacity(QSA_TOP * QSA_POOL + n_tail);
@@ -846,6 +2021,49 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         Some(cells)
     }
 
+    /// Attention over the cache of layer `li` at `n_ctx` positions: the plain f16 buffers, or the
+    /// split f16-window / 1-bit plane when `CAUTREO_KV1` is on. `cells` is the QSA cell subset.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_kv(
+        &self,
+        q: &[f32],
+        cache: &Q4Cache,
+        li: usize,
+        cells: Option<&[usize]>,
+        n_ctx: usize,
+        out: &mut [f32],
+        th: usize,
+    ) {
+        let win = cache.kv.get(li).and_then(|x| x.as_ref());
+        match (win.is_some(), cells) {
+            (true, Some(cs)) => {
+                let w = win.unwrap();
+                let row = self.shape.kv_dim();
+                let (mut kb, mut vb) = (Vec::with_capacity(cs.len() * row), Vec::with_capacity(cs.len() * row));
+                match w.rot.clone() {
+                    // Rotated plane: attend in the rotated basis. The plane cells gather straight
+                    // through the SIMD f16 kernel (no un-rotation), only the f16-window rows (the
+                    // few newest positions) are rotated into that basis; the query is rotated and
+                    // the output un-rotated once per layer instead of un-rotating every row.
+                    Some(r) => {
+                        w.gather_rot(cs, &mut kb, &mut vb);
+                        let mut qr = q[..self.shape.q_dim()].to_vec();
+                        r.apply_heads(&mut qr);
+                        attend_par(self.be.as_ref(), &self.shape, &qr, &kb, &vb, cs.len(), out, th);
+                        r.apply_inv_heads(&mut out[..self.shape.q_dim()]);
+                    }
+                    None => {
+                        w.gather(cs, &mut kb, &mut vb);
+                        attend_par(self.be.as_ref(), &self.shape, q, &kb, &vb, cs.len(), out, th);
+                    }
+                }
+            }
+            (true, None) => win.unwrap().attend(self.be.as_ref(), &self.shape, q, out, th),
+            (false, Some(cs)) => self.attend_cells(q, &cache.k[li], &cache.v[li], cs, out, th),
+            (false, None) => attend_par(self.be.as_ref(), &self.shape, q, &cache.k[li], &cache.v[li], n_ctx, out, th),
+        }
+    }
+
     /// Attention over the picked cells only.
     fn attend_cells(&self, q: &[f32], k: &[u16], v: &[u16], cells: &[usize], out: &mut [f32], th: usize) {
         let row = self.shape.n_kv_heads * self.shape.head_dim;
@@ -860,6 +2078,14 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// One token: returns `(logits, hidden)` where `hidden` is the head input (`d` floats,
     /// the output of `hc_mix(&self.head, ...)` that `self.output` is multiplied by).
     fn step_hidden(&self, tok: u32, cache: &mut Q4Cache) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let (l, h, _) = self.step_full(tok, cache)?;
+        Ok((l, h))
+    }
+
+    /// Token-by-token step returning `(logits, head_input, residual)`: `residual` is the trunk's
+    /// `hc*d` hyper-connection residual *before* the head mixer (what the MTP draft block reads
+    /// as `h_nextn`, llama.cpp `graph::t_h_nextn`).
+    fn step_full(&self, tok: u32, cache: &mut Q4Cache) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let pos = cache.len;
@@ -912,8 +2138,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     }
                     rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
                     rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut kk, pos, false);
-                    kv_push(&mut cache.k[li], &kk);
-                    kv_push(&mut cache.v[li], &vv);
+                    cache.kv_add(li, &kk, &vv);
                     let mut cells = None;
                     if let Some(ix) = &l.idx {
                         let mut kr = vec![0f32; QSA_HD];
@@ -926,8 +2151,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                     }
                     match &cells {
-                        Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, &mut ctx, self.be.threads()),
-                        None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, &mut ctx, self.be.threads()),
+                        Some(cs) => self.attend_kv(&q, cache, li, Some(cs), pos + 1, &mut ctx, self.be.threads()),
+                        None => self.attend_kv(&q, cache, li, None, pos + 1, &mut ctx, self.be.threads()),
                     }
                     ctx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     self.mv(wo, &ctx, &mut o)?;
@@ -980,11 +2205,435 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut logits = vec![0f32; self.cfg.vocab];
         self.mv(&self.output, &h, &mut logits)?;
         q4dump("result_output", pos, &logits);
-        Ok((logits, h))
+        Ok((logits, h, res))
     }
 
     fn step(&self, tok: u32, cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
         self.step_hidden(tok, cache).map(|(l, _)| l)
+    }
+
+    /// Bytes per cached position of one draft-block cache: `(f16, kv1)` — the plain f16 row
+    /// (K and V, `kv_dim() * 4` bytes) and, when `CAUTREO_KV1` is on, the 1-bit plane cost per
+    /// full position (K and V sign bytes + f16 scales); `0` in the second slot when KV1 is off.
+    pub fn mtp_cache_bytes_per_pos(&self) -> Option<(usize, usize)> {
+        self.mtp.as_ref()?;
+        let nch = self.shape.kv_dim();
+        let f16 = nch * 4;
+        let kv1 = match self.kv1 {
+            Some((_, kg, vg, _)) => {
+                let plane = |g: usize| {
+                    let g = g.max(1).min(nch.max(1));
+                    ((nch + 7) / 8) + 2 * ((nch + g - 1) / g)
+                };
+                plane(kg) + plane(vg)
+            }
+            None => 0,
+        };
+        Some((f16, kv1))
+    }
+
+    /// A fresh MTP draft-block cache (for `mtp_step`), or `None` when the block was not loaded
+    /// (`CAUTREO_MTP=1`). With `CAUTREO_KV1` on (`self.kv1`) the draft layer gets the same split
+    /// f16-window / 1-bit-plane cache as a trunk full-attention layer (`KvWin`), so the block's
+    /// KV stops being f16 at long contexts.
+    pub fn mtp_cache(&self) -> Option<MtpCache> {
+        let m = self.mtp.as_ref()?;
+        let kv = match self.kv1 {
+            Some((w, kg, vg, rot)) => {
+                let hd = self.shape.head_dim;
+                let mut win = KvWin::new(self.shape.kv_dim(), w, kg, vg).with_rot(hd, rot);
+                win.dump = std::env::var_os("CAUTREO_KV1_DUMP").is_some();
+                vec![Some(win)]
+            }
+            None => Vec::new(),
+        };
+        let _ = m;
+        Some(MtpCache {
+            c: Q4Cache {
+                k: vec![Vec::new()],
+                v: vec![Vec::new()],
+                kv,
+                lin: vec![None],
+                toks: Vec::new(),
+                ple_hist: Vec::new(),
+                len: 0,
+                ik: vec![QsaRing::default()],
+                pk: vec![PkVec::new()],
+            },
+        })
+    }
+
+    /// The MTP (nextn) draft block on one token: `tok` at trunk position `pos`, paired with the
+    /// trunk residual `hidden_prev` (`hc*d` floats, `step_full`'s third return / `h_nextn`) of
+    /// position `pos - 1`. Returns `(logits, residual)`: the logits are the next-next-token
+    /// distribution (`self.output` over the block's own head mixer), the residual is the block's
+    /// `hc*d` state, which becomes `hidden_prev` for a chained second draft token.
+    ///
+    /// `pos` must equal the number of tokens the draft cache has already consumed (one per trunk
+    /// position, starting at 0 with a zero hidden as in llama.cpp `graph_mtp`).
+    pub fn mtp_step(
+        &self,
+        c: &mut MtpCache,
+        tok: u32,
+        hidden_prev: &[f32],
+        pos: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let m = self.mtp.as_ref().ok_or("MTP block not loaded (CAUTREO_MTP=1)")?;
+        let res = self.mtp_block(c, tok, hidden_prev, pos)?;
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let (mut h, mut inj) = (vec![0f32; d], vec![0f32; hc]);
+        let _sp = crate::prof::span(0);
+        self.hc_mix(&m.head, &res, &mut h, &mut inj)?;
+        let mut logits = vec![0f32; self.cfg.vocab];
+        self.mv(&self.output, &h, &mut logits)?;
+        Ok((logits, res))
+    }
+
+    /// The draft block without the lm head: the block's `hc*d` residual after its MoE (the
+    /// `hidden_prev` of a chained draft step, and the state needed to keep the draft cache in
+    /// step with the trunk). `mtp_step` = this + `hc_mix(nextn.hc_head)` + `self.output`.
+    pub fn mtp_step_res(&self, c: &mut MtpCache, tok: u32, hidden_prev: &[f32], pos: usize) -> Result<Vec<f32>, String> {
+        self.mtp_block(c, tok, hidden_prev, pos)
+    }
+
+    /// The MTP draft block for any number of rows across sessions in ONE batched call. Row `t`
+    /// belongs to session `sess[t]`, drafts token `toks[t]` at trunk position `poss[t]` paired
+    /// with the trunk residual `hiddens[t]`. Rows of one session must be contiguous and in
+    /// increasing position order, starting at that session's cache length (so a session's rows
+    /// form its own history in order; sessions are independent). `want[t]` selects the rows whose
+    /// logits are returned (the rest only advance the cache). Returns `(logits, residual)` per
+    /// row; `logits[t]` is empty when `want[t]` is false.
+    ///
+    /// Every weight read is shared by the whole batch (`enorm`/`hnorm`, one `eh_proj` matmul over
+    /// `n * hc` rows, `hc_mix_b` for the mixers, `mm` for q/k/v/o and the indexer, `moe_ffn_batch`
+    /// for the router + experts, `hc_mix_b` + `mm` for the head over the wanted rows). Attention,
+    /// QSA and the KV append run per session on the shared pool (one session per pool chunk, its
+    /// rows in order), exactly like `step_multi`. Per-row values equal `mtp_step`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_step_rows(
+        &self,
+        caches: &mut [&mut MtpCache],
+        sess: &[usize],
+        toks: &[u32],
+        hiddens: &[&[f32]],
+        poss: &[usize],
+        want: &[bool],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let m = self.mtp.as_ref().ok_or("MTP block not loaded (CAUTREO_MTP=1)")?;
+        let n = toks.len();
+        let ns = caches.len();
+        if sess.len() != n || hiddens.len() != n || poss.len() != n || want.len() != n {
+            return Err("mtp_step_rows: one session, hidden, position and want flag per row".into());
+        }
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let eps = self.cfg.norm_eps;
+        for t in 0..n {
+            if hiddens[t].len() != hcd {
+                return Err(format!("mtp_step_rows: hidden {t} has {} floats, want {hcd}", hiddens[t].len()));
+            }
+            if sess[t] >= ns {
+                return Err(format!("mtp_step_rows: row {t} names session {} of {ns}", sess[t]));
+            }
+            if toks[t] as usize >= self.cfg.vocab {
+                return Err(format!("mtp_step_rows: token {} out of vocabulary", toks[t]));
+            }
+        }
+        // rows per session, in order: contiguous and ascending, positions consecutive from the
+        // cache's current length (validated before anything is modified)
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::new(); // (session, row_start, rows)
+        {
+            let mut next_pos: Vec<usize> = caches.iter().map(|c| c.c.len).collect();
+            for t in 0..n {
+                let s = sess[t];
+                match ranges.last_mut() {
+                    Some(last) if last.0 == s => {
+                        if poss[t] != next_pos[s] {
+                            return Err(format!(
+                                "mtp_step_rows: row {t} at position {} but session {s} expects {}",
+                                poss[t], next_pos[s]
+                            ));
+                        }
+                        last.2 += 1;
+                    }
+                    Some(last) if last.0 > s => {
+                        return Err("mtp_step_rows: rows must be grouped by ascending session".into());
+                    }
+                    _ => {
+                        if poss[t] != next_pos[s] {
+                            return Err(format!(
+                                "mtp_step_rows: row {t} at position {} but session {s} expects {}",
+                                poss[t], next_pos[s]
+                            ));
+                        }
+                        ranges.push((s, t, 1));
+                    }
+                }
+                next_pos[s] += 1;
+            }
+        }
+        let (nh, nkv, hd) = (self.shape.n_heads, self.shape.n_kv_heads, self.shape.head_dim);
+        let QAttn::Full { wq, wk, wv, wo, q_norm, k_norm } = &m.layer.attn else {
+            return Err("mtp_step_rows: draft layer is not full attention".into());
+        };
+        // --- nextn input fusion: e_norm [d] + h_norm [hc*d] -> eh_in [n*hc, 2d] -> eh_proj ---
+        let mut eh_in = vec![0f32; n * hc * 2 * d];
+        {
+            let _sp = crate::prof::span(4);
+            let ew = self.view(&self.embd)?;
+            let (mut e, mut e_norm, mut h_norm) = (vec![0f32; d], vec![0f32; d], vec![0f32; hcd]);
+            for t in 0..n {
+                dequant_row(ew.dtype, ew.row(toks[t] as usize), &mut e);
+                self.be.rmsnorm(&e, &m.enorm, eps, &mut e_norm);
+                self.be.rmsnorm(hiddens[t], &m.hnorm, eps, &mut h_norm);
+                for s in 0..hc {
+                    let b = (t * hc + s) * 2 * d;
+                    eh_in[b..b + d].copy_from_slice(&e_norm);
+                    eh_in[b + d..b + 2 * d].copy_from_slice(&h_norm[s * d..(s + 1) * d]);
+                }
+            }
+        }
+        let mut res = vec![0f32; n * hcd];
+        self.mm(&m.eh, &eh_in, n * hc, &mut res)?;
+        let (mut h, mut inj, mut o) = (vec![0f32; n * d], vec![0f32; n * hc], vec![0f32; n * d]);
+        {
+            let _sp = crate::prof::span(9);
+            self.hc_mix_b(&m.layer.attn_mix, n, &res, &mut h, &mut inj)?;
+        }
+        // --- attention: per-session history, projections batched over all rows ---
+        {
+            let _sp = crate::prof::span(7);
+            let (mut qf, mut kk, mut vv) =
+                (vec![0f32; n * 2 * nh * hd], vec![0f32; n * nkv * hd], vec![0f32; n * nkv * hd]);
+            self.mm(wq, &h, n, &mut qf)?;
+            self.mm(wk, &h, n, &mut kk)?;
+            self.mm(wv, &h, n, &mut vv)?;
+            let mut ctx = vec![0f32; n * nh * hd];
+            let (mut kr, mut qr) = (Vec::new(), Vec::new());
+            if let Some(ix) = &m.layer.idx {
+                kr = vec![0f32; n * QSA_HD];
+                self.mm(&ix.kp, &h, n, &mut kr)?;
+                if !qsa_dense() && poss.iter().any(|&p| (p + 1) / QSA_POOL > QSA_TOP) {
+                    qr = vec![0f32; n * QSA_NH * QSA_HD];
+                    self.mm(&ix.qp, &h, n, &mut qr)?;
+                }
+            }
+            // SAFETY: session `s`'s cache is touched only by the chunk that owns range `s`.
+            let cp = CachePtrs(caches.iter_mut().map(|c| &mut c.c as *mut Q4Cache).collect());
+            let kkp = SyncPtr(kk.as_mut_ptr());
+            let cxp = SyncPtr(ctx.as_mut_ptr());
+            let inner_th = if sess_par_off() { self.be.threads() } else { 1 };
+            self.par_sessions(ranges.len(), &|rr| {
+                let (mut q, mut gt) = (vec![0f32; nh * hd], vec![0f32; nh * hd]);
+                let mut tmp = vec![0f32; hd];
+                for ri in rr {
+                    let (s, t0, mrows) = ranges[ri];
+                    // SAFETY: session `s` owns cache `s` and its rows t0..t0+mrows.
+                    let c = unsafe { &mut *cp.at(s) };
+                    for t in t0..t0 + mrows {
+                        let post = poss[t];
+                        let kt = unsafe { std::slice::from_raw_parts_mut(kkp.at(t * nkv * hd), nkv * hd) };
+                        let cx = unsafe { std::slice::from_raw_parts_mut(cxp.at(t * nh * hd), nh * hd) };
+                        let qft = &qf[t * 2 * nh * hd..(t + 1) * 2 * nh * hd];
+                        for hh in 0..nh {
+                            q[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[2 * hh * hd..(2 * hh + 1) * hd]);
+                            gt[hh * hd..(hh + 1) * hd].copy_from_slice(&qft[(2 * hh + 1) * hd..(2 * hh + 2) * hd]);
+                        }
+                        for x in q.chunks_exact_mut(hd) {
+                            self.be.rmsnorm(x, q_norm, self.cfg.norm_eps, &mut tmp);
+                            x.copy_from_slice(&tmp);
+                        }
+                        for x in kt.chunks_exact_mut(hd) {
+                            self.be.rmsnorm(x, k_norm, self.cfg.norm_eps, &mut tmp);
+                            x.copy_from_slice(&tmp);
+                        }
+                        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, post, true);
+                        rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, post, false);
+                        c.kv_add(0, kt, &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                        let mut cells = None;
+                        if let Some(ix) = &m.layer.idx {
+                            self.qsa_push(ix, &mut c.ik[0], &mut c.pk[0], &kr[t * QSA_HD..(t + 1) * QSA_HD], post);
+                            if !qr.is_empty() {
+                                let qrt = &qr[t * QSA_NH * QSA_HD..(t + 1) * QSA_NH * QSA_HD];
+                                cells = self.qsa_cells(ix, &c.pk[0], qrt, post);
+                            }
+                        }
+                        match &cells {
+                            Some(cs) => self.attend_kv(&q, c, 0, Some(cs), post + 1, cx, inner_th),
+                            None => self.attend_kv(&q, c, 0, None, post + 1, cx, inner_th),
+                        }
+                        cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
+                    }
+                }
+            });
+            self.mm(wo, &ctx, n, &mut o)?;
+        }
+        self.hc_combine_b(n, &mut res, &o, &inj);
+        // --- MoE: one router + expert pass for all rows ---
+        {
+            let _sp = crate::prof::span(9);
+            self.hc_mix_b(&m.layer.ffn_mix, n, &res, &mut h, &mut inj)?;
+        }
+        moe_ffn_batch(self.be.as_ref(), &self.src, &self.experts, &self.moe, &m.layer.moe, self.cfg.n_layers, n, &h, &mut o)?;
+        self.hc_combine_b(n, &mut res, &o, &inj);
+        // Every row's KV/QSA slot is written; the cache length only moves once the whole batch
+        // has succeeded, so a mid-batch error cannot leave a cache claiming rows it lacks.
+        for &(s, _, mrows) in &ranges {
+            caches[s].c.len += mrows;
+        }
+        // --- the block's own head mixer + shared lm head, for the wanted rows only ---
+        let want_ix: Vec<usize> = (0..n).filter(|&t| want[t]).collect();
+        let mut logits: Vec<Vec<f32>> = vec![Vec::new(); n];
+        if !want_ix.is_empty() {
+            let mw = want_ix.len();
+            let mut hrows = vec![0f32; mw * hcd];
+            for (j, &t) in want_ix.iter().enumerate() {
+                hrows[j * hcd..(j + 1) * hcd].copy_from_slice(&res[t * hcd..(t + 1) * hcd]);
+            }
+            let (mut hh, mut hinj) = (vec![0f32; mw * d], vec![0f32; mw * hc]);
+            {
+                let _sp = crate::prof::span(0);
+                self.hc_mix_b(&m.head, mw, &hrows, &mut hh, &mut hinj)?;
+            }
+            let mut all = vec![0f32; mw * self.cfg.vocab];
+            self.mm(&self.output, &hh, mw, &mut all)?;
+            for (j, &t) in want_ix.iter().enumerate() {
+                logits[t] = all[j * self.cfg.vocab..(j + 1) * self.cfg.vocab].to_vec();
+            }
+        }
+        let residuals = (0..n).map(|t| res[t * hcd..(t + 1) * hcd].to_vec()).collect();
+        Ok((logits, residuals))
+    }
+
+    /// The MTP draft block for `ns` tokens of `ns` different sessions in ONE batched pass:
+    /// `caches[t]` is session `t`'s draft cache, `toks[t]` the token it drafts on, `hiddens[t]`
+    /// its trunk residual at `pos[t] - 1`, `poss[t]` its trunk position. Returns `(logits,
+    /// residual)` per session in input order.
+    pub fn mtp_step_multi(
+        &self,
+        caches: &mut [&mut MtpCache],
+        toks: &[u32],
+        hiddens: &[&[f32]],
+        poss: &[usize],
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>, String> {
+        let sess: Vec<usize> = (0..toks.len()).collect();
+        let want = vec![true; toks.len()];
+        let (lgs, res) = self.mtp_step_rows(caches, &sess, toks, hiddens, poss, &want)?;
+        Ok(lgs.into_iter().zip(res).collect())
+    }
+
+    /// [`mtp_step_multi`] without the draft head's mixers / lm head: only the block's `hc*d`
+    /// residuals (the `hidden_prev` of a chained draft step, and the state the draft cache keeps
+    /// in step with the trunk). `mtp_step_multi` = this + `hc_mix_b(nextn.hc_head)` + lm head.
+    pub fn mtp_step_multi_res(
+        &self,
+        caches: &mut [&mut MtpCache],
+        toks: &[u32],
+        hiddens: &[&[f32]],
+        poss: &[usize],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let sess: Vec<usize> = (0..toks.len()).collect();
+        let want = vec![false; toks.len()];
+        let (_, res) = self.mtp_step_rows(caches, &sess, toks, hiddens, poss, &want)?;
+        Ok(res)
+    }
+
+    /// The MTP draft block's single-layer computation: `(enorm/hnorm/eh_proj)` → one trunk layer
+    /// (attn mix, full attention, ffn mix, MoE) → `hc*d` residual (before the block's own head).
+    fn mtp_block(&self, c: &mut MtpCache, tok: u32, hidden_prev: &[f32], pos: usize) -> Result<Vec<f32>, String> {
+        let m = self.mtp.as_ref().ok_or("MTP block not loaded (CAUTREO_MTP=1)")?;
+        let (d, hc) = (self.cfg.d_model, self.hc);
+        let hcd = hc * d;
+        let eps = self.cfg.norm_eps;
+        if hidden_prev.len() != hcd {
+            return Err(format!("mtp_step: hidden_prev has {} floats, want {hcd}", hidden_prev.len()));
+        }
+        if pos != c.c.len {
+            return Err(format!("mtp_step: pos {pos} != draft cache length {}", c.c.len));
+        }
+        let (nh, nkv, hd) = (self.shape.n_heads, self.shape.n_kv_heads, self.shape.head_dim);
+        let _sp = crate::prof::span(4);
+        // e_norm = rmsnorm(embd(tok), enorm)  [d]
+        let mut e = vec![0f32; d];
+        {
+            let ew = self.view(&self.embd)?;
+            dequant_row(ew.dtype, ew.row(tok as usize), &mut e);
+        }
+        let mut e_norm = vec![0f32; d];
+        self.be.rmsnorm(&e, &m.enorm, eps, &mut e_norm);
+        // h_norm = rmsnorm(hidden_prev, hnorm)  [hc*d], ONE global RMS (not per stream)
+        let mut h_norm = vec![0f32; hcd];
+        self.be.rmsnorm(hidden_prev, &m.hnorm, eps, &mut h_norm);
+        // res[s] = eh_proj @ concat(e_norm, h_norm[s])  for each hc stream
+        let mut eh_in = vec![0f32; hc * 2 * d];
+        for s in 0..hc {
+            eh_in[s * 2 * d..s * 2 * d + d].copy_from_slice(&e_norm);
+            eh_in[s * 2 * d + d..(s + 1) * 2 * d].copy_from_slice(&h_norm[s * d..(s + 1) * d]);
+        }
+        let mut res = vec![0f32; hcd];
+        self.mm(&m.eh, &eh_in, hc, &mut res)?;
+        let l = &m.layer;
+        let (mut h, mut inj, mut o) = (vec![0f32; d], vec![0f32; hc], vec![0f32; d]);
+        let mut tmp = vec![0f32; hd];
+        // --- attention ---
+        {
+            let _sp = crate::prof::span(9);
+            self.hc_mix(&l.attn_mix, &res, &mut h, &mut inj)?;
+        }
+        let QAttn::Full { wq, wk, wv, wo, q_norm, k_norm } = &l.attn else {
+            return Err("mtp_step: draft layer is not full attention".into());
+        };
+        let (mut qf, mut q, mut gt) = (vec![0f32; 2 * nh * hd], vec![0f32; nh * hd], vec![0f32; nh * hd]);
+        let (mut kk, mut vv, mut ctx) = (vec![0f32; nkv * hd], vec![0f32; nkv * hd], vec![0f32; nh * hd]);
+        {
+            let _sp = crate::prof::span(7);
+            self.mv_many(&mut [(wq, &h, &mut qf), (wk, &h, &mut kk), (wv, &h, &mut vv)])?;
+            for hh in 0..nh {
+                q[hh * hd..(hh + 1) * hd].copy_from_slice(&qf[2 * hh * hd..(2 * hh + 1) * hd]);
+                gt[hh * hd..(hh + 1) * hd].copy_from_slice(&qf[(2 * hh + 1) * hd..(2 * hh + 2) * hd]);
+            }
+            for x in q.chunks_exact_mut(hd) {
+                self.be.rmsnorm(x, q_norm, eps, &mut tmp);
+                x.copy_from_slice(&tmp);
+            }
+            for x in kk.chunks_exact_mut(hd) {
+                self.be.rmsnorm(x, k_norm, eps, &mut tmp);
+                x.copy_from_slice(&tmp);
+            }
+            rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
+            rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut kk, pos, false);
+            c.c.kv_add(0, &kk, &vv);
+            let mut cells = None;
+            if let Some(ix) = &l.idx {
+                let mut kr = vec![0f32; QSA_HD];
+                self.mv(&ix.kp, &h, &mut kr)?;
+                self.qsa_push(ix, &mut c.c.ik[0], &mut c.c.pk[0], &kr, pos);
+                if !qsa_dense() && (pos + 1) / QSA_POOL > QSA_TOP {
+                    let mut qr = vec![0f32; QSA_NH * QSA_HD];
+                    self.mv(&ix.qp, &h, &mut qr)?;
+                    cells = self.qsa_cells(ix, &c.c.pk[0], &qr, pos);
+                }
+            }
+            match &cells {
+                Some(cs) => self.attend_kv(&q, &c.c, 0, Some(cs), pos + 1, &mut ctx, self.be.threads()),
+                None => self.attend_kv(&q, &c.c, 0, None, pos + 1, &mut ctx, self.be.threads()),
+            }
+            ctx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
+            self.mv(wo, &ctx, &mut o)?;
+        }
+        self.hc_combine(&mut res, &o, &inj);
+        // --- MoE ---
+        {
+            let _sp = crate::prof::span(9);
+            self.hc_mix(&l.ffn_mix, &res, &mut h, &mut inj)?;
+        }
+        moe_ffn(self.be.as_ref(), &self.src, &self.experts, &self.moe, &l.moe, self.cfg.n_layers, &h, &mut o)?;
+        self.hc_combine(&mut res, &o, &inj);
+        c.c.len += 1;
+        Ok(res)
     }
 
     fn mm(&self, t: &TensorInfo, xs: &[f32], n: usize, ys: &mut [f32]) -> Result<(), String> {
@@ -1121,14 +2770,16 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// token); PLE, attention, the linear recurrence and routing stay in token order. Returns
     /// the logits of the last token.
     fn step_batch(&self, toks: &[u32], cache: &mut Q4Cache) -> Result<Vec<f32>, String> {
-        let mut l = self.step_batch_impl(toks, cache, toks.len() - 1)?;
+        let mut l = self.step_batch_impl(toks, cache, toks.len() - 1, None)?;
         Ok(l.pop().unwrap_or_default())
     }
 
     /// `step_batch` that runs the head (`hc_mix(&head)` + lm head) for positions `skip..` and
     /// returns those logits in order (`skip == n` = no logits, state only). The rest of the graph
     /// is the same arithmetic as `step_batch`, so each row equals the token-by-token value.
-    fn step_batch_impl(&self, toks: &[u32], cache: &mut Q4Cache, skip: usize) -> Result<Vec<Vec<f32>>, String> {
+    /// With `out_res` the trunk residual (`hc*d` floats, `h_nextn`) of every one of the `n`
+    /// rows is appended, in order (MTP drafting reads them).
+    fn step_batch_impl(&self, toks: &[u32], cache: &mut Q4Cache, skip: usize, out_res: Option<&mut Vec<Vec<f32>>>) -> Result<Vec<Vec<f32>>, String> {
         let n = toks.len();
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
@@ -1155,7 +2806,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
-                    if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
+                    if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
                         for t in 0..n {
                             self.ple(p, cache, pos0 + t, &mut res[t * hcd..(t + 1) * hcd])?;
                         }
@@ -1204,8 +2855,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                         rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
                         rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, pos, false);
-                        kv_push(&mut cache.k[li], kt);
-                        kv_push(&mut cache.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                        cache.kv_add(li, kt, &vv[t * nkv * hd..(t + 1) * nkv * hd]);
                         let cx = &mut ctx[t * nh * hd..(t + 1) * nh * hd];
                         let mut cells = None;
                         if let Some(ix) = &l.idx {
@@ -1216,8 +2866,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                             }
                         }
                         match &cells {
-                            Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, cx, self.be.threads()),
-                            None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, cx, self.be.threads()),
+                            Some(cs) => self.attend_kv(&q, cache, li, Some(cs), pos + 1, cx, self.be.threads()),
+                            None => self.attend_kv(&q, cache, li, None, pos + 1, cx, self.be.threads()),
                         }
                         cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     }
@@ -1257,6 +2907,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         }
         cache.len += n;
         let _sp = crate::prof::span(0);
+        if let Some(v) = out_res {
+            for t in 0..n {
+                v.push(res[t * hcd..(t + 1) * hcd].to_vec());
+            }
+        }
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(n.saturating_sub(skip));
         if skip + 1 == n {
             // Exactly the old single-token head path (bit-identical prefill logits).
@@ -1357,7 +3012,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 } else {
                     skip.saturating_sub(base)
                 };
-                out.extend(self.step_batch_impl(ch, c, local)?);
+                out.extend(self.step_batch_impl(ch, c, local, None)?);
                 base += ch.len();
             }
             Ok(())
@@ -1366,13 +3021,18 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     }
 
     /// Cheap rollback point for speculative decoding: records the position, copies the
-    /// linear-attention recurrence and the PLE conv history. Attention KV, the QSA indexer keys
-    /// and the token log are plain appends, so `rollback` truncates them.
+    /// linear-attention recurrence, the PLE conv history and the QSA raw-key rings. Attention
+    /// KV, the QSA pooled keys and the token log are plain appends, so `rollback` truncates them.
     pub fn mark(&self, state: &dyn State, into: &mut Q4Mark) -> Result<(), String> {
         let key = state as *const dyn State as *const () as usize;
         let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get(&key).ok_or("state does not belong to this model")?;
-        Self::mark_cache(c, into);
+        into.len = c.len;
+        crate::layers::copy_states_par(&mut into.lin, &c.lin);
+        into.ple_hist.clear();
+        into.ple_hist.extend_from_slice(&c.ple_hist);
+        into.ik.clear();
+        into.ik.extend(c.ik.iter().map(|r| r.rows.clone()));
         Ok(())
     }
 
@@ -1381,32 +3041,31 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get_mut(&key).ok_or("state does not belong to this model")?;
-        Self::rollback_cache(c, mk)
-    }
-
-    fn mark_cache(c: &Q4Cache, into: &mut Q4Mark) {
-        into.len = c.len;
-        crate::layers::copy_states_par(&mut into.lin, &c.lin);
-        into.ple_hist.clear();
-        into.ple_hist.extend_from_slice(&c.ple_hist);
-    }
-
-    fn rollback_cache(c: &mut Q4Cache, mk: &Q4Mark) -> Result<(), String> {
         if mk.len > c.len || mk.lin.len() != c.lin.len() {
             return Err("rollback: mark is not from this session's past".into());
         }
         let old = c.len;
         if old > 0 {
+            for w in c.kv.iter_mut().flatten() {
+                w.truncate(mk.len)?;
+            }
             for v in c.k.iter_mut().chain(c.v.iter_mut()) {
                 let w = v.len() / old;
                 v.truncate(w * mk.len);
             }
         }
-        for v in c.ik.iter_mut() {
-            v.truncate(v.len() / old.max(1) * mk.len);
-        }
+        // `pk` holds one block key per `QSA_POOL` positions: keep the blocks the rolled-back
+        // prefix covers (a mark inside a partial block drops that whole block; `qsa_push`
+        // re-pools it from the ring rows the mark restored).
         for v in c.pk.iter_mut() {
-            v.truncate(v.len() / (old / QSA_POOL).max(1) * (mk.len / QSA_POOL));
+            v.truncate_blocks(mk.len / QSA_POOL);
+        }
+        // The rings are overwritten in place, so put the marked rows back verbatim: a rollback
+        // of any depth restores the exact raw keys of the last partial block, and the next
+        // `qsa_push` overwrites from there as if the rolled-back tokens had never run.
+        for (r, saved) in c.ik.iter_mut().zip(&mk.ik) {
+            r.rows.clear();
+            r.rows.extend_from_slice(saved);
         }
         c.toks.truncate(mk.len);
         c.ple_hist.clear();
@@ -1414,59 +3073,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         c.len = mk.len;
         crate::layers::copy_states_par(&mut c.lin, &mk.lin);
         Ok(())
-    }
-
-    /// Batched-call guard. A mark copies every DeltaNet state of a session, which on a 35B
-    /// model costs ~19-28% of a 2-4 session decode step, so by default (`CAUTREO_Q4_SAFE_STEP`
-    /// unset) only calls that feed at least `SAFE_MIN_ROWS` (16) tokens per session are marked
-    /// (prefill, where the copy is small next to the work). "1" marks every call, "0" none.
-    /// Unmarked calls clear every session in the batch on failure and say so.
-    fn safe_step(rows_per_session: usize) -> bool {
-        const SAFE_MIN_ROWS: usize = 16;
-        static S: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        match *S.get_or_init(|| match std::env::var("CAUTREO_Q4_SAFE_STEP").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        }) {
-            Some(v) => v,
-            None => rows_per_session >= SAFE_MIN_ROWS,
-        }
-    }
-
-    /// Runs one batched call over `refs` (`rows` = fewest tokens any session feeds); on failure
-    /// every session goes back to where it was (or, when unmarked, is cleared) and the error
-    /// says which.
-    fn guarded<R>(
-        &self,
-        refs: &mut [&mut Q4Cache],
-        rows: usize,
-        f: impl FnOnce(&mut [&mut Q4Cache]) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let marks: Option<Vec<Q4Mark>> = Self::safe_step(rows).then(|| {
-            refs.iter()
-                .map(|c| {
-                    let mut mk = Q4Mark::default();
-                    Self::mark_cache(c, &mut mk);
-                    mk
-                })
-                .collect()
-        });
-        match f(refs) {
-            Ok(r) => Ok(r),
-            Err(e) => match marks {
-                Some(ms) => {
-                    for (c, mk) in refs.iter_mut().zip(&ms) {
-                        Self::rollback_cache(c, mk)?;
-                    }
-                    Err(format!("{e} (all {} sessions rolled back to before this call)", refs.len()))
-                }
-                None => {
-                    refs.iter_mut().for_each(|c| self.reset_cache(c));
-                    Err(format!("{e} (all {} sessions in the batch were cleared)", refs.len()))
-                }
-            },
-        }
     }
 
     /// Logits and final hidden state of every input position (`tokens.len()` vectors of `vocab`
@@ -1501,13 +3107,52 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         Ok((logits, hidden))
     }
 
+    /// Like `forward_all_with_hidden`, but `hidden[i]` is the trunk's `hc*d` hyper-connection
+    /// residual *before* the head mixer (`h_nextn`), which is what `mtp_step` reads as
+    /// `hidden_prev`. The logits are identical to `forward_all_with_hidden` (same `step_full`).
+    #[allow(clippy::type_complexity)]
+    pub fn forward_all_with_residual(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn State,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let mut logits = Vec::with_capacity(tokens.len());
+        let mut residual = Vec::with_capacity(tokens.len());
+        let bc = Self::batch_chunk();
+        self.with_cache(state, |c| {
+            if c.len + tokens.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+            }
+            for t in tokens {
+                if *t as usize >= self.cfg.vocab {
+                    return Err(format!("token {t} out of vocabulary"));
+                }
+            }
+            if bc <= 1 || q4dump_on() {
+                for t in tokens {
+                    let (lg, _, res) = self.step_full(*t, c)?;
+                    logits.push(lg);
+                    residual.push(res);
+                }
+                return Ok(());
+            }
+            for ch in tokens.chunks(bc) {
+                logits.extend(self.step_batch_impl(ch, c, 0, Some(&mut residual))?);
+            }
+            Ok(())
+        })?;
+        Ok((logits, residual))
+    }
+
     /// Clears a session's state after a failed forward (nothing left half updated).
     fn reset_cache(&self, c: &mut Q4Cache) {
         c.len = 0;
         c.k.iter_mut().chain(c.v.iter_mut()).for_each(|v| v.clear());
+        c.kv.iter_mut().flatten().for_each(|w| w.clear());
         c.toks.clear();
         c.ple_hist.clear();
-        c.ik.iter_mut().chain(c.pk.iter_mut()).for_each(|v| v.clear());
+        c.ik.iter_mut().for_each(|r| r.clear());
+        c.pk.iter_mut().for_each(|v| v.clear());
         for (st, r) in c.lin.iter_mut().zip(&self.recur) {
             if *r {
                 *st = Some(LinearState::new(&self.lin));
@@ -1523,7 +3168,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hcd = hc * d;
         let n = pos.len();
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let ps = self.ple_src(p, tb)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -1533,11 +3178,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
         order.sort_unstable();
         for &(r, t, h) in &order {
-            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+            ps.row(r, &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row])?;
         }
         if cold {
             for &(r, _, _) in &order {
-                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+                ps.cold(r);
             }
         }
         let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);
@@ -1571,7 +3216,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hcd = hc * d;
         let n = row_sess.len();
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+        let ps = self.ple_src(p, tb)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -1581,11 +3226,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
         order.sort_unstable();
         for &(r, t, h) in &order {
-            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+            ps.row(r, &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row])?;
         }
         if cold {
             for &(r, _, _) in &order {
-                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+                ps.cold(r);
             }
         }
         let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);
@@ -1630,19 +3275,22 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     fn step_prefill_multi(&self, toks: &[&[u32]], caches: &mut [&mut Q4Cache], cap: usize) -> Result<Vec<Vec<f32>>, String> {
         // only the last position of every session (the prefill contract of `forward_multi`)
         let skips: Vec<usize> = toks.iter().map(|t| t.len().saturating_sub(1)).collect();
-        let mut all = self.step_prefill_multi_logits(toks, caches, cap, &skips)?;
+        let mut all = self.step_prefill_multi_logits(toks, caches, cap, &skips, None)?;
         Ok(all.iter_mut().map(|v| v.pop().unwrap_or_default()).collect())
     }
 
     /// `step_prefill_multi` returning the logits of every position `>= skips[s]` of session `s`
     /// (`skips[s] = usize::MAX` means none), in order. Same rows, same arithmetic: only which
     /// rows go through the head changes, so a given position's logits equal `step_prefill_multi`.
+    /// With `res_out` the trunk residual (`hc*d` floats, `h_nextn`) of every row of session `s`
+    /// is appended to `res_out[s]`, in position order (MTP drafting reads them).
     fn step_prefill_multi_logits(
         &self,
         toks: &[&[u32]],
         caches: &mut [&mut Q4Cache],
         cap: usize,
         skips: &[usize],
+        mut res_out: Option<&mut Vec<Vec<Vec<f32>>>>,
     ) -> Result<Vec<Vec<Vec<f32>>>, String> {
         let ns = toks.len();
         debug_assert_eq!(ns, caches.len());
@@ -1701,15 +3349,12 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             // SAFETY: the raw pointers are only used inside `par_sessions` closures, where a
             // session is touched by the one chunk that owns it (rows of different sessions are
             // disjoint). `step_multi` uses the same pattern.
+            let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
             for (li, l) in self.layers.iter().enumerate() {
-                #[cfg(test)]
-                if tests::FAIL_AT_LAYER.with(|f| f.get()) == Some(li) {
-                    return Err(format!("test: injected failure at layer {li}"));
-                }
                 if let Some(p) = &self.ple {
                     if p.layer == li {
                         let _sp = crate::prof::span(8);
-                        if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
+                        if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
                             for t in 0..n {
                                 let s = row_sess[t];
                                 self.ple(p, caches[s], row_pos[t], &mut res[t * hcd..(t + 1) * hcd])?;
@@ -1719,8 +3364,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                     }
                 }
-                // Taken after any `&mut caches` reborrow above, so no stale raw pointer is used.
-                let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
                 {
                     let _sp = crate::prof::span(9);
                     self.hc_mix_b(&l.attn_mix, n, &res, &mut h, &mut inj)?;
@@ -1789,8 +3432,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                     let kt = unsafe { std::slice::from_raw_parts(kkp.at(t * nkv * hd), nkv * hd) };
                                     {
                                         let _sp2k = crate::prof::span2(23);
-                                        kv_push(&mut c.k[li], kt);
-                                        kv_push(&mut c.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                                        c.kv_add(li, kt, &vv[t * nkv * hd..(t + 1) * nkv * hd]);
                                     }
                                     let cx = unsafe { std::slice::from_raw_parts_mut(cxp.at(t * nh * hd), nh * hd) };
                                     let _sp2b = crate::prof::span2(2);
@@ -1808,8 +3450,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                     // The pool is busy with this job: attention runs on the
                                     // calling thread (heads only partition independent work).
                                     match &cells {
-                                        Some(cs) => self.attend_cells(&q, &c.k[li], &c.v[li], cs, cx, 1),
-                                        None => attend_par(self.be.as_ref(), &self.shape, &q, &c.k[li], &c.v[li], pos + 1, cx, 1),
+                                        Some(cs) => self.attend_kv(&q, c, li, Some(cs), pos + 1, cx, 1),
+                                        None => self.attend_kv(&q, c, li, None, pos + 1, cx, 1),
                                     }
                                     drop(_sp2b);
                                     let _sp2g = crate::prof::span2(24);
@@ -1899,6 +3541,14 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 self.hc_combine_b(n, &mut res, &o, &inj);
             }
             let _sp = crate::prof::span(0);
+            if let Some(rv) = res_out.as_deref_mut() {
+                for s in 0..ns {
+                    for i in 0..rl[s] {
+                        let t = rs[s] + i;
+                        rv[s].push(res[t * hcd..(t + 1) * hcd].to_vec());
+                    }
+                }
+            }
             // rows whose logits are wanted: feed offset `p0 + i` >= skips[s] of their session
             let mut want: Vec<(usize, usize)> = Vec::with_capacity(n);
             for s in 0..ns {
@@ -1978,10 +3628,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         // the backend's own threads. Both give identical bits (th only splits independent heads).
         let inner_th = if sess_par_off() { self.be.threads() } else { 1 };
         for (li, l) in self.layers.iter().enumerate() {
-            #[cfg(test)]
-            if tests::FAIL_AT_LAYER.with(|f| f.get()) == Some(li) {
-                return Err(format!("test: injected failure at layer {li}"));
-            }
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
@@ -2035,8 +3681,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                             }
                             rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, post, true);
                             rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, post, false);
-                            kv_push(&mut c.k[li], kt);
-                            kv_push(&mut c.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                            c.kv_add(li, kt, &vv[t * nkv * hd..(t + 1) * nkv * hd]);
                             let mut cells = None;
                             if let Some(ix) = &l.idx {
                                 self.qsa_push(ix, &mut c.ik[li], &mut c.pk[li], &kr[t * QSA_HD..(t + 1) * QSA_HD], post);
@@ -2046,8 +3691,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                 }
                             }
                             match &cells {
-                                Some(cs) => self.attend_cells(&q, &c.k[li], &c.v[li], cs, cx, inner_th),
-                                None => attend_par(self.be.as_ref(), &self.shape, &q, &c.k[li], &c.v[li], post + 1, cx, inner_th),
+                                Some(cs) => self.attend_kv(&q, c, li, Some(cs), post + 1, cx, inner_th),
+                                None => self.attend_kv(&q, c, li, None, post + 1, cx, inner_th),
                             }
                             cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                         }
@@ -2112,7 +3757,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     #[cfg(test)]
     fn forward_multi_cap(&self, toks: &[&[u32]], states: &mut [Box<dyn State>], cap: usize) -> Result<Vec<Vec<f32>>, String> {
         let keys: Vec<usize> =
-            states.iter().map(|s| s.as_ref() as *const dyn State as *const () as usize).collect();
+            states.iter().map(|s| &**s as *const dyn State as *const () as usize).collect();
         let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let mut caches = Vec::with_capacity(keys.len());
         for k in &keys {
@@ -2184,8 +3829,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         });
         let res = checked.and_then(|_| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let rows = toks.iter().map(|t| t.len()).min().unwrap_or(0);
-            self.guarded(&mut refs, rows, |r| self.step_prefill_multi_logits(toks, r, Self::prefill_multi_chunk(), skips))
+            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips, None);
+            if r.is_err() {
+                refs.into_iter().for_each(|c| self.reset_cache(c));
+            }
+            r
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -2195,11 +3843,86 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         res
     }
 
+    /// `forward_multi_logits` that also returns the trunk residual (`hc*d` floats, `h_nextn`) of
+    /// every fed row of every session, in position order: `(logits, residuals)`. The logits are
+    /// identical to `forward_multi_logits`; the residuals are what `mtp_step` reads as
+    /// `hidden_prev` for MTP drafting. Same row selection and arithmetic, only the capture of
+    /// `res` is added, so the bit pattern of every logit is unchanged.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_multi_logits_res(
+        &self,
+        toks: &[&[u32]],
+        states: &mut [&mut dyn State],
+        skips: &[usize],
+    ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>), String> {
+        if toks.len() != states.len() || skips.len() != toks.len() || toks.iter().any(|t| t.is_empty()) {
+            return Err("forward_multi_logits_res: one non-empty token list, state and skip per session".into());
+        }
+        // one session (or the no-batch dump mode): token by token
+        if toks.len() == 1 || q4dump_on() {
+            let mut lgs = Vec::with_capacity(toks.len());
+            let mut rss = Vec::with_capacity(toks.len());
+            for (t, st) in toks.iter().zip(states.iter_mut()) {
+                let (l, r) = self.forward_all_with_residual(t, *st)?;
+                let sk = skips[lgs.len()].min(t.len());
+                lgs.push(l[sk..].to_vec());
+                rss.push(r);
+            }
+            return Ok((lgs, rss));
+        }
+        if toks.len() < 2 {
+            return Err("forward_multi_logits_res: needs >= 1 session".into());
+        }
+        let keys: Vec<usize> =
+            states.iter().map(|s| *s as *const dyn State as *const () as usize).collect();
+        let mut caches = Vec::with_capacity(keys.len());
+        {
+            let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+            for k in &keys {
+                match m.remove(k) {
+                    Some(c) => caches.push((*k, c)),
+                    None => {
+                        for (k, c) in caches.drain(..) {
+                            m.insert(k, c);
+                        }
+                        return Err("state does not belong to this model (or is listed twice)".into());
+                    }
+                }
+            }
+        }
+        let checked = caches.iter().zip(toks.iter()).try_for_each(|((_, c), t)| {
+            for &tok in t.iter() {
+                if tok as usize >= self.cfg.vocab {
+                    return Err(format!("token {tok} out of vocabulary"));
+                }
+            }
+            if c.len + t.len() > self.cfg.max_ctx {
+                return Err(format!("qwen4exp: context over {} tokens", self.cfg.max_ctx));
+            }
+            Ok(())
+        });
+        let mut rss: Vec<Vec<Vec<f32>>> = vec![Vec::new(); toks.len()];
+        let res = checked.and_then(|_| {
+            let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
+            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips, Some(&mut rss));
+            if r.is_err() {
+                refs.into_iter().for_each(|c| self.reset_cache(c));
+            }
+            r
+        });
+        if let Ok(mut m) = self.reg.lock() {
+            for (k, c) in caches {
+                m.insert(k, c);
+            }
+        }
+        Ok((res?, rss))
+    }
+
     /// Advances several sessions by one call: item `i` feeds `toks[i]` to `states[i]`. When every
     /// list holds exactly one token, all sessions go through ONE batched step (`step_multi`), so
     /// the dense weights are read once per step for every session. Longer lists (prefill) go
     /// through `step_prefill_multi`, which batches all sessions' rows in chunks of at most
-    /// `CAUTREO_Q4_BATCH` rows (default 512). Returns the last position's logits of every
+    /// `CAUTREO_Q4_BATCH` rows (default 128). Returns the last position's logits of every
     /// session. On any input error nothing is changed.
     pub fn forward_multi(&self, toks: &[&[u32]], states: &mut [Box<dyn State>]) -> Result<Vec<Vec<f32>>, String> {
         if toks.len() != states.len() || toks.iter().any(|t| t.is_empty()) {
@@ -2209,11 +3932,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let single = toks.iter().all(|t| t.len() == 1);
-        if !single && env_once!(bool, std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0")) {
+        if !single && std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0") {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let keys: Vec<usize> =
-            states.iter().map(|s| s.as_ref() as *const dyn State as *const () as usize).collect();
+            states.iter().map(|s| &**s as *const dyn State as *const () as usize).collect();
         let mut caches = Vec::with_capacity(keys.len());
         {
             let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
@@ -2257,14 +3980,15 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let res = checked.and_then(|toks1| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let rows = toks.iter().map(|t| t.len()).min().unwrap_or(0);
-            self.guarded(&mut refs, rows, |r| {
-                if single {
-                    self.step_multi(&toks1, r)
-                } else {
-                    self.step_prefill_multi(toks, r, Self::prefill_multi_chunk())
-                }
-            })
+            let r = if single {
+                self.step_multi(&toks1, &mut refs)
+            } else {
+                self.step_prefill_multi(toks, &mut refs, Self::prefill_multi_chunk())
+            };
+            if r.is_err() {
+                refs.into_iter().for_each(|c| self.reset_cache(c));
+            }
+            r
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -2286,12 +4010,27 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
         let cache = Q4Cache {
             k: vec![Vec::new(); n],
             v: vec![Vec::new(); n],
+            kv: match self.kv1 {
+                Some((w, kg, vg, rot)) => (0..n)
+                    .map(|li| {
+                        if self.recur[li] || !matches!(self.layers[li].attn, QAttn::Full { .. }) {
+                            None
+                        } else {
+                            let hd = self.shape.head_dim;
+                            let mut win = KvWin::new(self.shape.kv_dim(), w, kg, vg).with_rot(hd, rot);
+                            win.dump = std::env::var_os("CAUTREO_KV1_DUMP").is_some();
+                            Some(win)
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
             lin: self.recur[..n].iter().map(|r| if *r { Some(LinearState::new(&self.lin)) } else { None }).collect(),
             toks: Vec::new(),
             ple_hist: Vec::new(),
             len: 0,
-            ik: vec![Vec::new(); n],
-            pk: vec![Vec::new(); n],
+            ik: vec![QsaRing::default(); n],
+            pk: (0..n).map(|_| PkVec::new()).collect(),
         };
         if let Ok(mut m) = self.reg.lock() {
             m.insert(st.key, cache);
@@ -2311,11 +4050,13 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let Ok(m) = self.reg.lock() else { return 0 };
         let Some(c) = m.get(&key) else { return 0 };
-        let f32s = |v: &Vec<Vec<f32>>| v.iter().map(|x| x.len() * 4).sum::<usize>();
+        let rings = c.ik.iter().map(|r| r.bytes()).sum::<usize>();
+
         c.k.iter().chain(c.v.iter()).map(|x| x.len() * 2).sum::<usize>()
+            + c.kv.iter().flatten().map(|w| w.bytes()).sum::<usize>()
             + c.lin.iter().flatten().map(|l| l.bytes()).sum::<usize>()
-            + f32s(&c.ik)
-            + f32s(&c.pk)
+            + rings
+            + c.pk.iter().map(|v| v.bytes()).sum::<usize>()
             + (c.toks.len() + c.ple_hist.len()) * 4
     }
     fn forward(&self, tokens: &[u32], state: &mut dyn State) -> Result<Vec<f32>, String> {
@@ -2541,44 +4282,113 @@ mod tests {
     /// Several sessions advanced in one batched `forward_multi` step give the same logits as
     /// running each session on its own (bit for bit), through prefill and decode; a bad input
     /// changes no session.
-    thread_local! {
-        pub(super) static FAIL_AT_LAYER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    }
 
-    /// A batched prefill that fails part way (after earlier layers already wrote KV and DeltaNet
-    /// state) leaves every session exactly where it was; a failed single-token step (unmarked by
-    /// default) clears the batch and says so.
+    /// `CAUTREO_KV1` on the tiny model: with a per-channel plane (group 1) the 1-bit cache is
+    /// lossless, so the logits equal the plain f16 cache; with group 128 (the whole 8-channel
+    /// row) the output still stays close, and a rollback into the plane is refused.
     #[test]
-    fn failed_batched_step_rolls_every_session_back() {
+    fn kv1_matches_f16_on_tiny_model() {
         let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
-        let pre: [&[u32]; 3] = [&[1, 2, 3, 4], &[6, 7], &[9, 10, 11]];
-        let prompts: [&[u32]; 3] =
-            [&[12, 13, 14, 15, 16, 17, 18, 19, 1, 2, 3, 4, 5, 6, 7, 8], &[2, 4, 6, 8, 10, 12, 14, 16, 18, 1, 3, 5, 7, 9, 11, 13, 15], &[19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 2, 4, 6, 8, 10, 12]];
-        let mut solo: Vec<_> = pre.iter().map(|_| m.new_state()).collect();
-        for (p, s) in pre.iter().zip(solo.iter_mut()) {
-            m.forward(p, s.as_mut()).unwrap();
-        }
-        let want: Vec<Vec<f32>> = prompts.iter().zip(solo.iter_mut()).map(|(p, s)| m.forward(p, s.as_mut()).unwrap()).collect();
-        let mut sts: Vec<_> = pre.iter().map(|_| m.new_state()).collect();
-        m.forward_multi(&pre, &mut sts).unwrap();
-        let last = m.layers.len() - 1;
-        FAIL_AT_LAYER.with(|f| f.set(Some(last)));
-        let e = m.forward_multi(&prompts, &mut sts).unwrap_err();
-        FAIL_AT_LAYER.with(|f| f.set(None));
-        assert!(e.contains("rolled back"), "{e}");
-        let got = m.forward_multi(&prompts, &mut sts).unwrap();
-        for i in 0..prompts.len() {
-            for (a, b) in got[i].iter().zip(&want[i]) {
-                assert_eq!(a.to_bits(), b.to_bits(), "after failed prefill, session {i}");
+        let toks: Vec<u32> = (0..12).map(|i| 1 + (i * 7 % 30) as u32).collect();
+        let mut base = m.new_state();
+        let mut want: Vec<Vec<f32>> = Vec::new();
+        m.forward_each(&toks, base.as_mut(), &mut |_, l| want.push(l.to_vec())).unwrap();
+        for (group, tol) in [(1usize, 1e-5f32), (128usize, 1e-1)] {
+            let mut mk = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+            mk.kv1 = Some((3, group, group, false));
+            let mut st = mk.new_state();
+            let mut got: Vec<Vec<f32>> = Vec::new();
+            mk.forward_each(&toks, st.as_mut(), &mut |_, l| got.push(l.to_vec())).unwrap();
+            assert_eq!(got.len(), want.len());
+            let mut d = 0f32;
+            for (a, b) in got.iter().zip(&want) {
+                for (x, y) in a.iter().zip(b) {
+                    d = d.max((x - y).abs());
+                }
+            }
+            let sc = want.iter().flatten().fold(0f32, |mm, x| mm.max(x.abs()));
+            assert!(d <= tol * sc.max(1.0), "group {group}: max diff {d} (scale {sc})");
+            // the state holds the compressed rows, not f16 ones
+            assert!(mk.state_bytes(st.as_ref()) > 0);
+            // decode a few more tokens: still close (the plane is in use for older positions)
+            let lg = mk.forward(&[toks[0]], st.as_mut()).unwrap();
+            let lb = m.forward(&[toks[0]], base.as_mut()).unwrap();
+            assert!(lg.iter().all(|x| x.is_finite()), "group {group}: non-finite logits");
+            assert_eq!(lg.len(), lb.len());
+            if group == 1 {
+                let dd = lg.iter().zip(&lb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(dd <= tol * sc.max(1.0), "group {group}: next diff {dd}");
             }
         }
-        // single-token step: unmarked by default, so a failure clears and says so
-        let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
-        let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
-        FAIL_AT_LAYER.with(|f| f.set(Some(last)));
-        let e = m.forward_multi(&toks, &mut sts).unwrap_err();
-        FAIL_AT_LAYER.with(|f| f.set(None));
-        assert!(e.contains("cleared") || e.contains("rolled back"), "{e}");
+    }
+
+    /// QSA indexer on the tiny model: add `indexer.*` weights to the full-attention layer
+    /// (layer 2). Every `QSA_POOL` tokens the layer's ring pools its 4 rows; the pooled keys
+    /// must be bit-equal to pooling the same rows out of an append-only history, so the ring
+    /// loses nothing. `pk` (pooled keys) is the only QSA data anything else reads.
+    #[test]
+    fn qsa_ring_pools_bit_exact() {
+        let mut t = tiny_q4();
+        let d = 32usize;
+        let mut b = Builder { infos: Vec::new(), data: Vec::new(), rng: SplitMix(0x9911) };
+        // full-attention layer is blk.2 (recur = [true, true, false])
+        b.mat("blk.2.indexer.k_proj.weight", QSA_HD, d);
+        b.mat("blk.2.indexer.q_proj.weight", QSA_NH * QSA_HD, d);
+        b.vec1("blk.2.indexer.k_norm.weight", QSA_HD, 1.0);
+        b.vec1("blk.2.indexer.q_norm.weight", QSA_HD, 1.0);
+        let base = t.data.len() as u64;
+        for info in b.infos.drain(..) {
+            let mut i = info.clone();
+            i.offset += base;
+            t.infos.push(i);
+        }
+        t.data.extend_from_slice(&b.data);
+        let m = Qwen4Model::load_with_backend(t, cautreo_kernels::detect()).unwrap();
+        assert!(m.layers[2].idx.is_some(), "layer 2 must have an indexer");
+        // 40 tokens: 10 complete blocks, no tail
+        let toks: Vec<u32> = (0..40).map(|i| 1 + (i * 11 % 30) as u32).collect();
+        // rollback to a mid-block position (34: block 8 covers 32..36), then run the tail
+        // again: pooled keys, ring rows and logits must equal a fresh session that only saw
+        // the accepted prefix, bit for bit.
+        let cut = 34usize;
+        let mut st = m.new_state();
+        m.forward(&toks[..cut], st.as_mut()).unwrap();
+        let mut mk = Q4Mark::default();
+        m.mark(st.as_ref(), &mut mk).unwrap();
+        let junk = m.forward(&[7, 8, 9, 10, 11, 12], st.as_mut()).unwrap();
+        assert!(junk.iter().all(|x| x.is_finite()));
+        m.rollback(st.as_mut(), &mk).unwrap();
+        let after = m.forward(&toks[cut..], st.as_mut()).unwrap();
+        let mut fresh = m.new_state();
+        m.forward(&toks[..cut], fresh.as_mut()).unwrap();
+        let want = m.forward(&toks[cut..], fresh.as_mut()).unwrap();
+        for (a, b) in after.iter().zip(&want) {
+            assert_eq!(a.to_bits(), b.to_bits(), "logits after rollback");
+        }
+        // pooled block keys and ring rows equal the fresh session's, bit for bit
+        let key = st.as_ref() as *const dyn State as *const () as usize;
+        let fkey = fresh.as_ref() as *const dyn State as *const () as usize;
+        let (c, cf) = {
+            let g = m.reg.lock().unwrap();
+            (g.get(&key).cloned().unwrap(), g.get(&fkey).cloned().unwrap())
+        };
+        assert_eq!(c.pk[2].len(), 10);
+        assert_eq!(c.ik[2].rows.len(), QSA_POOL * QSA_HD);
+        assert_eq!(c.pk[2].len(), cf.pk[2].len());
+        assert!(c.pk[2].bit_eq(&cf.pk[2]), "pooled key after rollback");
+        for (a, b) in c.ik[2].rows.iter().zip(&cf.ik[2].rows) {
+            assert_eq!(a.to_bits(), b.to_bits(), "ring row after rollback");
+        }
+        // the ring is what `state_bytes` counts: 4 rows x 128 f32 for the one indexed layer,
+        // not one row per token
+        let want_bytes = c.k.iter().chain(c.v.iter()).map(|x| x.len() * 2).sum::<usize>()
+            + c.kv.iter().flatten().map(|w| w.bytes()).sum::<usize>()
+            + c.lin.iter().flatten().map(|l| l.bytes()).sum::<usize>()
+            + c.ik.iter().map(|r| r.bytes()).sum::<usize>()
+            + c.pk.iter().map(|v| v.bytes()).sum::<usize>()
+            + (c.toks.len() + c.ple_hist.len()) * 4;
+        assert_eq!(m.state_bytes(st.as_ref()), want_bytes);
+        assert_eq!(c.ik[2].bytes(), QSA_POOL * QSA_HD * 4);
     }
 
     #[test]
@@ -3009,5 +4819,198 @@ mod tests {
         let (out2, drafted2, accepted2) = run(false);
         assert_eq!(out2, want, "rollback path must equal greedy");
         assert!(drafted2 > 0 && accepted2 < drafted2, "wrong drafts: {accepted2}/{drafted2}");
+    }
+    /// `C4ST` state file: saving a post-prefill session and loading it into a fresh session
+    /// continues bit-identically (f16 cache, KV1 with group 1 and group 128, rot on/off), and a
+    /// file written with a different KV1 config is refused rather than misread.
+    /// Same tiny model + indexer weights on the full-attention layer (layer 2): exercises the
+    /// QSA ring / pooled-key part of the `C4ST` layout (non-empty `ik` and `pk` arrays).
+    fn tiny_q4_indexer() -> TinyQ4 {
+        let mut t = tiny_q4();
+        let d = 32usize;
+        let mut b = Builder { infos: Vec::new(), data: Vec::new(), rng: SplitMix(0x9911) };
+        b.mat("blk.2.indexer.k_proj.weight", QSA_HD, d);
+        b.mat("blk.2.indexer.q_proj.weight", QSA_NH * QSA_HD, d);
+        b.vec1("blk.2.indexer.k_norm.weight", QSA_HD, 1.0);
+        b.vec1("blk.2.indexer.q_norm.weight", QSA_HD, 1.0);
+        let base = t.data.len() as u64;
+        for info in b.infos.drain(..) {
+            let mut i = info.clone();
+            i.offset += base;
+            t.infos.push(i);
+        }
+        t.data.extend_from_slice(&b.data);
+        t
+    }
+
+    #[test]
+    fn state_file_roundtrip_bit_exact() {
+        let toks: Vec<u32> = (0..24).map(|i| 1 + (i * 7 % 30) as u32).collect();
+        let follow: Vec<u32> = (0..6).map(|i| 1 + (i * 5 % 30) as u32).collect();
+        let dir = std::env::temp_dir().join(format!("c4st-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (model source, kv1, group, rot): plain f16, and KV1 with group 1 / group 128, rot
+        // off and on; the last two use the source with QSA indexer weights so the rings and
+        // pooled keys are non-empty.
+        let cases = [
+            (false, None, 0usize, false),
+            (false, Some(3usize), 1usize, false),
+            (true, Some(3), 1, false),
+            (true, Some(3), 128, false),
+            (true, Some(3), 1, true),
+        ];
+        for (idx_model, kv, group, rot) in cases {
+            let mk = || {
+                let src = if idx_model { tiny_q4_indexer() } else { tiny_q4() };
+                let mut m = Qwen4Model::load_with_backend(src, cautreo_kernels::detect()).unwrap();
+                m.kv1 = kv.map(|w| (w, group, group, rot));
+                m
+            };
+            let m = mk();
+            let mut st = m.new_state();
+            let l0 = m.forward(&toks, st.as_mut()).unwrap();
+            let path = dir.join(format!("st-{idx_model}-{group}-{rot}.bin"));
+            let mut sv = vec![st];
+            let n = m.save_state_file(&sv, &[l0.clone()], &path).unwrap();
+            assert!(n > 100 && std::fs::metadata(&path).unwrap().len() as usize == n);
+            let mut st = sv.pop().unwrap();
+            // uninterrupted continuation
+            let want = m.forward(&follow, st.as_mut()).unwrap();
+            // resumed continuation in a brand-new state
+            let m2 = mk();
+            let st2 = m2.new_state();
+            let mut s2 = vec![st2];
+            let got0 = m2.load_state_file(&mut s2, &path).unwrap();
+            assert_eq!(got0.len(), 1);
+            for (a, b) in got0[0].iter().zip(&l0) {
+                assert_eq!(a.to_bits(), b.to_bits(), "idx {idx_model} kv {kv:?} group {group} rot {rot}: stored logits");
+            }
+            let got = m2.forward(&follow, s2[0].as_mut()).unwrap();
+            for (a, b) in got.iter().zip(&want) {
+                assert_eq!(a.to_bits(), b.to_bits(), "idx {idx_model} kv {kv:?} group {group} rot {rot}: resumed logits");
+            }
+            // a different KV1 configuration must be refused
+            let src = if idx_model { tiny_q4_indexer() } else { tiny_q4() };
+            let mut m3 = Qwen4Model::load_with_backend(src, cautreo_kernels::detect()).unwrap();
+            m3.kv1 = match kv {
+                None => Some((3, 1, 1, rot)),
+                Some(_) => None,
+            };
+            let st3 = m3.new_state();
+            let mut s3 = vec![st3];
+            let e = m3.load_state_file(&mut s3, &path).unwrap_err();
+            assert!(e.contains("mismatch"), "expected a config mismatch error, got: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PkVec` compression: round-trip error is bounded by scale/2 per element, the int8 and
+    /// 4-bit score scans agree with the f32 scan of their own dequantised rows, and the AVX2
+    /// kernel matches the scalar one.
+    #[test]
+    fn pk_compress_roundtrip_and_score() {
+        let mut rng = SplitMix(0x5151);
+        let mut f = vec![0f32; 24 * QSA_HD];
+        for x in f.iter_mut() {
+            *x = rng.next_f32() * 3.0 - 1.5;
+        }
+        let mut q = vec![0f32; QSA_NH * QSA_HD];
+        for x in q.iter_mut() {
+            *x = rng.next_f32() * 2.0 - 1.0;
+        }
+        let n = 24usize;
+        // f32 reference scores
+        let mut ref_scores = vec![(0f32, 0u32); n];
+        let fpk = PkVec::F32(f.clone());
+        qsa_scores(&q, &fpk, &mut ref_scores);
+        for mode in 0..2 {
+            let mut pk = if mode == 0 { PkVec::I8 { q: Vec::new(), sc: Vec::new() } } else { PkVec::I4 { q: Vec::new(), sc: Vec::new() } };
+            for j in 0..n {
+                pk.push(&f[j * QSA_HD..(j + 1) * QSA_HD]);
+            }
+            assert_eq!(pk.len(), n);
+            // dequantise into f32 and check per-element error <= scale/2 + f16 rounding
+            let mut deq = vec![0f32; n * QSA_HD];
+            match &pk {
+                PkVec::I8 { q: qq, sc } => {
+                    for j in 0..n {
+                        let s = cautreo_tensor::f16_to_f32(sc[j]);
+                        for i in 0..QSA_HD {
+                            deq[j * QSA_HD + i] = qq[j * QSA_HD + i] as f32 * s;
+                        }
+                    }
+                }
+                PkVec::I4 { q: qq, sc } => {
+                    let mut buf = [0i8; QSA_HD];
+                    for j in 0..n {
+                        let s = cautreo_tensor::f16_to_f32(sc[j]);
+                        unpack_i4(&qq[j * (QSA_HD / 2)..(j + 1) * (QSA_HD / 2)], &mut buf);
+                        for i in 0..QSA_HD {
+                            deq[j * QSA_HD + i] = buf[i] as f32 * s;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let mut err = 0f32;
+            for (a, b) in f.iter().zip(&deq) {
+                err = err.max((a - b).abs());
+            }
+            // 4-bit step is 2*amax/14, 8-bit 2*amax/254; the f32 rows are bounded by 1.5
+            let bound = if mode == 0 { 0.02 } else { 0.25 };
+            assert!(err <= bound, "mode {mode}: max dequant error {err}");
+            // the compressed scan must agree with the f32 scan of the dequantised rows
+            let mut got = vec![(0f32, 0u32); n];
+            qsa_scores(&q, &pk, &mut got);
+            let mut want = vec![(0f32, 0u32); n];
+            qsa_scores(&q, &PkVec::F32(deq), &mut want);
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a.0 - b.0).abs() < 1e-3, "mode {mode}: score {} vs {}", a.0, b.0);
+                assert_eq!(a.1, b.1);
+            }
+        }
+    }
+
+    /// Scan speed, `cargo test --release pk_scan_speed -- --ignored --nocapture`:
+    /// the int8 score scan over `n` block keys vs the f32 scan of the same rows.
+    #[test]
+    #[ignore]
+    fn pk_scan_speed() {
+        let n = 65536usize; // 256k positions / 4
+        let mut rng = SplitMix(0x7777);
+        let mut f = vec![0f32; n * QSA_HD];
+        for x in f.iter_mut() {
+            *x = rng.next_f32() * 2.0 - 1.0;
+        }
+        let mut q = vec![0f32; QSA_NH * QSA_HD];
+        for x in q.iter_mut() {
+            *x = rng.next_f32() * 2.0 - 1.0;
+        }
+        let mut i8pk = PkVec::I8 { q: Vec::new(), sc: Vec::new() };
+        for j in 0..n {
+            i8pk.push(&f[j * QSA_HD..(j + 1) * QSA_HD]);
+        }
+        let fpk = PkVec::F32(f);
+        let mut out = vec![(0f32, 0u32); n];
+        let iters = 20usize;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            qsa_scores(&q, &fpk, &mut out);
+        }
+        let tf = t.elapsed().as_secs_f64() / iters as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            qsa_scores(&q, &i8pk, &mut out);
+        }
+        let ti = t.elapsed().as_secs_f64() / iters as f64;
+        eprintln!(
+            "pk_scan n={n} f32={:.2} ms ({:.1} ns/vec) i8={:.2} ms ({:.1} ns/vec) speedup={:.2}x",
+            tf * 1e3,
+            tf * 1e9 / n as f64,
+            ti * 1e3,
+            ti * 1e9 / n as f64,
+            tf / ti
+        );
+        assert!(tf / ti > 1.2, "int8 scan should be faster than f32");
     }
 }

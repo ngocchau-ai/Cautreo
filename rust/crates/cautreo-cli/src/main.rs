@@ -1,6 +1,7 @@
 mod bench;
 mod parity;
 mod ppl;
+mod q4hidden;
 mod source;
 
 use cautreo_formats::ModelSource;
@@ -24,7 +25,14 @@ const USAGE: &str = "usage:
   cautreo chatserve <model.gguf> [--threads T]
                 reads requests (n tok tok ...) from stdin, reuses kept states (prompt cache)
   cautreo multi <model.gguf> [--sessions N] [--prompt-len 64] [-n 64] [--threads T]
-                N concurrent greedy sessions over ONE loaded model (shared weights)
+                [--state-out FILE] [--state-in FILE]
+                N concurrent greedy sessions over ONE loaded model (shared weights);
+                --state-out writes the post-prefill state of every session (C4ST file) and
+                --state-in resumes from such a file instead of prefilling (a file written with
+                a different model / CAUTREO_KV1 config is refused)
+  cautreo q4hidden <qwen4.gguf> --tokens <trace.bin> --out <prefix> [--threads T]
+                qwen4exp: per-row logits + lm-head input hidden state for the 1020 rows of a
+                llama.cpp `--save-all-logits` trace (4 chunks x positions 256..510), for R1
   cautreo bench <model.gguf|hf_dir|synth[:arch]> [--threads T] [-n 128] [--prompt-len 32]
                 [--out file.json] [--runner-kind cloud|workstation|local-dev]
                 [--mem-bw GB/s] [--mb 512]
@@ -193,6 +201,10 @@ struct Opts {
     set: Option<String>,
     sessions: Option<usize>,
     tokens: Option<String>,
+    /// `--state-out <file>`: write the post-prefill session state (`C4ST` file) and exit path
+    state_out: Option<String>,
+    /// `--state-in <file>`: resume the sessions from a `C4ST` state file instead of prefilling
+    state_in: Option<String>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -250,6 +262,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--set" => o.set = Some(val("--set")?),
             "--sessions" => o.sessions = Some(num("--sessions", val("--sessions")?)?.max(1)),
             "--tokens" => o.tokens = Some(val("--tokens")?),
+            "--state-out" => o.state_out = Some(val("--state-out")?),
+            "--state-in" => o.state_in = Some(val("--state-in")?),
             "--ram-limit" => {
                 let v = val("--ram-limit")?;
                 let b = cautreo_models::residency::parse_size(&v)
@@ -403,6 +417,26 @@ fn cmd_multi(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// Context length recorded in a `C4ST` state file's JSON metadata (session 0's `len`); `None`
+/// for anything that is not a readable C4ST header. Reads only the header (not the body).
+fn state_file_len(path: &str) -> Option<usize> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[..4] != b"C4ST" {
+        return None;
+    }
+    let mlen = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+    if mlen > 1 << 20 {
+        return None;
+    }
+    let mut meta = vec![0u8; mlen];
+    f.read_exact(&mut meta).ok()?;
+    let meta: serde_json::Value = serde_json::from_slice(&meta).ok()?;
+    meta["sessions"][0]["len"].as_u64().map(|v| v as usize)
+}
+
 /// `multi` for `qwen4exp` (`Qwen4Model`): the B sessions prefill together through
 /// `forward_multi` (rows of all sessions batched in one chunk, weights read once per chunk)
 /// and then decode together through `forward_multi`, where every dense weight is read once per
@@ -413,7 +447,9 @@ fn cmd_multi(o: &Opts) -> Result<(), String> {
 fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
     use cautreo_models::Model;
     use std::time::Instant;
+    let tl = Instant::now();
     let model = cautreo_models::Qwen4Model::load_with_backend(src, backend(o.threads))?;
+    let load_s = tl.elapsed().as_secs_f64();
     let ns = o.sessions.unwrap_or(1);
     let p = o.prompt_len.unwrap_or(64).max(1);
     let n = o.n.unwrap_or(64).max(1);
@@ -426,6 +462,22 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
             .0 as u32
     };
     let prompts: Vec<Vec<u32>> = match std::env::var("CAUTREO_MULTI_REP").as_deref() {
+        Ok("3") => {
+            // real prompt ids from CAUTREO_MULTI_PROMPT=<file> (comma/newline separated ids):
+            // the first `p` ids for session 0, session s starts `3*s` ids further in (wrapping),
+            // so every session sees real text and the sessions differ.
+            let path = std::env::var("CAUTREO_MULTI_PROMPT").map_err(|_| "CAUTREO_MULTI_REP=3 needs CAUTREO_MULTI_PROMPT=<file>")?;
+            let txt = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let ids: Vec<u32> = txt
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|w| !w.is_empty())
+                .filter_map(|w| w.parse().ok())
+                .collect();
+            if ids.len() < p {
+                return Err(format!("{path}: {} ids, need prompt-len {p}", ids.len()));
+            }
+            (0..ns).map(|s| (0..p).map(|i| ids[(s * 3 + i) % ids.len()]).collect()).collect()
+        }
         Ok("1") => {
             // repeated-token prompts (like the `run` n-gram prompt) so n-gram speculation has
             // something to draft from; session s gets its own rotation of the cycle.
@@ -457,7 +509,50 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
             return cmd_multi_q4_ngram(&model, &prompts, ns, p, n, o, base_hwm, base_anon, t_all);
         }
     }
-    let (outs, prefill_s, decode_s): (Vec<Vec<u32>>, f64, f64) = if solo {
+    // `CAUTREO_MTP=1` (and the block loaded): MTP (nextn) speculative decoding
+    if !solo && std::env::var("CAUTREO_MTP").map(|v| !matches!(v.trim(), "" | "0" | "off" | "false")).unwrap_or(false)
+        && model.mtp_cache().is_some()
+    {
+        return cmd_multi_q4_mtp(&model, &prompts, ns, p, n, o, base_hwm, base_anon, t_all);
+    }
+    let mut state_b = 0usize;
+    let mut state_file_bytes = 0usize;
+    let mut resumed = false;
+    let mut ctx_len = p;
+    let (outs, prefill_s, decode_s): (Vec<Vec<u32>>, f64, f64) = if let Some(sf) = &o.state_in {
+        // Resume: load the saved post-prefill state of every session (`--state-in`) instead of
+        // prefilling, then decode `-n` tokens exactly as an uninterrupted run would (the stored
+        // next-token logits supply the first token).
+        let mut sts: Vec<_> = (0..ns).map(|_| model.new_state()).collect();
+        let tl = Instant::now();
+        let mut lgs = model.load_state_file(&mut sts, Path::new(sf))?;
+        state_file_bytes = std::fs::metadata(sf).map(|m| m.len() as usize).unwrap_or(0);
+        let load_s = tl.elapsed().as_secs_f64();
+        resumed = true;
+        ctx_len = state_file_len(sf).unwrap_or(p);
+        if lgs.iter().any(|l| l.is_empty()) {
+            // no stored logits: run the last token of the saved prompt to get them
+            let last: Vec<Vec<u32>> = prompts.iter().map(|q| vec![*q.last().unwrap()]).collect();
+            let cur: Vec<&[u32]> = last.iter().map(|v| v.as_slice()).collect();
+            lgs = model.forward_multi(&cur, &mut sts)?;
+        }
+        if let Some(so) = &o.state_out {
+            state_file_bytes = model.save_state_file(&sts, &lgs, Path::new(so))?;
+            eprintln!("state: wrote {} sessions to {so} ({state_file_bytes} bytes) after load", sts.len());
+        }
+        let td = Instant::now();
+        let mut outs: Vec<Vec<u32>> = (0..ns).map(|_| Vec::with_capacity(n)).collect();
+        for _ in 0..n {
+            for s in 0..ns {
+                outs[s].push(argmax(&lgs[s]));
+            }
+            let cur: Vec<&[u32]> = outs.iter().map(|o| std::slice::from_ref(o.last().unwrap())).collect();
+            lgs = model.forward_multi(&cur, &mut sts)?;
+        }
+        state_b = sts.iter().map(|st| model.state_bytes(st.as_ref())).sum();
+        eprintln!("state_in: {sf} ({state_file_bytes} bytes), load {:.3} s, sessions {ns}, ctx len {ctx_len}", load_s);
+        (outs, load_s, td.elapsed().as_secs_f64())
+    } else if solo {
         // Reference path: every session alone, sequentially (same code `run` uses).
         let mut outs = Vec::with_capacity(ns);
         let (mut pf, mut dc) = (0f64, 0f64);
@@ -466,6 +561,13 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
             let mut st = model.new_state();
             let mut lg = model.forward(prompt, st.as_mut())?;
             pf += tp.elapsed().as_secs_f64();
+            if let Some(so) = &o.state_out {
+                let f = if ns == 1 { so.clone() } else { format!("{so}.{s}") };
+                let r: Vec<Box<dyn cautreo_models::State>> = vec![st];
+                state_file_bytes = model.save_state_file(&r, &[lg.clone()], Path::new(&f))?;
+                st = r.into_iter().next().unwrap();
+                eprintln!("state: wrote session {s} ({}, {state_file_bytes} bytes) to {f}", prompt.len());
+            }
             let mut out = Vec::with_capacity(n);
             let td = Instant::now();
             for _ in 0..n {
@@ -473,6 +575,7 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
                 lg = model.forward(&[out[out.len() - 1]], st.as_mut())?;
             }
             dc += td.elapsed().as_secs_f64();
+            state_b += model.state_bytes(st.as_ref());
             let _ = s;
             outs.push(out);
         }
@@ -483,6 +586,11 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
         let cur: Vec<&[u32]> = prompts.iter().map(|p| p.as_slice()).collect();
         let mut lgs: Vec<Vec<f32>> = model.forward_multi(&cur, &mut sts)?;
         let prefill_s = tp.elapsed().as_secs_f64();
+        if let Some(so) = &o.state_out {
+            state_file_bytes = model.save_state_file(&sts, &lgs, Path::new(so))?;
+            let lens: Vec<usize> = prompts.iter().map(|q| q.len()).collect();
+            eprintln!("state: wrote {} session(s) {lens:?} to {so} ({state_file_bytes} bytes)", sts.len());
+        }
         if cautreo_models::prof::on() || cautreo_models::prof::on2() {
             eprintln!("prof_prefill {}", cautreo_models::prof::report());
             eprintln!("prof2_prefill {}", cautreo_models::prof::report2());
@@ -498,9 +606,13 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
             let cur: Vec<&[u32]> = outs.iter().map(|o| std::slice::from_ref(o.last().unwrap())).collect();
             lgs = model.forward_multi(&cur, &mut sts)?;
         }
+        state_b = sts.iter().map(|st| model.state_bytes(st.as_ref())).sum();
         (outs, prefill_s, td.elapsed().as_secs_f64())
     };
     let wall = t_all.elapsed().as_secs_f64();
+    if std::env::var_os("CAUTREO_DUMP_TOKENS").is_some() {
+        eprintln!("base_tokens {outs:?}");
+    }
     if cautreo_models::prof::on() || cautreo_models::prof::on2() {
         eprintln!("prof {}", cautreo_models::prof::report());
         eprintln!("prof2 {}", cautreo_models::prof::report2());
@@ -519,10 +631,505 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
         hashes.push(format!("\"{h:016x}\""));
     }
     println!(
-        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{p},\"n\":{n},\"wall_s\":{wall:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"agg_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"solo\":{solo},\"hwm_kb\":{},\"anon_kb\":{},\"load_hwm_kb\":{base_hwm},\"load_anon_kb\":{base_anon},\"hashes\":[{}]}}",
+        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{p},\"ctx_len\":{ctx_len},\"n\":{n},\"load_s\":{load_s:.3},\"wall_s\":{wall:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"agg_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"solo\":{solo},\"hwm_kb\":{},\"anon_kb\":{},\"load_hwm_kb\":{base_hwm},\"load_anon_kb\":{base_anon},\"state_bytes\":{state_b},\"state_file_bytes\":{state_file_bytes},\"resumed\":{resumed},\"hashes\":[{}]}}",
         o.threads,
         (ns * n) as f64 / wall,
         (ns * n) as f64 / decode_s.max(1e-9),
+        proc_kb("VmHWM:"),
+        proc_kb("RssAnon:"),
+        hashes.join(",")
+    );
+    Ok(())
+}
+
+/// MTP (nextn) speculative decoding for `multi` on Qwen4 (`CAUTREO_MTP=1`): every session keeps
+/// its trunk state, its own [`cautreo_models::MtpCache`] (the draft block's KV / indexer cache) and
+/// the last trunk residual. Per pass: the draft block proposes up to `CAUTREO_MTP_K` tokens
+/// (default 1) chained from the trunk residual of the previous position; the whole batch of
+/// `[pending, tok, drafts]` is verified in ONE `forward_multi_logits_res` pass (rows of all
+/// sessions batched, dense weights read once); the matching draft prefix is accepted, the trunk is
+/// rolled back (`Qwen4Model::rollback`) and the accepted tokens are replayed at the front of the
+/// next pass on a mismatch, and the draft cache is rolled back and re-fed with the trunk's true
+/// residuals so its KV never keeps a chained-draft row. Greedy output therefore equals plain
+/// `multi` bit for bit. Env: `CAUTREO_MTP_K` (max drafts per pass, default 1).
+fn cmd_multi_q4_mtp(
+    model: &cautreo_models::Qwen4Model<source::AnySource>,
+    prompts: &[Vec<u32>],
+    ns: usize,
+    p: usize,
+    n: usize,
+    o: &Opts,
+    base_hwm: u64,
+    base_anon: u64,
+    t_all: std::time::Instant,
+) -> Result<(), String> {
+    use cautreo_models::Model;
+    use std::time::Instant;
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    // `CAUTREO_MTP_NGRAM=1`: the draft block and an n-gram (history lookup) share the pass.
+    // Slot 1 of a session's drafts is always the MTP block's token (as with plain MTP); slots
+    // 2.. come from the session's own token history through `NgramIndex` when it has a match,
+    // and from the chained MTP block otherwise (same as `CAUTREO_MTP_K > 1`). `CAUTREO_MTP_K`
+    // defaults to 3 in that mode; `CAUTREO_NGRAM_N` (4) / `CAUTREO_NGRAM_MIN` (3 in this
+    // mode) size the index, and the chained fallback only runs on a history that repeats.
+    let ngram_on = std::env::var("CAUTREO_MTP_NGRAM")
+        .map(|v| !matches!(v.trim(), "" | "0" | "off" | "false"))
+        .unwrap_or(false);
+    // measured on the repeating prompt (s1, 5 interleaved reps): K=2 median 12.63, K=3 13.05,
+    // K=4 11.65, baseline (K=1) 11.58 tok/s; at s2 K=2/K=3 tie (15.77 / 15.69). K=3 is the
+    // default in this mode, `CAUTREO_MTP_K` still overrides it.
+    let kmax = env("CAUTREO_MTP_K", if ngram_on { 3 } else { 1 }).max(1);
+    let n_max = env("CAUTREO_NGRAM_N", 4).max(1);
+    // min suffix 3 in this mode: a 2-gram hit on ordinary text is mostly a repeated token pair
+    // that drafts a wrong token, costing a verify row (measured: prompt (a) 17 passes / 37 rows
+    // with MIN=2 vs 17 / 37 identical-to-baseline at MIN=3, while the repeating prompt (b) keeps
+    // its 12 passes / tpp 2.83 at both).
+    let n_min = env("CAUTREO_NGRAM_MIN", 3).clamp(1, n_max);
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .fold((0usize, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b })
+            .0 as u32
+    };
+    let mut sts: Vec<_> = (0..ns).map(|_| model.new_state()).collect();
+    let mut mcs: Vec<_> = (0..ns).map(|_| model.mtp_cache().expect("mtp cache")).collect();
+    // marks: `mm2` right after the first draft row of a pass (len == llen + 1)
+    let mut mm2: Vec<cautreo_models::MtpMark> = (0..ns).map(|_| Default::default()).collect();
+    let mut tmk: Vec<cautreo_models::Q4Mark> = (0..ns).map(|_| Default::default()).collect();
+    // prefill: trunk residuals of every prompt position and the logits of the last one
+    let tp = Instant::now();
+    let cur: Vec<&[u32]> = prompts.iter().map(|q| q.as_slice()).collect();
+    let skips = vec![p - 1; ns];
+    let (plgs, pres) = {
+        let (l, rr) = {
+            let mut all: Vec<Box<dyn cautreo_models::State>> = std::mem::take(&mut sts);
+            let mut asts: Vec<&mut dyn cautreo_models::State> = Vec::with_capacity(ns);
+            for st in all.iter_mut() {
+                asts.push(st.as_mut());
+            }
+            let r = model.forward_multi_logits_res(&cur, &mut asts, &skips);
+            drop(asts);
+            sts = all;
+            r?
+        };
+        (l, rr)
+    };
+    let prefill_s = tp.elapsed().as_secs_f64();
+    if cautreo_kernels::mprof::on() {
+        eprintln!("mprof_prefill {}", cautreo_kernels::mprof::report());
+        cautreo_kernels::mprof::reset();
+    }
+    if cautreo_models::prof::on() || cautreo_models::prof::on2() {
+        eprintln!("prof_prefill {}", cautreo_models::prof::report());
+        eprintln!("prof2_prefill {}", cautreo_models::prof::report2());
+        cautreo_models::prof::reset();
+        cautreo_models::prof::reset2();
+    }
+    let td = Instant::now();
+    let mut outs: Vec<Vec<u32>> = (0..ns).map(|_| Vec::with_capacity(n)).collect();
+    let mut tok: Vec<u32> = (0..ns).map(|s| argmax(&plgs[s][0])).collect();
+    let mut prev_h: Vec<Vec<f32>> = (0..ns).map(|s| pres[s][p - 1].clone()).collect();
+    let mut llen: Vec<usize> = vec![p; ns];
+    // prime the draft caches: position q takes (t_q, h_{q-1}), with a zero hidden at q = 0.
+    // One batched `mtp_step_rows` call for every session's whole prompt (rows session-major, so
+    // each session's rows are its own consecutive history).
+    {
+        let zeros: Vec<Vec<f32>> = (0..ns).map(|s| vec![0f32; prev_h[s].len()]).collect();
+        let mut sess_v = Vec::with_capacity(ns * p);
+        let mut toks_v = Vec::with_capacity(ns * p);
+        let mut hids: Vec<Vec<f32>> = Vec::with_capacity(ns * p);
+        let mut poss_v = Vec::with_capacity(ns * p);
+        let want_v = vec![false; ns * p];
+        for s in 0..ns {
+            for q in 0..p {
+                sess_v.push(s);
+                toks_v.push(prompts[s][q]);
+                hids.push(if q == 0 { zeros[s].clone() } else { pres[s][q - 1].clone() });
+                poss_v.push(q);
+            }
+        }
+        let hr: Vec<&[f32]> = hids.iter().map(|h| h.as_slice()).collect();
+        let mut mr: Vec<&mut cautreo_models::MtpCache> = mcs.iter_mut().collect();
+        model.mtp_step_rows(&mut mr, &sess_v, &toks_v, &hr, &poss_v, &want_v)?;
+        drop(mr);
+    }
+    // `CAUTREO_MTP_BATCH=0`: per-session sequential drafting (the old path, for A/B checks)
+    let batch_draft = std::env::var("CAUTREO_MTP_BATCH").as_deref() != Ok("0");
+    let mut pending: Vec<Vec<u32>> = (0..ns).map(|_| Vec::new()).collect();
+    let mut drafts: Vec<Vec<u32>> = (0..ns).map(|_| Vec::new()).collect();
+    let mut feed: Vec<Vec<u32>> = (0..ns).map(|_| Vec::new()).collect();
+    // draft-block rows that re-feed the accepted drafts with the verify pass's true residuals,
+    // carried to the front of the next pass's draft call (one batched call per pass)
+    let mut rf: Vec<Vec<(u32, Vec<f32>, usize)>> = vec![Vec::new(); ns];
+    let (mut passes, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+    let (mut drafted_ng, mut accepted_ng) = (0usize, 0usize);
+    let (mut t_draft, mut t_ver, mut n_draft, mut n_refeed, mut rows_tot) = (0f64, 0f64, 0usize, 0usize, 0usize);
+    for s in 0..ns {
+        outs[s].push(tok[s]);
+    }
+    // `CAUTREO_MTP_NGRAM=1`: per-session n-gram index over the session's own history (prompt +
+    // generated tokens, last one == `tok[s]`); drafts slots 2.. of a pass when it has a match.
+    let mut hist: Vec<Vec<u32>> = (0..ns).map(|s| prompts[s].clone()).collect();
+    let mut idx: Vec<NgramIndex> = (0..ns).map(|_| NgramIndex::new(n_min, n_max)).collect();
+    let mut ngd: Vec<Vec<u32>> = (0..ns).map(|_| Vec::new()).collect();
+    // ngs: n-gram tokens the index predicted; ngn: of those, how many sit in `drafts[s]` slots 1..
+    let mut ngs: Vec<usize> = vec![0; ns];
+    let mut ngn: Vec<usize> = vec![0; ns];
+    let (mut drafted_chain, mut accepted_chain) = (0usize, 0usize);
+    // Draft-source arbitration. Slot 1 of a pass is always the MTP block's token. Slots 2..
+    // are the n-gram index's tokens when it has a match, otherwise the chained MTP block's.
+    // Each source is scored on its recent token-level acceptance (last `seen_max` passes that
+    // drafted with it); a source below `CAUTREO_MTP_NGRAM_MINACC` (default 0.5, 0 = never
+    // gate) is benched for `CAUTREO_MTP_NGRAM_COOL` passes (default 32) and then probed once.
+    // When both have a score, the one with the higher rate wins (n-gram on a tie). It only
+    // decides how many tokens are drafted, never which tokens are emitted, so the greedy
+    // output equals plain MTP bit for bit.
+    let minacc: f64 = std::env::var("CAUTREO_MTP_NGRAM_MINACC")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let cool_len = env("CAUTREO_MTP_NGRAM_COOL", 32).max(1);
+    let mut ng_seen: Vec<Vec<(u32, u32)>> = (0..ns).map(|_| Vec::new()).collect();
+    let mut ng_cool: Vec<usize> = vec![0; ns];
+    let mut ch_seen: Vec<Vec<(u32, u32)>> = (0..ns).map(|_| Vec::new()).collect();
+    let mut ch_cool: Vec<usize> = vec![0; ns];
+    // `rep`: this session's history repeats (the n-gram index matched in the last `rep_ttl`
+    // passes). Only then is the chained MTP block asked for slots 2.. when the n-gram has no
+    // match, so a non-repeating prompt keeps plain MTP K=1, i.e. exactly the baseline.
+    let rep_ttl = env("CAUTREO_MTP_NGRAM_REPTTL", 8).max(1);
+    let mut rep: Vec<usize> = vec![0; ns];
+    let mut probes = 0usize;
+    // recent token-level acceptance of a draft source: (accepted, drafted) pairs
+    let rate = |v: &Vec<(u32, u32)>| -> Option<f64> {
+        let tot: u32 = v.iter().map(|x| x.1).sum();
+        if tot == 0 {
+            return None;
+        }
+        Some(v.iter().map(|x| x.0).sum::<u32>() as f64 / tot as f64)
+    };
+    while outs.iter().any(|v| v.len() < n) {
+        let mut ks: Vec<usize> = vec![0; ns];
+        for s in 0..ns {
+            drafts[s].clear();
+            ngd[s].clear();
+            ngs[s] = 0;
+            ngn[s] = 0;
+            if outs[s].len() >= n {
+                continue;
+            }
+            let room = n - outs[s].len();
+            if room < 2 {
+                continue;
+            }
+            let cap = kmax.min(room - 1);
+            if ngram_on {
+                // history = prompt + everything generated so far; its last token is `tok[s]`
+                hist[s].clear();
+                hist[s].extend_from_slice(&prompts[s]);
+                hist[s].extend_from_slice(&outs[s]);
+                idx[s].update(&hist[s]);
+                // no extra rows on top of a backlog of unverified tokens: every rejected draft
+                // replays the pending prefix, so a growing `pending` would make the verify pass
+                // quadratic. A pass with slot 1 only always drains it.
+                let roomy = cap > 1 && pending[s].len() <= 1;
+                // n-gram drafts: only while their recent acceptance holds
+                let mut ng_ok = roomy;
+                if ng_cool[s] > 0 {
+                    ng_cool[s] -= 1;
+                    if ng_cool[s] > 0 {
+                        ng_ok = false;
+                    } else {
+                        probes += 1;
+                        ng_seen[s].clear();
+                    }
+                } else if ng_seen[s].len() >= 1 && rate(&ng_seen[s]).unwrap_or(0.0) < minacc {
+                    ng_ok = false;
+                    ng_cool[s] = cool_len;
+                    ng_seen[s].clear();
+                }
+                // the match itself is the repetition signal: it is read before the gate so
+                // benching the n-gram does not hide that this history repeats
+                if roomy {
+                    idx[s].draft(&hist[s], cap - 1, &mut ngd[s]);
+                }
+                if !ngd[s].is_empty() {
+                    rep[s] = rep_ttl;
+                }
+                if !ng_ok {
+                    ngd[s].clear();
+                }
+                ngs[s] = ngd[s].len().min(cap - 1);
+                if rep[s] > 0 {
+                    rep[s] -= 1;
+                }
+                // the better recent source wins; a source that keeps losing is not asked again
+                // until its bench expires
+                let ng_rate = rate(&ng_seen[s]);
+                let ch_rate = rate(&ch_seen[s]);
+                let use_ng = match (ng_rate, ch_rate) {
+                    (Some(a), Some(b)) => a + 0.05 >= b,
+                    _ => true,
+                };
+                // chained MTP: asked for slots 2.. on a history that repeats and when the
+                // n-gram is not the chosen source (or has no match)
+                let mut ch_ok = roomy && rep[s] > 0 && !(use_ng && ngs[s] > 0);
+                if ch_cool[s] > 0 {
+                    ch_cool[s] -= 1;
+                    if ch_cool[s] > 0 {
+                        ch_ok = false;
+                    } else {
+                        probes += 1;
+                        ch_seen[s].clear();
+                    }
+                } else if ch_seen[s].len() >= 2 && rate(&ch_seen[s]).unwrap_or(0.0) < minacc {
+                    ch_ok = false;
+                    ch_cool[s] = cool_len;
+                    ch_seen[s].clear();
+                }
+                if !use_ng {
+                    ngs[s] = 0;
+                }
+                ks[s] = if ngs[s] > 0 {
+                    1 + ngs[s]
+                } else if ch_ok {
+                    cap
+                } else {
+                    1
+                };
+            } else {
+                ks[s] = cap;
+            }
+        }
+        for s in 0..ns {
+            if ks[s] > 0 {
+                model.mark(sts[s].as_ref(), &mut tmk[s])?;
+            }
+        }
+        // ONE batched draft call: each session's pending refeed rows (want=false) followed by its
+        // first draft row for this pass (want=true). Rows are session-major (ascending session,
+        // each session's rows consecutive), which is the order `mtp_step_rows` expects.
+        let mut ctok: Vec<u32> = tok.clone();
+        let mut chid: Vec<Vec<f32>> = prev_h.clone();
+        {
+            let mut sess_v: Vec<usize> = Vec::new();
+            let mut toks_v: Vec<u32> = Vec::new();
+            let mut hids: Vec<Vec<f32>> = Vec::new();
+            let mut poss_v: Vec<usize> = Vec::new();
+            let mut want_v: Vec<bool> = Vec::new();
+            for s in 0..ns {
+                for (t, h, p0) in rf[s].drain(..) {
+                    sess_v.push(s);
+                    toks_v.push(t);
+                    hids.push(h);
+                    poss_v.push(p0);
+                    want_v.push(false);
+                    n_refeed += 1;
+                }
+                if ks[s] > 0 {
+                    sess_v.push(s);
+                    toks_v.push(tok[s]);
+                    hids.push(prev_h[s].clone());
+                    poss_v.push(llen[s]);
+                    want_v.push(true);
+                }
+            }
+            if !sess_v.is_empty() {
+                let _td = Instant::now();
+                let hr: Vec<&[f32]> = hids.iter().map(|h| h.as_slice()).collect();
+                let mut mr: Vec<&mut cautreo_models::MtpCache> = mcs.iter_mut().collect();
+                let (lgs, res) = model.mtp_step_rows(&mut mr, &sess_v, &toks_v, &hr, &poss_v, &want_v)?;
+                drop(mr);
+                t_draft += _td.elapsed().as_secs_f64();
+                for (k, &s) in sess_v.iter().enumerate() {
+                    if !want_v[k] {
+                        continue;
+                    }
+                    n_draft += 1;
+                    let d = argmax(&lgs[k]);
+                    drafts[s].push(d);
+                    ctok[s] = d;
+                    chid[s] = res[k].clone();
+                    // the draft cache now holds this session's `llen + 1` rows
+                    mcs[s].mark(&mut mm2[s]);
+                }
+            }
+        }
+        // `CAUTREO_MTP_NGRAM=1`: slots 2.. take the n-gram draft when the session has a match
+        // (slot 1 above is the MTP block's token). A session with no n-gram match keeps the
+        // chained-MTP fallback (`ks[s] == kmax`), exactly as `CAUTREO_MTP_K > 1`.
+        if ngram_on {
+            for s in 0..ns {
+                if ngs[s] > 0 {
+                    let take = ngs[s].min(ks[s].saturating_sub(1)).min(kmax.saturating_sub(1));
+                    for &t in &ngd[s][..take] {
+                        drafts[s].push(t);
+                    }
+                    ngn[s] = take;
+                }
+            }
+        }
+        // chained drafts 2..k (K=1 never enters this loop; each round is one batched call)
+        for i in 1..kmax {
+            // sessions that still need slot `i` (the n-gram filled fewer than `ks - 1` of them)
+            let act: Vec<usize> = (0..ns)
+                .filter(|&s| ks[s] > i && drafts[s].len() <= i && !(ngram_on && ngn[s] > 0))
+                .collect();
+            if act.is_empty() {
+                break;
+            }
+            let tk: Vec<u32> = act.iter().map(|&s| ctok[s]).collect();
+            let hr: Vec<&[f32]> = act.iter().map(|&s| chid[s].as_slice()).collect();
+            let ps: Vec<usize> = act.iter().map(|&s| llen[s] + i).collect();
+            let want_v = vec![true; act.len()];
+            let _td = Instant::now();
+            let mut mr: Vec<&mut cautreo_models::MtpCache> = mcs.iter_mut().collect();
+            let (lgs, res) = model.mtp_step_rows(&mut mr, &act, &tk, &hr, &ps, &want_v)?;
+            drop(mr);
+            t_draft += _td.elapsed().as_secs_f64();
+            n_draft += act.len();
+            for (k, &s) in act.iter().enumerate() {
+                let d = argmax(&lgs[k]);
+                drafts[s].push(d);
+                ctok[s] = d;
+                chid[s] = res[k].clone();
+            }
+        }
+        for s in 0..ns {
+            if outs[s].len() >= n {
+                continue;
+            }
+            feed[s].clear();
+            feed[s].extend_from_slice(&pending[s]);
+            feed[s].push(tok[s]);
+            feed[s].extend_from_slice(&drafts[s]);
+        }
+        let active: Vec<usize> = (0..ns).filter(|&s| outs[s].len() < n).collect();
+        let skips: Vec<usize> = active.iter().map(|&s| pending[s].len()).collect();
+        let toks: Vec<&[u32]> = active.iter().map(|&s| feed[s].as_slice()).collect();
+        let mut all: Vec<Box<dyn cautreo_models::State>> = std::mem::take(&mut sts);
+        let mut asts: Vec<&mut dyn cautreo_models::State> = Vec::with_capacity(active.len());
+        for (s, st) in all.iter_mut().enumerate() {
+            if active.contains(&s) {
+                asts.push(st.as_mut());
+            }
+        }
+        rows_tot += toks.iter().map(|t| t.len()).sum::<usize>();
+        let _tv = Instant::now();
+        let pr = model.forward_multi_logits_res(&toks, &mut asts, &skips);
+        t_ver += _tv.elapsed().as_secs_f64();
+        drop(asts);
+        sts = all;
+        let (lgs, hrows) = pr?;
+        passes += 1;
+        let mut prev_next: Vec<Option<Vec<f32>>> = vec![None; ns];
+        for (i, &s) in active.iter().enumerate() {
+            let d = drafts[s].len();
+            let m = pending[s].len();
+            let preds: Vec<u32> = lgs[i].iter().map(|l| argmax(l)).collect();
+            let mut j = 0usize;
+            while j < d && j < preds.len() && drafts[s][j] == preds[j] {
+                j += 1;
+            }
+            drafted += d;
+            accepted += j;
+            if ngram_on {
+                // slot 0 is the MTP token, slots 1..=ngn the n-gram drafts, the rest chained MTP
+                let extra = d.saturating_sub(1);
+                let extra_ok = j.saturating_sub(1).min(extra);
+                let ngn_here = ngn[s].min(extra);
+                drafted_ng += ngn_here;
+                accepted_ng += extra_ok.min(ngn_here);
+                drafted_chain += extra - ngn_here;
+                accepted_chain += extra_ok.saturating_sub(ngn_here);
+                if ngn_here > 0 {
+                    ng_seen[s].push((extra_ok.min(ngn_here) as u32, ngn_here as u32));
+                    if ng_seen[s].len() > 2 {
+                        ng_seen[s].remove(0);
+                    }
+                }
+                if extra > ngn_here {
+                    ch_seen[s].push((extra_ok.saturating_sub(ngn_here) as u32, (extra - ngn_here) as u32));
+                    if ch_seen[s].len() > 2 {
+                        ch_seen[s].remove(0);
+                    }
+                }
+
+            }
+            let next = preds[j];
+            let lold = llen[s];
+            // trunk state: on a miss drop the rejected rows and replay the accepted prefix
+            if j < d {
+                model.rollback(sts[s].as_mut(), &tmk[s])?;
+                pending[s].clear();
+                pending[s].extend_from_slice(&feed[s][..m + 1 + j]);
+            } else {
+                pending[s].clear();
+            }
+            // the draft block's KV: drop the chained draft rows (they used the draft's own
+            // residual as `h_nextn`, not the trunk's) and re-feed the accepted drafts with the
+            // verify pass's true residuals. The row of `tok` (the first draft step) is kept.
+            if d > 0 {
+                mcs[s].rollback(&mm2[s])?;
+                for r in 1..=j {
+                    // draft r sits at trunk position lold + r, paired with h_{lold + r - 1}
+                    rf[s].push((drafts[s][r - 1], hrows[i][m + r - 1].clone(), lold + r));
+                }
+            }
+            prev_next[s] = Some(hrows[i][m + j].clone());
+            for &t in &drafts[s][..j] {
+                if outs[s].len() < n {
+                    outs[s].push(t);
+                }
+            }
+            if outs[s].len() < n {
+                outs[s].push(next);
+            }
+            tok[s] = next;
+            llen[s] = lold + 1 + j;
+        }
+        for s in 0..ns {
+            if let Some(h) = prev_next[s].take() {
+                prev_h[s] = h;
+            }
+        }
+    }
+    let decode_s = td.elapsed().as_secs_f64();
+    let wall = t_all.elapsed().as_secs_f64();
+    let state_b: usize = sts.iter().map(|s| model.state_bytes(s.as_ref())).sum();
+    let mtp_b: usize = mcs.iter().map(|c| c.bytes()).sum();
+    let (pp_f16, pp_kv1) = model.mtp_cache_bytes_per_pos().unwrap_or((0, 0));
+    let mut hashes = Vec::with_capacity(ns);
+    for v in &outs {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for t in v {
+            for b in t.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        hashes.push(format!("\"{h:016x}\""));
+    }
+    if std::env::var_os("CAUTREO_MTP_TIMING").is_some() {
+        eprintln!("mtp_timing draft_s={t_draft:.3} n_draft={n_draft} n_refeed={n_refeed} verify_s={t_ver:.3} passes={passes} rows={rows_tot}");
+    }
+    if cautreo_kernels::mprof::on() {
+        eprintln!("{}", cautreo_kernels::mprof::report());
+    }
+    if cautreo_models::prof::on() || cautreo_models::prof::on2() {
+        eprintln!("prof {}", cautreo_models::prof::report());
+        eprintln!("prof2 {}", cautreo_models::prof::report2());
+    }
+    let acc_pct = if drafted == 0 { 0.0 } else { 100.0 * accepted as f64 / drafted as f64 };
+    let acc_ng_pct = if drafted_ng == 0 { 0.0 } else { 100.0 * accepted_ng as f64 / drafted_ng as f64 };
+    let tpp_val = if passes == 0 { 0.0 } else { rows_tot as f64 / passes as f64 };
+    if std::env::var_os("CAUTREO_DUMP_TOKENS").is_some() {
+        eprintln!("mtp_tokens {outs:?}");
+    }
+    println!(
+        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{p},\"n\":{n},\"wall_s\":{wall:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"agg_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"solo\":false,\"mtp\":true,\"ngram\":{},\"kmax\":{kmax},\"batched\":{batch_draft},\"passes\":{passes},\"rows\":{rows_tot},\"tpp\":{tpp_val:.3},\"drafted\":{drafted},\"accepted\":{accepted},\"accept_rate_pct\":{acc_pct:.2},\"drafted_ngram\":{drafted_ng},\"accepted_ngram\":{accepted_ng},\"accept_rate_ngram_pct\":{acc_ng_pct:.2},\"drafted_chain\":{drafted_chain},\"accepted_chain\":{accepted_chain},\"probes\":{probes},\"hwm_kb\":{},\"anon_kb\":{},\"load_hwm_kb\":{base_hwm},\"load_anon_kb\":{base_anon},\"state_bytes\":{state_b},\"mtp_cache_bytes\":{mtp_b},\"mtp_cache_pos_f16\":{pp_f16},\"mtp_cache_pos_kv1\":{pp_kv1},\"hashes\":[{}]}}",
+        o.threads,
+        (ns * n) as f64 / wall,
+        (ns * n) as f64 / decode_s.max(1e-9),
+        if ngram_on { "true" } else { "false" },
         proc_kb("VmHWM:"),
         proc_kb("RssAnon:"),
         hashes.join(",")
@@ -606,9 +1213,6 @@ fn cmd_multi_q4_ngram(
     // session's feed is at most 1 + k drafts (pending is replayed in the same pass)
     while outs.iter().any(|v| v.len() < n) {
         for s in 0..ns {
-            if outs[s].len() >= n {
-                continue; // finished: not fed, so no draft, no mark, no replay count
-            }
             idx[s].update(&hist[s]);
             let room = n - outs[s].len() - 1;
             drafts[s].clear();
@@ -695,10 +1299,8 @@ fn cmd_multi_q4_ngram(
             let next = predtok[j];
             if j < d.len() {
                 model.rollback(sts[s].as_mut(), &marks[s])?;
-                // the mark was taken before `pending` was fed: replay pending + tok + accepted
-                let keep = pending[s].len() + 1 + j;
                 pending[s].clear();
-                pending[s].extend_from_slice(&feed[s][..keep]);
+                pending[s].extend_from_slice(&feed[s][..1 + j]);
             } else {
                 pending[s].clear();
             }
@@ -719,6 +1321,7 @@ fn cmd_multi_q4_ngram(
         eprintln!("prof {}", cautreo_models::prof::report());
         eprintln!("prof2 {}", cautreo_models::prof::report2());
     }
+    let state_b: usize = sts.iter().map(|s| model.state_bytes(s.as_ref())).sum();
     let mut hashes = Vec::with_capacity(ns);
     for v in &outs {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -730,7 +1333,7 @@ fn cmd_multi_q4_ngram(
         hashes.push(format!("\"{h:016x}\""));
     }
     println!(
-        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{p},\"n\":{n},\"wall_s\":{wall:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"agg_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"solo\":false,\"ngram\":true,\"kmax\":{kmax},\"n_max\":{n_max},\"n_min\":{n_min},\"passes\":{passes},\"drafted\":{drafted},\"accepted\":{accepted},\"replayed\":{replayed},\"minacc\":{minacc:.2},\"gate_cd\":{},\"hw_reprobes\":{gate_probes},\"hwm_kb\":{},\"anon_kb\":{},\"load_hwm_kb\":{base_hwm},\"load_anon_kb\":{base_anon},\"hashes\":[{}]}}",
+        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{p},\"n\":{n},\"wall_s\":{wall:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"agg_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"solo\":false,\"ngram\":true,\"kmax\":{kmax},\"n_max\":{n_max},\"n_min\":{n_min},\"passes\":{passes},\"drafted\":{drafted},\"accepted\":{accepted},\"replayed\":{replayed},\"minacc\":{minacc:.2},\"gate_cd\":{},\"hw_reprobes\":{gate_probes},\"hwm_kb\":{},\"anon_kb\":{},\"load_hwm_kb\":{base_hwm},\"load_anon_kb\":{base_anon},\"state_bytes\":{state_b},\"hashes\":[{}]}}",
         o.threads,
         (ns * n) as f64 / wall,
         (ns * n) as f64 / decode_s.max(1e-9),
@@ -868,6 +1471,9 @@ fn cmd_run_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
         eprintln!("experts {:?}", model.expert_store().stats());
         return r;
     }
+    if std::env::var_os("CAUTREO_MTP_PROBE").is_some() {
+        return mtp_probe_q4(&model, &prompt, o.n.unwrap_or(0));
+    }
     let mut st = model.new_state();
     let mut lg = model.forward(&prompt, st.as_mut())?;
     dump_logits(&lg);
@@ -879,6 +1485,81 @@ fn cmd_run_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
         dump_logits(&lg);
     }
     println!("{out:?}");
+    if std::env::var_os("CAUTREO_STATE_BYTES").is_some() {
+        eprintln!("state_bytes={}", model.state_bytes(st.as_ref()));
+    }
+    Ok(())
+}
+
+/// MTP (nextn) teacher-forced validation (`CAUTREO_MTP_PROBE`, needs `CAUTREO_MTP=1`): runs the
+/// trunk over `prompt` and captures the residual `h_nextn` of every position; then feeds the draft
+/// block position by position — pair `(tok_p, h_{p-1})` at position `p` (position 0 with a zero
+/// hidden, as llama.cpp `graph_mtp`) — and reports how often the draft block's argmax equals the
+/// trunk's argmax at the same position, and how often each equals the real next token.
+/// `-n` appends `n` greedy tokens to the prompt first (teacher-forced continuation), so the
+/// positions include generated text as well as prompt text.
+fn mtp_probe_q4(
+    model: &cautreo_models::Qwen4Model<source::AnySource>,
+    prompt: &[u32],
+    n_gen: usize,
+) -> Result<(), String> {
+    use cautreo_models::Model;
+    use std::time::Instant;
+    let argmax = |v: &[f32]| {
+        v.iter().enumerate().fold((0usize, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0 as u32
+    };
+    let mut mc = model.mtp_cache().ok_or("MTP block not loaded: set CAUTREO_MTP=1")?;
+    // teacher-forced sequence: prompt + n_gen greedy tokens from the trunk
+    let mut seq: Vec<u32> = prompt.to_vec();
+    if n_gen > 0 {
+        let mut st = model.new_state();
+        let mut lg = model.forward(prompt, st.as_mut())?;
+        for _ in 0..n_gen {
+            let t = argmax(&lg);
+            seq.push(t);
+            lg = model.forward(&[t], st.as_mut())?;
+        }
+    }
+    let (logits, resid) = model.forward_all_with_residual(&seq, model.new_state().as_mut())?;
+    let t0 = Instant::now();
+    let hcd = resid[0].len();
+    let zero = vec![0f32; hcd];
+    let (mut hits_main, mut hits_next_main, mut hits_next_mtp, mut npos) = (0usize, 0usize, 0usize, 0usize);
+    let mut drafted_at: Vec<u32> = Vec::new();
+    for p in 0..seq.len() {
+        let hp = if p == 0 { &zero[..] } else { &resid[p - 1][..] };
+        let (lg, _) = model.mtp_step(&mut mc, seq[p], hp, p)?;
+        if p == 0 {
+            continue;
+        }
+        let mt = argmax(&lg);
+        let tr = argmax(&logits[p]);
+        npos += 1;
+        if mt == tr {
+            hits_main += 1;
+        }
+        if p + 1 < seq.len() {
+            if tr == seq[p + 1] {
+                hits_next_main += 1;
+            }
+            if mt == seq[p + 1] {
+                hits_next_mtp += 1;
+            }
+        }
+        if p == seq.len() - 1 {
+            drafted_at.push(mt);
+        }
+    }
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    eprintln!(
+        "{{\"engine\":\"cautreo-mtp-probe\",\"n_seq\":{},\"n_positions\":{npos},\"top1_hit_vs_trunk\":{hits_main},\"top1_hit_pct\":{:.2},\"trunk_hit_next\":{hits_next_main},\"trunk_hit_next_pct\":{:.2},\"mtp_hit_next\":{hits_next_mtp},\"mtp_hit_next_pct\":{:.2},\"mtp_argmax_last\":{:?},\"secs\":{:.2}}}",
+        seq.len(),
+        pct(hits_main, npos),
+        pct(hits_next_main, npos),
+        pct(hits_next_mtp, npos),
+        drafted_at,
+        t0.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -947,8 +1628,9 @@ fn cmd_run(o: &Opts) -> Result<(), String> {
             }
         })?;
         eprintln!(
-            "{{\"engine\":\"cautreo-tf\",\"n_prompt\":{},\"n_ref\":{},\"top1_hits\":{hits},\"first_miss\":{:?},\"secs\":{:.2}}}",
-            prompt.len(), gen.len(), first_miss.map(|v| v as i64).unwrap_or(-1), t0.elapsed().as_secs_f64()
+            "{{\"engine\":\"cautreo-tf\",\"n_prompt\":{},\"n_ref\":{},\"top1_hits\":{hits},\"first_miss\":{:?},\"secs\":{:.2},\"state_bytes\":{}}}",
+            prompt.len(), gen.len(), first_miss.map(|v| v as i64).unwrap_or(-1), t0.elapsed().as_secs_f64(),
+            model.state_bytes(st.as_ref())
         );
         return Ok(());
     }
@@ -1717,6 +2399,10 @@ fn main() {
         },
         Some("multi") => match parse_opts(&args[1..]).and_then(|o| cmd_multi(&o)) {
             Ok(()) => cautreo_models::ffn_probe::write_nskip_json(),
+            Err(e) => fail(&e, 1),
+        },
+        Some("q4hidden") => match parse_opts(&args[1..]).and_then(|o| q4hidden::cmd_q4hidden(&o)) {
+            Ok(()) => {}
             Err(e) => fail(&e, 1),
         },
         Some("bench") => match parse_opts(&args[1..]).and_then(|o| bench::cmd_bench(&o, &args)) {

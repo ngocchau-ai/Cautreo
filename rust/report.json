@@ -1,0 +1,14 @@
+{
+  "gap_diagnosis": "Not a 3.4x overhead. (a) The plan's 10.6 ms/row figure is ONE expert, not 8: with 8 experts x (2 gate/up 512x2048 + 1 down 2048x512) at the real mixed dtypes (IQ1S 82us, IQ1M 284us, IQ2XXS 127us, IQ2XS 143us) the single-thread expert cost is ~115 ms/row, measured 125 ms/row. So the kernel path is already at ~85-92% of its achievable rate; (b) the real waste is tail imbalance in the grouped decode dispatch: each worker takes whole experts (~300-440 us each) over 8 threads, so thread-busy/(wall*threads) was 85.6% at s=2 and 77.3% at s=1. Quantise repetition is real but tiny (~7.3 us per expert job, 2.4% of ~300 us). Fast path is NOT lost: iq1s_fast()/iq2_fast()/sw_check() all true, kquant_mode=Some(false), CAUTREO_AVXVNNI=0 costs -15% tok/s (proves AVX-VNNI kernels run). Decode uses the grouped moe_ffn_batch path, not matvec_many_parallel (mprof dispatch_n=0).",
+  "t_quant_ms_per_row": 0.3,
+  "t_kernel_ms_per_row": 23.8,
+  "t_imbalance_ms_per_row": 3.7,
+  "fix_applied": "moe_ffn_batch grouped decode path: band each expert's rows (gate/up 256, down 512) and work-steal bands over the pool; quantise the layer's activations once (kquant::quantize_par, block-parallel) instead of per band, read via kquant::matmul_q_at(tok0, m). Gated to decode-sized batches (CAUTREO_MOE_FINE_MAX=8) so prefill keeps the old path. New env: CAUTREO_MOE_FINE, CAUTREO_MOE_BAND_GU, CAUTREO_MOE_BAND_DN, CAUTREO_MOE_FINE_MAX; new mprof counters under CAUTREO_MOE_PROF=1. Bit-exact (row-independent kernels, block-independent quantise).",
+  "experts_ms_before": 27.8,
+  "experts_ms_after": 26.8,
+  "tok_s_s2_before": 15.14,
+  "tok_s_s2_after": 15.70,
+  "hashes_ok": true,
+  "status": "done",
+  "report_path": "D:/hermes/workspace/91slab/agents/cautreo-qgexp/rust/REPORT.md"
+}

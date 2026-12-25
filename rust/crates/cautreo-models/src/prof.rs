@@ -9,7 +9,7 @@ pub const NAMES: [&str; 10] = [
 static T: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Fine-grained buckets (seconds, printed as `prof2 ...`), for prefill investigations.
-pub const NAMES2: [&str; 28] = [
+pub const NAMES2: [&str; 35] = [
     "p2_attn_mm",        // 0 full-attn q/k/v qsa projections
     "p2_attn_row",       // 1 full-attn per-row loop (rmsnorm/rope/kv_push)
     "p2_attn_attend",    // 2 full-attn attend per row
@@ -38,8 +38,15 @@ pub const NAMES2: [&str; 28] = [
     "p2_attn_qsa",       // 25 attention row: qsa push/cells
     "p2_lin_qkvz",       // 26 linear qkvz projection
     "p2_lin_ba",         // 27 linear beta/alpha projection
+    "p3_hc1_alloc",      // 28 hc_mix (single token): scratch vec allocations
+    "p3_hc1_gnorm",      // 29 hc_mix (single token): gnorm
+    "p3_hc1_down",       // 30 hc_mix (single token): down matvec
+    "p3_hc1_sig",        // 31 hc_mix (single token): silu/sigmoid on lo
+    "p3_hc1_up",         // 32 hc_mix (single token): up matvec
+    "p3_hc1_mul",        // 33 hc_mix (single token): AVX2 sigm_mul_acc combine loop
+    "p3_hc_combine",     // 34 hc_combine
 ];
-static T2: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+static T2: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

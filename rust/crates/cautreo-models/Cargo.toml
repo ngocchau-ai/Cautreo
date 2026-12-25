@@ -20,6 +20,7 @@ cautreo-tensor = { path = "../cautreo-tensor" }
 cautreo-kernels = { path = "../cautreo-kernels" }
 cautreo-formats = { path = "../cautreo-formats" }
 cautreo-pager = { path = "../cautreo-pager" }
+serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

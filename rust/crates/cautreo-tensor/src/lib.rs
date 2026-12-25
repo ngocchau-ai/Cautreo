@@ -49,8 +49,7 @@ pub enum DType {
     /// GGUF IQ4_XS: 256 weights, f16 d + u16 high scales + 4 low scale bytes + 128 nibble
     /// bytes (136 bytes).
     IQ4XS,
-    /// GGUF Q1_0 (ggml type id 41 = upstream `GGML_TYPE_Q1_0`, same layout and `dequantize_row_q1_0`
-    /// semantics as llama.cpp 80d05b1): 128 weights, f16 d + 16 sign bytes (18 bytes), bit 1 = +d.
+    /// GGUF Q1_0 (ggml type id 41): 128 weights, f16 d + 16 sign bytes (18 bytes).
     /// Element j uses bit `j & 7` of byte `qs[j >> 3]` (LSB-first); 1 -> +d, 0 -> -d.
     Q1_0,
 }

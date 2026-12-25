@@ -39,14 +39,14 @@ pub fn avail() -> bool {
 }
 
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn h16(p: *const u8) -> f32 {
     // SAFETY: caller guarantees two readable bytes at `p`.
     f16_to_f32(unsafe { (p as *const u16).read_unaligned() })
 }
 
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn ld256(p: *const u8) -> __m256i {
     // SAFETY: caller guarantees 32 readable bytes at `p`.
     unsafe { _mm256_loadu_si256(p as *const __m256i) }
@@ -54,7 +54,7 @@ pub(crate) unsafe fn ld256(p: *const u8) -> __m256i {
 
 /// 8x8 i32 transpose: out[j] lane i = in[i] dword j.
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn transpose8_i32(r: [__m256i; 8]) -> [__m256i; 8] {
     let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
     let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -87,7 +87,7 @@ pub(crate) unsafe fn transpose8_i32(r: [__m256i; 8]) -> [__m256i; 8] {
 /// The 8 sub-block scales and 8 sub-block mins of a Q4_K/Q5_K block's 12 scale bytes (at
 /// `p` = block bytes 4..16), one byte per sub-block, exactly as `scale_min_k4` computes them.
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn scales_k4(p: *const u8) -> (u64, u64) {
     // SAFETY: 12 readable bytes at `p` (the caller passes block offset 4 of a 144/176-byte block).
     unsafe {
@@ -106,7 +106,7 @@ pub(crate) unsafe fn scales_k4(p: *const u8) -> (u64, u64) {
 
 /// The original one-token Q4_K/Q5_K kernel, kept for single-token batches (exactly the
 /// pre-GEMM code path).
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q45k_1<const FIVE: bool>(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256 {
     let bb: usize = if FIVE { 176 } else { 144 };
@@ -206,7 +206,7 @@ unsafe fn dot_q45k_1<const FIVE: bool>(rows: &[*const u8; TILE], nb: usize, x: &
 }
 
 /// The original one-token Q6_K kernel, kept for single-token batches.
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q6k_1(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256 {
     const BB: usize = 210;
@@ -299,7 +299,7 @@ unsafe fn dot_q6k_1(rows: &[*const u8; TILE], nb: usize, x: &XTok<'_>) -> __m256
 /// once and reused by every token; each token dots its own activations against them and keeps
 /// its own exact i32 / f32 chains, so every value is bit-identical to the scalar reference (and
 /// to the `G = 1` kernel).
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q45k_g<const FIVE: bool, const G: usize>(
     rows: &[*const u8; TILE],
@@ -417,7 +417,7 @@ unsafe fn dot_q45k_g<const FIVE: bool, const G: usize>(
 /// Q6_K: one tile of 8 rows against `G` tokens at once, sharing the transposed weight dwords,
 /// the -32 offset codes and each scale-times-d across the tokens (bit-identical per token to
 /// `dot_q6k_g::<1>` and the scalar reference).
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::needless_range_loop)]
 unsafe fn dot_q6k_g<const G: usize>(
     rows: &[*const u8; TILE],
@@ -523,7 +523,7 @@ unsafe fn dot_q6k_g<const G: usize>(
 /// Runs the `G`-token kernel for `dt` on one tile and reports its `R` kept rows for each token
 /// (token `t0 + t`, where `t0` is the group's first token in the caller's batch).
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn emit_tile<const G: usize>(
     dt: DType,
     rows: &[*const u8; TILE],
@@ -564,27 +564,11 @@ unsafe fn emit_tile<const G: usize>(
     }
 }
 
-/// Largest token group the K-quant tile kernels may use (`CAUTREO_KQ_GMAX`: 8 (default), 16, 4,
-/// 3, 2 or 1). A/B switch only: every group size gives the same bits. 8 is the default because
-/// 16 spills the 16 i32/f32 accumulator chains on AVX2 and measured no faster (see REPORT.md).
-#[inline]
-pub(crate) fn gmax() -> usize {
-    static G: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *G.get_or_init(|| {
-        std::env::var("CAUTREO_KQ_GMAX")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|g| g.clamp(1, 16))
-            .unwrap_or(8)
-    })
-}
-
 /// `out(t, i, y)` for a tile of `R` rows (`1..=TILE`) of `dt` (Q4_K / Q5_K / Q6_K) against the
-/// tokens `xs`; rows beyond `R` repeat the last row and are not reported. Tokens are handled in
-/// groups of 16, 8, 4, 3, 2 or 1 (capped by `CAUTREO_KQ_GMAX`) so each tile's weights are
-/// unpacked and translated into codes once for the whole group (the per-token arithmetic is
-/// independent of the group size, so every group size gives the same bits).
-#[target_feature(enable = "avx2,fma")]
+/// tokens `xs`; rows beyond `R` repeat the last row and are not reported. Tokens are handled 4
+/// (then 3 or 2, then 1) at a time so each tile's weights are unpacked and translated into codes
+/// once for the whole group.
+#[target_feature(enable = "avx2")]
 pub unsafe fn tile_rows<const R: usize>(
     dt: DType,
     rows: [*const u8; R],
@@ -595,22 +579,10 @@ pub unsafe fn tile_rows<const R: usize>(
     assert!(R >= 1 && R <= TILE);
     let mut r8 = [rows[R - 1]; TILE];
     r8[..R].copy_from_slice(&rows);
-    let gmax = gmax();
     let mut t = 0;
     while t < xs.len() {
         let left = xs.len() - t;
-        if left >= 16 && gmax >= 16 {
-            let g: [XTok<'_>; 16] = std::array::from_fn(|i| xs[t + i]);
-            // SAFETY: AVX2 checked by the caller (`avail`); rows hold nb blocks of dt and each
-            // token holds nb blocks of activations.
-            unsafe { emit_tile::<16>(dt, &r8, nb, &g, R, t, out) };
-            t += 16;
-        } else if left >= 8 && gmax >= 8 {
-            let g: [XTok<'_>; 8] = std::array::from_fn(|i| xs[t + i]);
-            // SAFETY: as above.
-            unsafe { emit_tile::<8>(dt, &r8, nb, &g, R, t, out) };
-            t += 8;
-        } else if left >= 4 && gmax >= 4 {
+        if left >= 4 {
             let g: [XTok<'_>; 4] = [xs[t], xs[t + 1], xs[t + 2], xs[t + 3]];
             // SAFETY: AVX2 checked by the caller (`avail`); rows hold nb blocks of dt and each
             // token holds nb blocks of activations.
@@ -642,7 +614,7 @@ mod tests {
 
     #[test]
     fn transpose8_is_a_transpose() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+        if !is_x86_feature_detected!("avx2") {
             return;
         }
         let mut m = [unsafe { _mm256_setzero_si256() }; 8];
@@ -664,7 +636,7 @@ mod tests {
 
     #[test]
     fn scales_k4_matches_ref() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+        if !is_x86_feature_detected!("avx2") {
             return;
         }
         let mut rng = Rng::new(0x5ca1e5);
@@ -726,54 +698,6 @@ mod tests {
         }
     }
 
-    /// `emit_tile::<16>` and `emit_tile::<8>` equal `emit_tile::<4>` bit for bit on the same
-    /// tokens (the group size must not change any value), for every dtype.
-    #[test]
-    fn emit_tile_g16_g8_equal_g4_bits() {
-        if !avail() {
-            eprintln!("AVX2 K-quant kernel not available: skipping");
-            return;
-        }
-        let mut rng = Rng::new(0x7a13b);
-        for dt in [DType::Q4K, DType::Q5K, DType::Q6K] {
-            let (rows, nb, nt) = (8usize, 2usize, 16usize);
-            let bytes = random_weights(&mut rng, dt, rows, nb * 256);
-            let bb = dt.block_bytes();
-            let xv: Vec<f32> = (0..nt * nb * 256)
-                .map(|_| ((rng.int(0, 1000) as f32) / 500.0) - 1.0)
-                .collect();
-            let mut xq = crate::kquant::XQ8K::default();
-            xq.quantize(&xv, nt);
-            let toks: Vec<_> = (0..nt).map(|t| crate::kquant::tok_for_test(&xq, t)).collect();
-            let p: [*const u8; TILE] = std::array::from_fn(|i| bytes[i * nb * bb..].as_ptr());
-            let run = |g: usize| -> Vec<Vec<f32>> {
-                let mut got = vec![vec![f32::NAN; rows]; nt];
-                // SAFETY: avx2 checked; TILE row pointers each with nb blocks, nt tokens.
-                unsafe {
-                    let mut emit = |t: usize, i: usize, v: f32| got[t][i] = v;
-                    if g == 16 {
-                        let gg: [XTok<'_>; 16] = std::array::from_fn(|i| toks[i]);
-                        emit_tile::<16>(dt, &p, nb, &gg, rows, 0, &mut emit);
-                    } else if g == 8 {
-                        for h in 0..2 {
-                            let gg: [XTok<'_>; 8] = std::array::from_fn(|i| toks[8 * h + i]);
-                            emit_tile::<8>(dt, &p, nb, &gg, rows, 8 * h, &mut emit);
-                        }
-                    } else {
-                        for h in 0..4 {
-                            let gg: [XTok<'_>; 4] = std::array::from_fn(|i| toks[4 * h + i]);
-                            emit_tile::<4>(dt, &p, nb, &gg, rows, 4 * h, &mut emit);
-                        }
-                    }
-                }
-                got
-            };
-            let a = run(4);
-            assert_eq!(run(8), a, "{dt:?} G=8 vs G=4");
-            assert_eq!(run(16), a, "{dt:?} G=16 vs G=4");
-        }
-    }
-
     /// `tile_rows` against a batch of tokens (every group size 4/2/1 and a remainder) equals
     /// the scalar reference bit for bit for every row and token.
     #[test]
@@ -784,7 +708,7 @@ mod tests {
         }
         let mut rng = Rng::new(0x7a12f);
         for dt in [DType::Q4K, DType::Q5K, DType::Q6K] {
-            for &(rows, nb, nt) in &[(8usize, 2usize, 2usize), (5, 3, 3), (8, 2, 4), (13, 1, 5), (8, 2, 8), (19, 2, 7), (8, 2, 16), (8, 2, 17), (13, 1, 31), (5, 2, 32)] {
+            for &(rows, nb, nt) in &[(8usize, 2usize, 2usize), (5, 3, 3), (8, 2, 4), (13, 1, 5), (8, 2, 8), (19, 2, 7)] {
                 let bytes = random_weights(&mut rng, dt, rows, nb * 256);
                 let bb = dt.block_bytes();
                 let xv: Vec<f32> = (0..nt * nb * 256)
@@ -842,11 +766,11 @@ mod tests {
             let bytes = random_weights(&mut rng, dt, rows, nb * 256);
             let bb = dt.block_bytes();
             let p: [*const u8; TILE] = std::array::from_fn(|i| bytes[i * nb * bb..].as_ptr());
-            let xv: Vec<f32> = (0..16 * nb * 256).map(|_| rng.int(0, 1000) as f32 / 500.0 - 1.0).collect();
+            let xv: Vec<f32> = (0..8 * nb * 256).map(|_| rng.int(0, 1000) as f32 / 500.0 - 1.0).collect();
             let mut xq = crate::kquant::XQ8K::default();
-            xq.quantize(&xv, 16);
-            let all: Vec<_> = (0..16).map(|t| crate::kquant::tok_for_test(&xq, t)).collect();
-            for nt in [1usize, 2, 4, 8, 16] {
+            xq.quantize(&xv, 8);
+            let all: Vec<_> = (0..8).map(|t| crate::kquant::tok_for_test(&xq, t)).collect();
+            for nt in [1usize, 2, 4, 8] {
                 let toks = &all[..nt];
                 let mut sink = 0f32;
                 let reps = 2000;
