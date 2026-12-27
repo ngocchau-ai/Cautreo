@@ -573,14 +573,14 @@ pub fn moe_ffn_batch(
     // A/B switch (`CAUTREO_MOE_GROUP=0`): skip the per-expert grouping and run the
     // ungrouped pooled-matvec path (one matvec per (token, expert) choice), for measuring
     // what the expert grouping buys. Output is the same bits either way.
-    let group_on = std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0");
+    let group_on = env_once!(bool, std::env::var("CAUTREO_MOE_GROUP").as_deref() != Ok("0"));
     // Fine banded work-stealing (`CAUTREO_MOE_FINE=0` restores the one-job-per-expert loop):
     // each expert's gate/up and down are split into row bands so the pool's tail is a band, not
     // a whole expert. Rows are independent in the kernel, so the values are bit-identical.
     // Only for decode-sized batches (`n <= CAUTREO_MOE_FINE_MAX`, default 8): prefill already
     // has long per-expert jobs, and banding there only adds per-band quantise/copy work.
-    let fine_max = std::env::var("CAUTREO_MOE_FINE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
-    let fine_on = std::env::var("CAUTREO_MOE_FINE").as_deref() != Ok("0") && n <= fine_max && n > 0;
+    let fine_max = env_once!(usize, std::env::var("CAUTREO_MOE_FINE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8));
+    let fine_on = env_once!(bool, std::env::var("CAUTREO_MOE_FINE").as_deref() != Ok("0")) && n <= fine_max && n > 0;
     let _sp2e = crate::prof::span2(9);
     if fine_on
         && group_on
@@ -826,7 +826,7 @@ pub fn moe_ffn_batch(
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0")
+        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"))
     {
         let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
         order.sort_by_key(|&e| std::cmp::Reverse(users[e].len()));
@@ -937,8 +937,8 @@ pub fn moe_ffn_batch(
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
-        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0");
-    let mv_max: usize = if done_par || !group_on { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
+        && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"));
+    let mv_max: usize = if done_par || !group_on { usize::MAX } else { env_once!(usize, std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4)) };
     let small: Vec<(usize, usize, usize)> = users
         .iter()
         .enumerate()

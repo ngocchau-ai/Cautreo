@@ -1,5 +1,14 @@
 //! Generic decoder. CONTRACT (WS0): `ModelConfig` + `Model`; WS3 owns implementations.
 
+/// Reads an environment knob once per process (one `OnceLock` per call site), so hot paths
+/// never call `std::env::var` per layer or per token.
+macro_rules! env_once {
+    ($t:ty, $e:expr) => {{
+        static V: std::sync::OnceLock<$t> = std::sync::OnceLock::new();
+        *V.get_or_init(|| $e)
+    }};
+}
+
 pub mod prof;
 
 #[derive(Clone, Debug, PartialEq)]

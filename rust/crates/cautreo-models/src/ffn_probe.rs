@@ -30,12 +30,16 @@ fn skip() -> &'static Option<Skip> {
         let v = std::env::var("CAUTREO_FFN_SKIP").ok()?;
         let (m, f) = v.split_once(':')?;
         let f: f32 = f.parse().ok()?;
-        match m {
+        let s = match m {
             "tok" => Some(Skip::Tok(f)),
             "blk" => Some(Skip::Blk(f)),
             "static" => Some(Skip::Static(f)),
             _ => None,
+        };
+        if s.is_some() {
+            eprintln!("cautreo: CAUTREO_FFN_SKIP={v} is on: FFN neurons are skipped, output is NOT the reference model's");
         }
+        s
     })
 }
 
@@ -93,8 +97,8 @@ pub(crate) fn active() -> bool {
 
 /// `g`: `n` rows of `f` values for layer `li` of `nl`.
 pub(crate) fn probe(li: usize, nl: usize, n: usize, f: usize, g: &mut [f32]) {
-    if std::env::var_os("CAUTREO_FFN_STATS").is_some() {
-        let mut s = STATS.lock().unwrap();
+    if hist_on() {
+        let mut s = STATS.lock().unwrap_or_else(|p| p.into_inner());
         let s = s.get_or_insert_with(|| Stats { l1: vec![vec![0.0; f]; nl], l2: vec![vec![0.0; f]; nl], toks: vec![0; nl] });
         for t in 0..n {
             for (j, &v) in g[t * f..(t + 1) * f].iter().enumerate() {
@@ -157,10 +161,14 @@ pub const HIST_EPS: [f32; 5] = [1e-3, 1e-2, 1e-1, 0.5, 1.0];
 fn nskip_eps() -> Option<f32> {
     static E: OnceLock<Option<f32>> = OnceLock::new();
     *E.get_or_init(|| {
-        std::env::var("CAUTREO_NSKIP")
+        let e = std::env::var("CAUTREO_NSKIP")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|e| *e > 0.0 && e.is_finite())
+            .filter(|e| *e > 0.0 && e.is_finite());
+        if let Some(e) = e {
+            eprintln!("cautreo: CAUTREO_NSKIP={e} is on: small neurons are skipped, output is NOT the reference model's");
+        }
+        e
     })
 }
 
@@ -190,7 +198,7 @@ pub(crate) fn nskip_rows(n: usize, f: usize, g: &mut [f32]) {
         dmass += m;
         tmass += l;
     }
-    let mut s = NSTATS.lock().unwrap();
+    let mut s = NSTATS.lock().unwrap_or_else(|p| p.into_inner());
     let s = s.get_or_insert_with(NSkipStats::default);
     s.rows += rows;
     s.neurons += neurons;
@@ -220,7 +228,7 @@ fn nskip_apply(eps: f32, row: &mut [f32]) -> (u64, u64, u64, f64, f64) {
 /// Writes the `CAUTREO_NSKIP` stats as JSON when `CAUTREO_NSKIP_STATS=<path>` is set.
 pub fn write_nskip_json() {
     let Ok(path) = std::env::var("CAUTREO_NSKIP_STATS") else { return };
-    let s = NSTATS.lock().unwrap();
+    let s = NSTATS.lock().unwrap_or_else(|p| p.into_inner());
     let s = s.as_ref();
     let (rows, neurons, dead, dmass, tmass) = match s {
         Some(s) => (s.rows, s.neurons, s.dead, s.dead_mass, s.tot_mass),
@@ -289,7 +297,7 @@ impl HistAcc {
 static HIST: Mutex<Option<std::collections::BTreeMap<(usize, u8), HistAcc>>> = Mutex::new(None);
 
 fn hist_on() -> bool {
-    std::env::var_os("CAUTREO_FFN_STATS").is_some()
+    env_once!(bool, std::env::var_os("CAUTREO_FFN_STATS").is_some())
 }
 
 /// Histogram of |g| over `n` rows of `f` neurons (`g` = silu(gate)*up, the input of `down`).
@@ -298,7 +306,7 @@ pub(crate) fn hist_rows(layer: usize, kind: u8, n: usize, f: usize, g: &[f32]) {
     if f == 0 || !hist_on() {
         return;
     }
-    let mut h = HIST.lock().unwrap();
+    let mut h = HIST.lock().unwrap_or_else(|p| p.into_inner());
     let map = h.get_or_insert_with(std::collections::BTreeMap::new);
     let e = map.entry((layer, kind)).or_default();
     let ng = if f % 64 == 0 { f / 64 } else { 0 };
@@ -368,7 +376,7 @@ pub(crate) fn hist_rows(layer: usize, kind: u8, n: usize, f: usize, g: &[f32]) {
 /// Writes the `CAUTREO_FFN_STATS` histogram as CSV (one row per layer/kind/eps plus totals).
 pub fn write_hist_csv() {
     let Ok(path) = std::env::var("CAUTREO_FFN_STATS") else { return };
-    let h = HIST.lock().unwrap();
+    let h = HIST.lock().unwrap_or_else(|p| p.into_inner());
     let Some(map) = h.as_ref() else { return };
     if map.is_empty() {
         return;
@@ -432,7 +440,7 @@ pub fn write_hist_csv() {
 /// tokens u64.
 pub fn write_stats() {
     let Ok(f) = std::env::var("CAUTREO_FFN_STATS") else { return };
-    let s = STATS.lock().unwrap();
+    let s = STATS.lock().unwrap_or_else(|p| p.into_inner());
     let Some(s) = s.as_ref() else { return };
     let mut b = Vec::new();
     b.extend_from_slice(&(s.l1.len() as u32).to_le_bytes());

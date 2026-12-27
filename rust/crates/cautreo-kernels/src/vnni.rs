@@ -57,7 +57,7 @@ pub fn iq2_fast() -> bool {
 
 /// Splits `v` into the Dekker high/low halves used by [`fmaf_sw_y`] and stores them.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn store_split(hi: *mut f32, lo: *mut f32, v: __m256) {
     // SAFETY: `hi` and `lo` are 8 writable floats (checked by the caller).
     unsafe {
@@ -73,12 +73,12 @@ unsafe fn store_split(hi: *mut f32, lo: *mut f32, v: __m256) {
 /// `(k * 16 + g) * TILE` (one vector = the 8 rows of one group), which is the same value the
 /// scalar `unpack` computes for `a[g]`, `b[g]`, bit for bit.
 #[inline]
-#[target_feature(enable = "avx2,f16c")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn iq2_unpack_block(
     dt: DType,
     rows: [*const u8; TILE],
     off: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     k: usize,
 ) -> bool {
     // SAFETY: caller guarantees the block's bytes at every row + off; sc has nb*16*TILE slots.
@@ -126,10 +126,10 @@ unsafe fn iq2_unpack_block(
                     let b = _mm256_mul_ps(m64, db);
                     for g in [2 * ib, 2 * ib + 1] {
                         let o = (k * 16 + g) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, db);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, b);
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), db);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), b);
                     }
                 }
             }
@@ -148,10 +148,10 @@ unsafe fn iq2_unpack_block(
                     let db = _mm256_mul_ps(_mm256_mul_ps(dv, _mm256_add_ps(half, p1)), quarter);
                     for (j, v) in [da, db].into_iter().enumerate() {
                         let o = (k * 16 + 2 * ib + j) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, v);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, _mm256_mul_ps(m64, v));
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), v);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), _mm256_mul_ps(m64, v));
                     }
                 }
             }
@@ -175,10 +175,10 @@ unsafe fn iq2_unpack_block(
                     for (half, v) in [da, db].into_iter().enumerate() {
                         for j in 0..2 {
                             let o = (k * 16 + 4 * pair + 2 * half + j) * TILE;
-                            let p = sc.ah.as_ptr().add(o) as *mut f32;
-                            store_split(p, sc.al.as_ptr().add(o) as *mut f32, v);
-                            let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                            store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, _mm256_mul_ps(m64, v));
+                            let p = sc.ah.as_mut_ptr().add(o);
+                            store_split(p, sc.al.as_mut_ptr().add(o), v);
+                            let pb = sc.bh.as_mut_ptr().add(o);
+                            store_split(pb, sc.bl.as_mut_ptr().add(o), _mm256_mul_ps(m64, v));
                         }
                     }
                 }
@@ -205,10 +205,10 @@ unsafe fn iq2_unpack_block(
                         let av = _mm256_mul_ps(dl, eighth);
                         let bv = _mm256_mul_ps(_mm256_mul_ps(m9, dl), eighth);
                         let o = (k * 16 + 2 * ib + j) * TILE;
-                        let p = sc.ah.as_ptr().add(o) as *mut f32;
-                        store_split(p, sc.al.as_ptr().add(o) as *mut f32, av);
-                        let pb = sc.bh.as_ptr().add(o) as *mut f32;
-                        store_split(pb, sc.bl.as_ptr().add(o) as *mut f32, bv);
+                        let p = sc.ah.as_mut_ptr().add(o);
+                        store_split(p, sc.al.as_mut_ptr().add(o), av);
+                        let pb = sc.bh.as_mut_ptr().add(o);
+                        store_split(pb, sc.bl.as_mut_ptr().add(o), bv);
                     }
                 }
             }
@@ -230,7 +230,7 @@ unsafe fn iq2_dot_tile_1(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -287,7 +287,7 @@ unsafe fn iq2_dot_tile_1(
                         f[k] = _mm256_fmadd_ps(bsv, bv, f[k]);
                         continue;
                     }
-                    // same bits as `fmaf_sw_plain(sv, ah, al, f)`: `fmadd(yh, xh, z)` equals
+                    // same bits as the plain Dekker chain `fmaf(sv, ah + al, f)`: `fmadd(yh, xh, z)` equals
                     // `add(mul(yh, xh), z)` because the split operands' product is exact
                     // (<= 22 bits), so the 6-op plain chain collapses to `fma_sw_gen`.
                     let (svh, svl) = split_hi_lo(sv);
@@ -311,17 +311,13 @@ unsafe fn iq2_dot_tile_1(
     Some(acc)
 }
 
-/// `i` is kept for symmetry with the other assist helpers.
-#[allow(dead_code)]
-fn _unused_iq2() {}
-
 /// Zero if the 8 f16 scales (one per row, for block `off` of each row) are all finite.
 #[inline]
-#[target_feature(enable = "avx2,f16c")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn iq1s_unpack_block(
     rows: [*const u8; TILE],
     off: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     k: usize,
 ) -> bool {
     let hmask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -380,13 +376,13 @@ unsafe fn iq1s_unpack_block(
             let bh = _mm256_and_ps(bv, hmask);
             if iq_fma() {
                 // full-precision scales for the hardware-FMA chain (`CAUTREO_IQ_FMA=1`)
-                _mm256_storeu_ps(sc.a.as_ptr().add(o) as *mut f32, av);
-                _mm256_storeu_ps(sc.b.as_ptr().add(o) as *mut f32, bv);
+                _mm256_storeu_ps(sc.a.as_mut_ptr().add(o), av);
+                _mm256_storeu_ps(sc.b.as_mut_ptr().add(o), bv);
             } else {
-                _mm256_storeu_ps(sc.ah.as_ptr().add(o) as *mut f32, ah);
-                _mm256_storeu_ps(sc.al.as_ptr().add(o) as *mut f32, _mm256_sub_ps(av, ah));
-                _mm256_storeu_ps(sc.bh.as_ptr().add(o) as *mut f32, bh);
-                _mm256_storeu_ps(sc.bl.as_ptr().add(o) as *mut f32, _mm256_sub_ps(bv, bh));
+                _mm256_storeu_ps(sc.ah.as_mut_ptr().add(o), ah);
+                _mm256_storeu_ps(sc.al.as_mut_ptr().add(o), _mm256_sub_ps(av, ah));
+                _mm256_storeu_ps(sc.bh.as_mut_ptr().add(o), bh);
+                _mm256_storeu_ps(sc.bl.as_mut_ptr().add(o), _mm256_sub_ps(bv, bh));
             }
         }
         true
@@ -455,10 +451,11 @@ use crate::iq_tables::IQ1S_PLANES;
 /// `vpshufb` broadcasts of the per-group bit planes: one pshufb to smear each group's 8-bit
 /// "nonzero" plane over its 8 output bytes, one for the "== 2" plane, then two masked compares.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn iq1s_codes_shuf(ix: __m128i) -> __m256i {
-    // SAFETY: indices < 2048 (11-bit); tables are 2048 u16; AVX2 checked by the caller.
-    unsafe {
+    // indices < 2048 (11-bit) and the tables hold 2048 entries, so the plain indexing below is
+    // in bounds; AVX2 checked by the caller. No raw-pointer access, so no unsafe block.
+    {
         let i0 = (_mm_cvtsi128_si32(ix) & 0x7ff) as usize;
         let i1 = (_mm_extract_epi32::<1>(ix) & 0x7ff) as usize;
         let i2 = (_mm_extract_epi32::<2>(ix) & 0x7ff) as usize;
@@ -485,7 +482,7 @@ unsafe fn iq1s_codes_shuf(ix: __m128i) -> __m256i {
 
 /// Same codes via 4 independent scalar table loads (no gather).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn iq1s_codes_ld(ix: __m128i) -> __m256i {
     // SAFETY: indices < 2048; table is 2048 u64.
     unsafe {
@@ -521,7 +518,7 @@ pub(crate) unsafe fn iq1s_index(blk: *const u8, ib: usize) -> __m128i {
 /// IQ1_S codes from a 4-lane vector of 11-bit grid indices (see [`iq1s_codes`]): 4 scalar table
 /// loads (default), the `vpshufb` bit-plane expansion (1) or one 4-qword gather (2).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn iq1s_codes_from_index(ix: __m128i) -> __m256i {
     // SAFETY: indices < 2048; AVX2 checked by the callers (`avail()` / `iq1s_fast()`).
     unsafe {
@@ -585,6 +582,15 @@ pub unsafe fn iq1s_bench_codes(mode: u32, rows: [*const u8; TILE], nb: usize) ->
 /// `|x| < 2048`: then `x - (x & 0xFFFFE000) == 0`, `yh * x` is exact in f32 (<= 21 significant
 /// bits), so `fma(yh, x, z)` equals `fmaf_sw`'s `add(mul(yh, x), z)` bit for bit and the rest
 /// of the chain collapses to `add(mul(yl, x), p0)`.
+#[cfg(not(all(windows, target_env = "gnu")))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    _mm256_fmadd_ps(x, _mm256_add_ps(yh, yl), z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
@@ -597,6 +603,15 @@ unsafe fn fma_sw_int(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
 /// `fmaf_sw(x, y, z)` with `y = yh + yl` pre-split and `x = xh + xl` pre-split: identical
 /// operation order and rounding to `fmaf_sw` (whose `mul(yh, xh)` is exact for pre-split
 /// operands, hence equal to `fmadd(yh, xh, z)`).
+#[cfg(not(all(windows, target_env = "gnu")))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    _mm256_fmadd_ps(_mm256_add_ps(xh, xl), _mm256_add_ps(yh, yl), z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
@@ -617,7 +632,7 @@ unsafe fn fma_sw_gen(xh: __m256, xl: __m256, yh: __m256, yl: __m256, z: __m256) 
 unsafe fn iq1s_dot_tile_1(
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -750,7 +765,7 @@ unsafe fn iq_dot_tile_g<const G: usize>(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     qs: [*const i8; G],
     ds: [*const f32; G],
     bss: [*const i16; G],
@@ -828,7 +843,7 @@ unsafe fn iq_dot_tile_1(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -919,7 +934,7 @@ unsafe fn iq_dot_tile_1_fast(
     dt: DType,
     rows: [*const u8; TILE],
     nb: usize,
-    sc: &Scratch,
+    sc: &mut Scratch,
     q: *const i8,
     d: *const f32,
     bs16: *const i16,
@@ -1023,8 +1038,17 @@ unsafe fn iq_dot_tile_1_fast(
 ///
 /// # Safety
 /// `avx2` must be available (the caller has checked `avail()`).
+#[cfg(not(all(windows, target_env = "gnu")))]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
+    let _ = (yh, yl); _mm256_fmadd_ps(x, y, z)
+}
+
+/// mingw-w64: the scalar `f32::mul_add` is the library's non-fused software `fmaf`; replay it.
+#[cfg(all(windows, target_env = "gnu"))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
     let r = _mm256_add_ps(_mm256_mul_ps(x, y), z);
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -1040,28 +1064,11 @@ unsafe fn fmaf_sw_y(x: __m256, y: __m256, yh: __m256, yl: __m256, z: __m256) -> 
     _mm256_blendv_ps(res, r, nle)
 }
 
-/// The Dekker-split FMA replica WITHOUT the Inf/NaN guard: same bits as [`fmaf_sw_y`] unless an
-/// intermediate overflows f32 or is NaN (in which case the outputs are non-finite either way,
-/// see `iq_tile_rows_pre`).
-///
-/// # Safety
-/// `avx2` must be available.
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn fmaf_sw_plain(x: __m256, yh: __m256, yl: __m256, z: __m256) -> __m256 {
-    let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
-    let xh = _mm256_and_ps(x, hi_mask);
-    let xl = _mm256_sub_ps(x, xh);
-    let p0 = _mm256_add_ps(_mm256_mul_ps(yh, xh), z);
-    let p1 = _mm256_mul_ps(yl, xh);
-    let p2 = _mm256_mul_ps(yh, xl);
-    let t = _mm256_add_ps(_mm256_add_ps(p1, p2), p0);
-    _mm256_add_ps(t, _mm256_mul_ps(xl, yl))
-}
+
 
 /// Splits `y` into the Dekker high/low halves used by [`fmaf_sw_y`].
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn split_hi_lo(y: __m256) -> (__m256, __m256) {
     let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
     let yh = _mm256_and_ps(y, hi_mask);
@@ -1218,7 +1225,7 @@ pub unsafe fn iq_tile_rows_pre<const R: usize>(
                                         f[k] = _mm256_fmadd_ps(sum, av, f[k]);
                                         f[k] = _mm256_fmadd_ps(bsv, bv, f[k]);
                                     } else {
-                                        // Same bits as `fmaf_sw_plain(.., ah, al, ..)`: the split
+                                        // Same bits as the plain Dekker chain `fmaf(.., ah + al, ..)`: the split
                                         // operands' product is exact in f32 (<= 22 bits), so
                                         // `fmadd(yh, xh, z)` equals `add(mul(yh, xh), z)`; and
                                         // `|bs16| <= 2032 < 2048` is an integer, so its low Dekker
@@ -1676,16 +1683,22 @@ pub unsafe fn kq_tile_rows<const R: usize>(
     assert!(R >= 1 && R <= TILE);
     let mut r8 = [rows[R - 1]; TILE];
     r8[..R].copy_from_slice(&rows);
+    let gmax = crate::kquant_avx2::gmax();
     let mut t = 0;
     while t < xs.len() {
         let left = xs.len() - t;
-        if left >= 8 {
-            let g: [XTok<'_>; 8] = std::array::from_fn(|i| xs[t + i]);
+        if left >= 16 && gmax >= 16 {
+            let g: [XTok<'_>; 16] = std::array::from_fn(|i| xs[t + i]);
             // SAFETY: caller guarantees `nb` blocks of `dt` at each row pointer and `nb`
             // activation blocks per token.
+            unsafe { kq_emit::<16>(dt, &r8, nb, &g, R, t, out) };
+            t += 16;
+        } else if left >= 8 && gmax >= 8 {
+            let g: [XTok<'_>; 8] = std::array::from_fn(|i| xs[t + i]);
+            // SAFETY: as above.
             unsafe { kq_emit::<8>(dt, &r8, nb, &g, R, t, out) };
             t += 8;
-        } else if left >= 4 {
+        } else if left >= 4 && gmax >= 4 {
             let g: [XTok<'_>; 4] = [xs[t], xs[t + 1], xs[t + 2], xs[t + 3]];
             // SAFETY: caller guarantees `nb` blocks of `dt` at each row pointer and `nb`
             // activation blocks per token.
@@ -2137,6 +2150,11 @@ mod tests {
                 (8, 2, 8),
                 (19, 2, 7),
                 (1, 1, 1),
+                // G = 16 and a 16 + 8 + 4 + 3 + 2 + 1 remainder chain
+                (8, 2, 16),
+                (8, 2, 17),
+                (13, 1, 31),
+                (5, 2, 32),
             ] {
                 let bytes = random_weights(&mut rng, dt, rows, nb * 256);
                 let bb = dt.block_bytes();

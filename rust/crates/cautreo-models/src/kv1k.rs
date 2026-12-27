@@ -11,9 +11,9 @@
 //! - the f16 scales are widened with F16C (`cvtph2ps`), duplicated per group lane (1 / 2 / 4 /
 //!   `>= 8` broadcast) with a lane permute;
 //! - `dot` keeps the 16-lane, 4-accumulator summation order of `attention::fk::dot_lanes` and its
-//!   software fused multiply-add (`fma_exact` below is the same instruction sequence as
+//!   fused multiply-add (`fma_exact` below equals the platform's `f32::mul_add`, as
 //!   `cautreo_kernels::fast`'s `fmaf_sw`);
-//! - `axpy` is a plain multiply then add (no FMA), as `attention::fk::axpy`.
+//! - `axpy` uses the same fused multiply-add, as `attention::fk::axpy`.
 //!
 //! `CAUTREO_KV1_SCALAR=1` (or a CPU without AVX2/F16C) keeps the scalar loops.
 
@@ -181,7 +181,7 @@ pub fn dot(
 }
 
 /// `out += w * dequant(row[ch0..ch0+out.len()])`, bit-identical to the scalar dequantise-then-
-/// `fk::axpy` (plain multiply then add).
+/// `fk::axpy` (fused multiply-add).
 pub fn axpy(
     out: &mut [f32],
     w: f32,
@@ -312,7 +312,7 @@ mod x86 {
     /// 8 f32 scales (each duplicated over its group lanes) for channels `ch..ch+8`
     /// (`ch % 8 == 0`, `shape_ok` already validated the group).
     #[inline]
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn scales8(sp: *const u16, ch: usize, g: usize) -> __m256 {
         match g {
             1 => _mm256_cvtph_ps(_mm_loadu_si128(sp.add(ch) as *const __m128i)),
@@ -338,7 +338,7 @@ mod x86 {
 
     /// 8 dequantised channels `ch..ch+8` as f32 (`±` the group scale).
     #[inline]
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn dequant8(bits: *const u8, sp: *const u16, ch: usize, g: usize) -> __m256 {
         let b = *bits.add(ch >> 3) as usize;
         let m = _mm256_load_si256(SIGN32.0[b].as_ptr() as *const __m256i);
@@ -347,7 +347,7 @@ mod x86 {
 
     /// 8 f16 scales (duplicated per group lane) for channels `ch..ch+8`.
     #[inline]
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn scales8_h(sp: *const u16, ch: usize, g: usize) -> __m128i {
         match g {
             1 => _mm_loadu_si128(sp.add(ch) as *const __m128i),
@@ -364,10 +364,20 @@ mod x86 {
         }
     }
 
-    /// The software fused multiply-add of `cautreo_kernels::fast` (`fmaf_sw`), same instruction
-    /// sequence so the bits match the scalar reference exactly.
+    /// The scalar reference's `f32::mul_add`, 8 lanes: hardware FMA where `mul_add` is fused
+    /// (as `fmaf_sw` in `cautreo_kernels::iq_avx2`).
+    #[cfg(not(all(windows, target_env = "gnu")))]
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fma_exact(x: __m256, y: __m256, z: __m256) -> __m256 {
+        _mm256_fmadd_ps(x, y, z)
+    }
+
+    /// mingw-w64: `f32::mul_add` is the library's software `fmaf`; replay its instruction
+    /// sequence so the bits match the scalar reference exactly.
+    #[cfg(all(windows, target_env = "gnu"))]
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn fma_exact(x: __m256, y: __m256, z: __m256) -> __m256 {
         let r = _mm256_add_ps(_mm256_mul_ps(x, y), z);
         let hi_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0xFFFF_E000u32 as i32));
@@ -385,7 +395,7 @@ mod x86 {
         _mm256_blendv_ps(res, r, nle)
     }
 
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn dequant_f32(
         bits: *const u8,
         sp: *const u16,
@@ -403,7 +413,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn dequant_f16(
         bits: *const u8,
         sp: *const u16,
@@ -424,7 +434,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn dot(
         bits: *const u8,
         sp: *const u16,
@@ -480,7 +490,7 @@ mod x86 {
         r
     }
 
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn axpy(
         y: *mut f32,
         w: f32,
@@ -496,12 +506,12 @@ mod x86 {
         while i < n {
             let x = dequant8(bits, sp, ch0 + i, g);
             let yv = _mm256_loadu_ps(y.add(i));
-            _mm256_storeu_ps(y.add(i), _mm256_add_ps(yv, _mm256_mul_ps(wv, x)));
+            _mm256_storeu_ps(y.add(i), fma_exact(wv, x, yv));
             i += 8;
         }
     }
 
-    #[target_feature(enable = "avx2,f16c")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn axpy_multi(
         out: *mut f32,
         w: *const f32,
@@ -520,7 +530,7 @@ mod x86 {
                 let y = out.add(h * hd + i);
                 let yv = _mm256_loadu_ps(y);
                 let wv = _mm256_set1_ps(*w.add(h));
-                _mm256_storeu_ps(y, _mm256_add_ps(yv, _mm256_mul_ps(wv, x)));
+                _mm256_storeu_ps(y, fma_exact(wv, x, yv));
             }
             i += 8;
         }

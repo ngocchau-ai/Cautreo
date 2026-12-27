@@ -4,9 +4,11 @@
 //! hash embedding (a large table of 128-wide rows read in place from the memory-mapped file, so
 //! only the rows a token hashes to are ever paged in).
 //!
-//! Ported from the llama.cpp `qwen4exp` graph (MIT). Token-by-token; with <= 512 pooled QSA
-//! blocks (2048 tokens) every cell is selected, so plain causal attention is exact there; longer
-//! contexts go through the QSA top-k cell selection (`qsa_cells`).
+//! Ported from the llama.cpp `qwen4exp` graph (MIT). With <= 2048 cached tokens the QSA sparse
+//! attention selector keeps every cell, so plain causal attention is used and is exact. Past
+//! 2048 tokens the QSA selector runs when the file has the indexer tensors (context up to
+//! `CAUTREO_Q4_MAX_CTX`, default 32768); without them longer contexts are refused, unless
+//! `CAUTREO_Q4_DENSE=1` forces dense attention (not the reference model's output; warned once).
 //!
 //! `CAUTREO_KV1` turns the full-attention layers into a split cache: the newest `w` positions
 //! stay f16, older ones live in a 1-bit plane (`KvWin`/`Kv1`), optionally per-head rotated.
@@ -150,7 +152,13 @@ const QSA_TOP: usize = 2048 / QSA_POOL;
 
 fn qsa_dense() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = std::env::var("CAUTREO_Q4_DENSE").map_or(false, |v| v == "1");
+        if on {
+            eprintln!("cautreo: CAUTREO_Q4_DENSE=1: dense attention past 2048 tokens, output is NOT the reference model's (QSA)");
+        }
+        on
+    })
 }
 
 /// `true` when the per-session parts of `step_multi` must run sequentially (`CAUTREO_SESS_PAR=0`).
@@ -1074,7 +1082,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let mut cfg = cfg;
         if layers.iter().any(|l| l.idx.is_some()) || qsa_dense() {
-            cfg.max_ctx = std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+            cfg.max_ctx = match std::env::var("CAUTREO_Q4_MAX_CTX") {
+                Err(_) => 32768,
+                Ok(v) => match v.trim().parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return Err(format!("CAUTREO_Q4_MAX_CTX={v:?}: want a positive integer")),
+                },
+            };
         }
         let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new(), kv1: kv1_cfg(), mtp, ple_z3: None };
         // `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) is read from a ZTAB3
@@ -2806,7 +2820,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
-                    if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
+                    if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
                         for t in 0..n {
                             self.ple(p, cache, pos0 + t, &mut res[t * hcd..(t + 1) * hcd])?;
                         }
@@ -3027,12 +3041,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get(&key).ok_or("state does not belong to this model")?;
-        into.len = c.len;
-        crate::layers::copy_states_par(&mut into.lin, &c.lin);
-        into.ple_hist.clear();
-        into.ple_hist.extend_from_slice(&c.ple_hist);
-        into.ik.clear();
-        into.ik.extend(c.ik.iter().map(|r| r.rows.clone()));
+        Self::mark_cache(c, into);
         Ok(())
     }
 
@@ -3041,18 +3050,30 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let key = state as *const dyn State as *const () as usize;
         let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
         let c = m.get_mut(&key).ok_or("state does not belong to this model")?;
+        self.rollback_cache(c, mk)
+    }
+
+    fn mark_cache(c: &Q4Cache, into: &mut Q4Mark) {
+        into.len = c.len;
+        crate::layers::copy_states_par(&mut into.lin, &c.lin);
+        into.ple_hist.clear();
+        into.ple_hist.extend_from_slice(&c.ple_hist);
+        into.ik.clear();
+        into.ik.extend(c.ik.iter().map(|r| r.rows.clone()));
+    }
+
+    fn rollback_cache(&self, c: &mut Q4Cache, mk: &Q4Mark) -> Result<(), String> {
         if mk.len > c.len || mk.lin.len() != c.lin.len() {
             return Err("rollback: mark is not from this session's past".into());
         }
-        let old = c.len;
-        if old > 0 {
-            for w in c.kv.iter_mut().flatten() {
-                w.truncate(mk.len)?;
-            }
-            for v in c.k.iter_mut().chain(c.v.iter_mut()) {
-                let w = v.len() / old;
-                v.truncate(w * mk.len);
-            }
+        for w in c.kv.iter_mut().flatten() {
+            w.truncate(mk.len.min(w.len()))?;
+        }
+        // Row width from the model, not `v.len() / c.len`: a step that failed part way has
+        // already appended rows to the earlier layers while `c.len` has not moved.
+        let w = self.shape.n_kv_heads * self.shape.head_dim;
+        for v in c.k.iter_mut().chain(c.v.iter_mut()) {
+            v.truncate(w * mk.len);
         }
         // `pk` holds one block key per `QSA_POOL` positions: keep the blocks the rolled-back
         // prefix covers (a mark inside a partial block drops that whole block; `qsa_push`
@@ -3073,6 +3094,63 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         c.len = mk.len;
         crate::layers::copy_states_par(&mut c.lin, &mk.lin);
         Ok(())
+    }
+
+    /// Batched-call guard. A mark copies every DeltaNet state of a session, which on a 35B
+    /// model costs ~19-28% of a 2-4 session decode step, so by default (`CAUTREO_Q4_SAFE_STEP`
+    /// unset) only calls that feed at least `SAFE_MIN_ROWS` (16) tokens per session are marked
+    /// (prefill, where the copy is small next to the work). "1" marks every call, "0" none.
+    /// Unmarked calls clear every session in the batch on failure and say so.
+    fn safe_step(rows_per_session: usize) -> bool {
+        const SAFE_MIN_ROWS: usize = 16;
+        static S: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        match *S.get_or_init(|| match std::env::var("CAUTREO_Q4_SAFE_STEP").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        }) {
+            Some(v) => v,
+            None => rows_per_session >= SAFE_MIN_ROWS,
+        }
+    }
+
+    /// Runs one batched call over `refs` (`rows` = fewest tokens any session feeds); on failure
+    /// every session goes back to where it was (or, when unmarked, is cleared) and the error
+    /// says which.
+    fn guarded<R>(
+        &self,
+        refs: &mut [&mut Q4Cache],
+        rows: usize,
+        f: impl FnOnce(&mut [&mut Q4Cache]) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let marks: Option<Vec<Q4Mark>> = Self::safe_step(rows).then(|| {
+            refs.iter()
+                .map(|c| {
+                    let mut mk = Q4Mark::default();
+                    Self::mark_cache(c, &mut mk);
+                    mk
+                })
+                .collect()
+        });
+        match f(refs) {
+            Ok(r) => Ok(r),
+            Err(e) => match marks {
+                Some(ms) => {
+                    // `CAUTREO_KV1` cannot roll back into its 1-bit plane: never leave a batch
+                    // half rolled back, clear it instead and say so.
+                    let bad = refs.iter_mut().zip(&ms).fold(None, |b, (c, mk)| self.rollback_cache(c, mk).err().or(b));
+                    if let Some(b) = bad {
+                        refs.iter_mut().for_each(|c| self.reset_cache(c));
+                        return Err(format!("{e} (rollback failed: {b}; all {} sessions in the batch were cleared)", refs.len()));
+                    }
+                    Err(format!("{e} (all {} sessions rolled back to before this call)", refs.len()))
+                }
+                None => {
+                    refs.iter_mut().for_each(|c| self.reset_cache(c));
+                    Err(format!("{e} (all {} sessions in the batch were cleared)", refs.len()))
+                }
+            },
+        }
     }
 
     /// Logits and final hidden state of every input position (`tokens.len()` vectors of `vocab`
@@ -3349,12 +3427,15 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             // SAFETY: the raw pointers are only used inside `par_sessions` closures, where a
             // session is touched by the one chunk that owns it (rows of different sessions are
             // disjoint). `step_multi` uses the same pattern.
-            let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
             for (li, l) in self.layers.iter().enumerate() {
+                #[cfg(test)]
+                if tests::FAIL_AT_LAYER.with(|f| f.get()) == Some(li) {
+                    return Err(format!("test: injected failure at layer {li}"));
+                }
                 if let Some(p) = &self.ple {
                     if p.layer == li {
                         let _sp = crate::prof::span(8);
-                        if std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0") {
+                        if env_once!(bool, std::env::var("CAUTREO_Q4_PLEB").as_deref() == Ok("0")) {
                             for t in 0..n {
                                 let s = row_sess[t];
                                 self.ple(p, caches[s], row_pos[t], &mut res[t * hcd..(t + 1) * hcd])?;
@@ -3364,6 +3445,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                     }
                 }
+                // Taken after any `&mut caches` reborrow above, so no stale raw pointer is used.
+                let cp = CachePtrs(caches.iter_mut().map(|c| &mut **c as *mut Q4Cache).collect());
                 {
                     let _sp = crate::prof::span(9);
                     self.hc_mix_b(&l.attn_mix, n, &res, &mut h, &mut inj)?;
@@ -3628,6 +3711,10 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         // the backend's own threads. Both give identical bits (th only splits independent heads).
         let inner_th = if sess_par_off() { self.be.threads() } else { 1 };
         for (li, l) in self.layers.iter().enumerate() {
+            #[cfg(test)]
+            if tests::FAIL_AT_LAYER.with(|f| f.get()) == Some(li) {
+                return Err(format!("test: injected failure at layer {li}"));
+            }
             if let Some(p) = &self.ple {
                 if p.layer == li {
                     let _sp = crate::prof::span(8);
@@ -3829,11 +3916,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         });
         let res = checked.and_then(|_| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips, None);
-            if r.is_err() {
-                refs.into_iter().for_each(|c| self.reset_cache(c));
-            }
-            r
+            let rows = toks.iter().map(|t| t.len()).min().unwrap_or(0);
+            self.guarded(&mut refs, rows, |r| self.step_prefill_multi_logits(toks, r, Self::prefill_multi_chunk(), skips, None))
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -3904,11 +3988,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut rss: Vec<Vec<Vec<f32>>> = vec![Vec::new(); toks.len()];
         let res = checked.and_then(|_| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let r = self.step_prefill_multi_logits(toks, &mut refs, Self::prefill_multi_chunk(), skips, Some(&mut rss));
-            if r.is_err() {
-                refs.into_iter().for_each(|c| self.reset_cache(c));
-            }
-            r
+            let rows = toks.iter().map(|t| t.len()).min().unwrap_or(0);
+            self.guarded(&mut refs, rows, |r| self.step_prefill_multi_logits(toks, r, Self::prefill_multi_chunk(), skips, Some(&mut rss)))
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -3922,7 +4003,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// list holds exactly one token, all sessions go through ONE batched step (`step_multi`), so
     /// the dense weights are read once per step for every session. Longer lists (prefill) go
     /// through `step_prefill_multi`, which batches all sessions' rows in chunks of at most
-    /// `CAUTREO_Q4_BATCH` rows (default 128). Returns the last position's logits of every
+    /// `CAUTREO_Q4_BATCH` rows (default 512). Returns the last position's logits of every
     /// session. On any input error nothing is changed.
     pub fn forward_multi(&self, toks: &[&[u32]], states: &mut [Box<dyn State>]) -> Result<Vec<Vec<f32>>, String> {
         if toks.len() != states.len() || toks.iter().any(|t| t.is_empty()) {
@@ -3932,7 +4013,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let single = toks.iter().all(|t| t.len() == 1);
-        if !single && std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0") {
+        if !single && env_once!(bool, std::env::var("CAUTREO_Q4_PF_MULTI").as_deref() == Ok("0")) {
             return toks.iter().zip(states.iter_mut()).map(|(t, s)| self.forward(t, s.as_mut())).collect();
         }
         let keys: Vec<usize> =
@@ -3980,15 +4061,14 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         };
         let res = checked.and_then(|toks1| {
             let mut refs: Vec<&mut Q4Cache> = caches.iter_mut().map(|(_, c)| c).collect();
-            let r = if single {
-                self.step_multi(&toks1, &mut refs)
-            } else {
-                self.step_prefill_multi(toks, &mut refs, Self::prefill_multi_chunk())
-            };
-            if r.is_err() {
-                refs.into_iter().for_each(|c| self.reset_cache(c));
-            }
-            r
+            let rows = toks.iter().map(|t| t.len()).min().unwrap_or(0);
+            self.guarded(&mut refs, rows, |r| {
+                if single {
+                    self.step_multi(&toks1, r)
+                } else {
+                    self.step_prefill_multi(toks, r, Self::prefill_multi_chunk())
+                }
+            })
         });
         if let Ok(mut m) = self.reg.lock() {
             for (k, c) in caches {
@@ -4389,6 +4469,76 @@ mod tests {
             + (c.toks.len() + c.ple_hist.len()) * 4;
         assert_eq!(m.state_bytes(st.as_ref()), want_bytes);
         assert_eq!(c.ik[2].bytes(), QSA_POOL * QSA_HD * 4);
+    }
+
+    thread_local! {
+        pub(super) static FAIL_AT_LAYER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A batched prefill that fails part way (after earlier layers already wrote KV and DeltaNet
+    /// state) leaves every session exactly where it was; a failed single-token step (unmarked by
+    /// default) clears the batch and says so.
+    #[test]
+    fn failed_batched_step_rolls_every_session_back() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let pre: [&[u32]; 3] = [&[1, 2, 3, 4], &[6, 7], &[9, 10, 11]];
+        let prompts: [&[u32]; 3] =
+            [&[12, 13, 14, 15, 16, 17, 18, 19, 1, 2, 3, 4, 5, 6, 7, 8], &[2, 4, 6, 8, 10, 12, 14, 16, 18, 1, 3, 5, 7, 9, 11, 13, 15], &[19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 2, 4, 6, 8, 10, 12]];
+        let mut solo: Vec<_> = pre.iter().map(|_| m.new_state()).collect();
+        for (p, s) in pre.iter().zip(solo.iter_mut()) {
+            m.forward(p, s.as_mut()).unwrap();
+        }
+        let want: Vec<Vec<f32>> = prompts.iter().zip(solo.iter_mut()).map(|(p, s)| m.forward(p, s.as_mut()).unwrap()).collect();
+        let mut sts: Vec<_> = pre.iter().map(|_| m.new_state()).collect();
+        m.forward_multi(&pre, &mut sts).unwrap();
+        let last = m.layers.len() - 1;
+        FAIL_AT_LAYER.with(|f| f.set(Some(last)));
+        let e = m.forward_multi(&prompts, &mut sts).unwrap_err();
+        FAIL_AT_LAYER.with(|f| f.set(None));
+        assert!(e.contains("rolled back"), "{e}");
+        let got = m.forward_multi(&prompts, &mut sts).unwrap();
+        for i in 0..prompts.len() {
+            for (a, b) in got[i].iter().zip(&want[i]) {
+                assert_eq!(a.to_bits(), b.to_bits(), "after failed prefill, session {i}");
+            }
+        }
+        // single-token step: unmarked by default, so a failure clears and says so
+        let next: Vec<u32> = want.iter().map(|w| argmax(w)).collect();
+        let toks: Vec<&[u32]> = next.iter().map(std::slice::from_ref).collect();
+        FAIL_AT_LAYER.with(|f| f.set(Some(last)));
+        let e = m.forward_multi(&toks, &mut sts).unwrap_err();
+        FAIL_AT_LAYER.with(|f| f.set(None));
+        assert!(e.contains("cleared") || e.contains("rolled back"), "{e}");
+    }
+
+    /// A step that fails after a full-attention layer has appended its KV rows leaves `c.len`
+    /// behind those rows; the rollback must still drop exactly the extra rows.
+    #[test]
+    fn rollback_drops_rows_of_a_half_finished_step() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let (mut a, mut b) = (m.new_state(), m.new_state());
+        for st in [&mut a, &mut b] {
+            m.forward(&[1, 2, 3, 4, 5], st.as_mut()).unwrap();
+        }
+        let mut mk = Q4Mark::default();
+        m.mark(a.as_ref(), &mut mk).unwrap();
+        let key = a.as_ref() as *const dyn State as *const () as usize;
+        {
+            let mut g = m.reg.lock().unwrap();
+            let c = g.get_mut(&key).unwrap();
+            let mut hit = 0;
+            for v in c.k.iter_mut().chain(c.v.iter_mut()).filter(|v| !v.is_empty()) {
+                let n = v.len();
+                v.resize(n + 16 * (n / 5), Default::default());
+                hit += 1;
+            }
+            assert!(hit > 0, "the tiny model must have a full-attention layer");
+        }
+        m.rollback(a.as_mut(), &mk).unwrap();
+        let (x, y) = (m.forward(&[6, 7], a.as_mut()).unwrap(), m.forward(&[6, 7], b.as_mut()).unwrap());
+        for (p, q) in x.iter().zip(&y) {
+            assert_eq!(p.to_bits(), q.to_bits());
+        }
     }
 
     #[test]

@@ -123,12 +123,10 @@ pub fn unpack(dt: DType, blk: &[u8], u: &mut Unp) {
                         u.c[32 * ib + 8 * l + j] = (8 * gv + sgn[l] + 9) as u8;
                     }
                 }
-                let dl = [dl1, dl1, dl2, dl2];
                 u.a[2 * ib] = dl1 / 8.0;
                 u.a[2 * ib + 1] = dl2 / 8.0;
                 u.b[2 * ib] = -9.0 * dl1 / 8.0;
                 u.b[2 * ib + 1] = -9.0 * dl2 / 8.0;
-                let _ = dl;
             }
         }
         DType::IQ2XS => {
