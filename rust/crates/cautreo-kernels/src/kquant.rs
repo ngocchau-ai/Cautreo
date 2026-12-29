@@ -275,7 +275,7 @@ fn dot_q6k_ref(row: &[u8], x: XTok<'_>) -> f32 {
 }
 
 pub fn is_kquant(d: DType) -> bool {
-    matches!(d, DType::Q4K | DType::Q5K | DType::Q6K) || crate::iq::is_iq(d)
+    matches!(d, DType::Q4K | DType::Q5K | DType::Q6K) || crate::iq::is_iq(d) || crate::expk::is_ex(d)
 }
 
 /// The first token view of a quantised activation buffer (tests only).
@@ -342,6 +342,15 @@ pub fn with_xq8k<R>(f: impl FnOnce(&mut XQ8K) -> R) -> R {
 
 /// `y_t = W x_t` for every token in `xs` (`ys[t][r]`, ld = rows of `w`).
 fn rows_many(w: &WeightView<'_>, xs: &[XTok<'_>], out: &mut dyn FnMut(usize, usize, f32), force_ref: bool) {
+    if crate::expk::is_ex(w.dtype) {
+        let mut y = vec![0f32; xs.len() * w.rows];
+        // SAFETY: y holds one row of w.rows floats per token.
+        unsafe { crate::expk::matmul(w, xs, y.as_mut_ptr(), w.rows, force_ref) };
+        for (i, v) in y.iter().enumerate() {
+            out(i / w.rows, i % w.rows, *v);
+        }
+        return;
+    }
     if crate::iq::is_iq(w.dtype) {
         let _ = force_ref;
         crate::iq::rows(w, xs, out);
@@ -535,6 +544,11 @@ pub unsafe fn matmul_q_at(
 ) {
     assert!(is_kquant(w.dtype) && xq.cols == w.cols && xq.q.len() >= (tok0 + n) * w.cols);
     let toks: Vec<XTok<'_>> = (tok0..tok0 + n).map(|t| xq.tok(t)).collect();
+    if crate::expk::is_ex(w.dtype) {
+        // SAFETY: forwarded contract.
+        unsafe { crate::expk::matmul(w, &toks, ys, ld, force_ref) };
+        return;
+    }
     let rb = w.row_bytes();
     static BAND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let band = *BAND.get_or_init(|| std::env::var("CAUTREO_KQ_BAND").ok().and_then(|v| v.parse().ok()).unwrap_or(32));
@@ -581,6 +595,11 @@ pub fn quantize_par(xq: &mut XQ8K, xs: &[f32], n: usize, threads: usize) {
 pub unsafe fn matmul_q(w: &WeightView<'_>, xq: &XQ8K, n: usize, ys: *mut f32, ld: usize, force_ref: bool) {
     assert!(is_kquant(w.dtype) && xq.cols == w.cols && xq.q.len() >= n * w.cols);
     let toks: Vec<XTok<'_>> = (0..n).map(|t| xq.tok(t)).collect();
+    if crate::expk::is_ex(w.dtype) {
+        // SAFETY: forwarded contract.
+        unsafe { crate::expk::matmul(w, &toks, ys, ld, force_ref) };
+        return;
+    }
     let rb = w.row_bytes();
     #[cfg(target_arch = "x86_64")]
     if !force_ref && xq.tiled() == n && matches!(w.dtype, DType::Q4K | DType::Q6K) && crate::amx::amx_ok() {

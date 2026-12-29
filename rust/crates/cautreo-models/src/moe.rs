@@ -27,6 +27,7 @@
 use crate::decoder::{find, load_mat};
 use crate::MoeConfig;
 use cautreo_formats::{ModelSource, TensorInfo};
+use cautreo_kernels::expk::Pack;
 use cautreo_kernels::Backend;
 use cautreo_pager::{ResidencyPolicy, UnitId};
 use cautreo_tensor::{DType, WeightView};
@@ -38,6 +39,50 @@ use std::sync::{Arc, Mutex};
 pub struct Stacked {
     info: TensorInfo,
     bytes_per_expert: usize,
+    /// Dtype of the bytes `all` returns (`info.dtype`, or the EX layout after `repack_ex`).
+    dt: DType,
+    ex: Option<Arc<HugeBuf>>,
+}
+
+/// Zeroed heap buffer on a 2 MB boundary, with transparent huge pages asked for on Linux (the
+/// experts are read at RAM speed: 4 KB pages would cost a TLB miss every 40 cache lines).
+pub struct HugeBuf {
+    p: std::ptr::NonNull<u8>,
+    len: usize,
+}
+// SAFETY: plain owned bytes; shared access is read-only.
+unsafe impl Send for HugeBuf {}
+unsafe impl Sync for HugeBuf {}
+impl HugeBuf {
+    const ALIGN: usize = 2 << 20;
+    fn layout(len: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(len.max(1), Self::ALIGN).expect("layout")
+    }
+    fn new(len: usize) -> Result<Self, String> {
+        // SAFETY: non-zero size.
+        let p = unsafe { std::alloc::alloc_zeroed(Self::layout(len)) };
+        let p = std::ptr::NonNull::new(p).ok_or_else(|| format!("no memory for {len} bytes of experts"))?;
+        crate::residency::huge_pages(p.as_ptr(), len);
+        Ok(Self { p, len })
+    }
+}
+impl std::ops::Deref for HugeBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `len` initialised (zeroed) bytes owned by self.
+        unsafe { std::slice::from_raw_parts(self.p.as_ptr(), self.len) }
+    }
+}
+impl Drop for HugeBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with the same layout.
+        unsafe { std::alloc::dealloc(self.p.as_ptr(), Self::layout(self.len)) }
+    }
+}
+impl std::fmt::Debug for HugeBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HugeBuf({})", self.len)
+    }
 }
 
 impl Stacked {
@@ -70,7 +115,69 @@ impl Stacked {
         Ok(Self {
             info: t.clone(),
             bytes_per_expert,
+            dt: t.dtype,
+            ex: None,
         })
+    }
+
+    /// All experts' bytes, in layout `self.dt`.
+    fn all<'a>(&'a self, src: &'a dyn ModelSource) -> Result<&'a [u8], String> {
+        match &self.ex {
+            Some(b) => Ok(b),
+            None => src.tensor_bytes(&self.info).map_err(|e| format!("`{}`: {e}", self.info.name)),
+        }
+    }
+
+    /// Bytes this tensor needs in its EX layout (0: it has none).
+    fn ex_bytes(&self, pk: Pack) -> usize {
+        pk.target(self.info.dtype).map_or(0, |t| self.info.shape.iter().product::<usize>() / 256 * t.block_bytes())
+    }
+
+    /// Re-lays every expert into the EX layout (same weight values, see `cautreo_kernels::expk`)
+    /// on `th` threads. `rows x cols` is one expert.
+    fn repack_ex(&mut self, src: &dyn ModelSource, rows: usize, cols: usize, pk: Pack, th: usize, drop_src: bool) -> Result<(), String> {
+        let Some(dt) = pk.target(self.info.dtype) else { return Ok(()) };
+        let all = src.tensor_bytes(&self.info).map_err(|e| format!("`{}`: {e}", self.info.name))?;
+        let ne = all.len() / self.bytes_per_expert;
+        let one = dt.bytes_for(cols).ok_or("EX cols")? * rows;
+        let buf = HugeBuf::new(ne * one)?;
+        struct P(*mut u8);
+        // SAFETY: every expert's byte range is written by one chunk only.
+        unsafe impl Sync for P {}
+        impl P {
+            fn at(&self, i: usize) -> *mut u8 {
+                self.0.wrapping_add(i)
+            }
+        }
+        let p = P(buf.p.as_ptr());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let err = Mutex::new(None::<String>);
+        cautreo_kernels::parallel::run_chunks(th.max(1), &|_| loop {
+            let e = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if e >= ne {
+                break;
+            }
+            // SAFETY: expert e's range, inside the buffer, written once.
+            let out = unsafe { std::slice::from_raw_parts_mut(p.at(e * one), one) };
+            let r = WeightView::new(self.info.dtype, rows, cols, self.slice(all, e))
+                .map_err(|e| e.to_string())
+                .and_then(|v| cautreo_kernels::expk::repack(&v, dt, out));
+            if let Err(m) = r {
+                *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+                break;
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(format!("`{}`: {e}", self.info.name));
+        }
+        // the file's copy is not read again: let the OS drop it first
+        if drop_src {
+            crate::residency::advise(all, crate::residency::Advice::PageOut);
+        }
+        self.dt = dt;
+        self.bytes_per_expert = one;
+        self.ex = Some(Arc::new(buf));
+        Ok(())
     }
 
     fn slice<'a>(&self, all: &'a [u8], e: usize) -> &'a [u8] {
@@ -98,10 +205,107 @@ pub struct MoeLayer {
     shared: Option<Shared>,
 }
 
+/// One matrix re-laid as `to` (an EX / ED layout) on `th` threads.
+pub(crate) fn repack_rows(b: &[u8], from: DType, to: DType, rows: usize, cols: usize, th: usize) -> Result<HugeBuf, String> {
+    const BAND: usize = 64;
+    let (sb, db) = (from.bytes_for(cols).ok_or("cols")?, to.bytes_for(cols).ok_or("cols")?);
+    if b.len() != rows * sb {
+        return Err("byte length".into());
+    }
+    let buf = HugeBuf::new(rows * db)?;
+    let p = buf.p.as_ptr() as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let err = Mutex::new(None::<String>);
+    cautreo_kernels::parallel::run_chunks(th.max(1), &|_| loop {
+        let r = next.fetch_add(BAND, std::sync::atomic::Ordering::Relaxed);
+        if r >= rows {
+            break;
+        }
+        let e = (r + BAND).min(rows);
+        // SAFETY: rows r..e of the buffer belong to this step only.
+        let out = unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(r * db), (e - r) * db) };
+        let v = WeightView { dtype: from, rows: e - r, cols, bytes: &b[r * sb..e * sb] };
+        if let Err(m) = cautreo_kernels::expk::repack(&v, to, out) {
+            *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+        }
+    });
+    match err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(buf),
+    }
+}
+
+/// Times one native tensor in the layouts `a` and `b` (every expert once, all threads, one
+/// token, best of 3) and returns the faster one.
+fn faster_ex(s: &Stacked, src: &dyn ModelSource, rows: usize, cols: usize, a: Pack, b: Pack, th: usize) -> Result<DType, String> {
+    let d = s.info.dtype;
+    let (Some(da), Some(db)) = (a.target(d), b.target(d)) else { return Err("no EX layout".into()) };
+    let xs: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+    let mut xq = cautreo_kernels::kquant::XQ8K::default();
+    xq.quantize(&xs, 1);
+    let mut packed = Vec::new();
+    for p in [a, b] {
+        let mut c = s.clone();
+        c.repack_ex(src, rows, cols, p, th, false)?;
+        packed.push(c);
+    }
+    let mut best = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (k, c) in packed.iter().enumerate() {
+            let all = c.all(src)?;
+            let ne = all.len() / c.bytes_per_expert;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let t0 = std::time::Instant::now();
+            cautreo_kernels::parallel::run_chunks(th.max(1), &|_| {
+                let mut y = vec![0f32; rows];
+                loop {
+                    let e = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if e >= ne {
+                        break;
+                    }
+                    if let Ok(w) = WeightView::new(c.dt, rows, cols, c.slice(all, e)) {
+                        // SAFETY: y holds one row of `rows` floats.
+                        unsafe { cautreo_kernels::kquant::matmul_q(&w, &xq, 1, y.as_mut_ptr(), rows, false) };
+                    }
+                    std::hint::black_box(&y);
+                }
+            });
+            best[k] = best[k].min(t0.elapsed().as_secs_f64());
+        }
+    }
+    Ok(if best[0] <= best[1] { da } else { db })
+}
+
+/// Picks, per native type present in `layers`, the EX layout that is faster on this machine.
+pub fn choose_ex(layers: &[&MoeLayer], src: &dyn ModelSource, f: usize, d: usize, th: usize) -> Result<Pack, String> {
+    let mut pk = Pack::FAST;
+    for dt in [DType::IQ1S, DType::IQ2XXS, DType::IQ2XS] {
+        let hit = layers.iter().find_map(|l| {
+            [(&l.gate, f, d), (&l.up, f, d), (&l.down, d, f)].into_iter().find(|(s, _, _)| s.info.dtype == dt)
+        });
+        if let Some((s, r, c)) = hit {
+            pk.set(dt, faster_ex(s, src, r, c, Pack::FAST, Pack::SMALL, th)?);
+        }
+    }
+    Ok(pk)
+}
+
 impl MoeLayer {
+    /// Extra anonymous RAM `repack_ex` would use for this layer.
+    pub fn ex_bytes(&self, pk: Pack) -> usize {
+        self.gate.ex_bytes(pk) + self.up.ex_bytes(pk) + self.down.ex_bytes(pk)
+    }
+
+    /// Re-lays the layer's experts into the EX layouts (tensors without one stay as they are).
+    pub fn repack_ex(&mut self, src: &dyn ModelSource, f: usize, d: usize, pk: Pack, th: usize) -> Result<(), String> {
+        self.gate.repack_ex(src, f, d, pk, th, true)?;
+        self.up.repack_ex(src, f, d, pk, th, true)?;
+        self.down.repack_ex(src, d, f, pk, th, true)
+    }
+
     /// The bytes of expert `e` (gate, up, down) in `src`.
-    pub fn expert_slices<'a>(&self, src: &'a dyn ModelSource, e: usize) -> Result<[&'a [u8]; 3], String> {
-        let tb = |s: &Stacked| src.tensor_bytes(&s.info).map_err(|er| format!("`{}`: {er}", s.info.name));
+    pub fn expert_slices<'a>(&'a self, src: &'a dyn ModelSource, e: usize) -> Result<[&'a [u8]; 3], String> {
+        let tb = |s: &'a Stacked| s.all(src);
         Ok([self.gate.slice(tb(&self.gate)?, e), self.up.slice(tb(&self.up)?, e), self.down.slice(tb(&self.down)?, e)])
     }
 
@@ -431,9 +635,8 @@ pub fn moe_ffn(
     let sp = crate::prof::span(3);
     out.iter_mut().for_each(|v| *v = 0.0);
     drop(experts);
-    let tb = |s: &Stacked| src.tensor_bytes(&s.info).map_err(|er| format!("`{}`: {er}", s.info.name));
-    let (gb, ub, db) = (tb(&layer.gate)?, tb(&layer.up)?, tb(&layer.down)?);
-    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.info.dtype, r, c, s.slice(all, e)).map_err(|er| er.to_string());
+    let (gb, ub, db) = (layer.gate.all(src)?, layer.up.all(src)?, layer.down.all(src)?);
+    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.dt, r, c, s.slice(all, e)).map_err(|er| er.to_string());
     let k = sel.len();
     let sd = layer.shared.as_ref().map_or(0, |s| s.dim);
     // phase A: every projection of `h` (gate/up of the k experts, shared gate/up/inp), one dispatch
@@ -558,9 +761,8 @@ pub fn moe_ffn_batch(
             }
         }
     }
-    let tb = |s: &Stacked| src.tensor_bytes(&s.info).map_err(|er| format!("`{}`: {er}", s.info.name));
-    let (gb, ub, db) = (tb(&layer.gate)?, tb(&layer.up)?, tb(&layer.down)?);
-    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.info.dtype, r, c, s.slice(all, e)).map_err(|er| er.to_string());
+    let (gb, ub, db) = (layer.gate.all(src)?, layer.up.all(src)?, layer.down.all(src)?);
+    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.dt, r, c, s.slice(all, e)).map_err(|er| er.to_string());
     let mut ys = vec![0f32; n * k * d];
     let (mut xs, mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Experts used by few tokens of this chunk: one pooled matvec dispatch for all of them
@@ -585,9 +787,9 @@ pub fn moe_ffn_batch(
     if fine_on
         && group_on
         && be.kquant_mode() == Some(false)
-        && kq(layer.gate.info.dtype)
-        && kq(layer.up.info.dtype)
-        && kq(layer.down.info.dtype)
+        && kq(layer.gate.dt)
+        && kq(layer.up.dt)
+        && kq(layer.down.dt)
         && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0")
     {
         let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
@@ -824,9 +1026,9 @@ pub fn moe_ffn_batch(
     if !fine_on
         && group_on
         && be.kquant_mode() == Some(false)
-        && kq(layer.gate.info.dtype)
-        && kq(layer.up.info.dtype)
-        && kq(layer.down.info.dtype)
+        && kq(layer.gate.dt)
+        && kq(layer.up.dt)
+        && kq(layer.down.dt)
         && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"))
     {
         let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
@@ -935,9 +1137,9 @@ pub fn moe_ffn_batch(
     }
     let done_par = group_on
         && be.kquant_mode() == Some(false)
-        && kq(layer.gate.info.dtype)
-        && kq(layer.up.info.dtype)
-        && kq(layer.down.info.dtype)
+        && kq(layer.gate.dt)
+        && kq(layer.up.dt)
+        && kq(layer.down.dt)
         && env_once!(bool, std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0"));
     let mv_max: usize = if done_par || !group_on { usize::MAX } else { env_once!(usize, std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4)) };
     let small: Vec<(usize, usize, usize)> = users

@@ -303,6 +303,8 @@ impl GgmlType {
             DType::IQ4NL => Self::Other(20),
             DType::IQ4XS => Self::Other(23),
             DType::Q1_0 => Self::Other(41),
+            // in-memory layouts, never written to a file
+            DType::EX2 | DType::EX3A | DType::EX3B | DType::EX3C | DType::ET3 | DType::EG8 | DType::EG9 | DType::ED4 | DType::ED5 => Self::Other(u32::MAX),
         }
     }
 

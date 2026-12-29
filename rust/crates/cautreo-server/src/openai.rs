@@ -852,6 +852,38 @@ enum GenError {
     Io(io::Error),
 }
 
+/// `generate` through the shared engine. An error from `on_token` (the client left) drops the
+/// event channel, which ends the session in the engine.
+fn generate_shared(
+    e: &cautreo_models::engine::SpecEngine,
+    act: &LoadedModel,
+    p: &Params,
+    out: &mut Vec<u32>,
+    mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
+) -> Result<(&'static str, usize), GenError> {
+    use cautreo_models::engine::{GenEvent, GenRequest};
+    let mut sampler = Sampler::new(p.sampler.clone());
+    let rx = e.submit(GenRequest {
+        prompt: p.prompt.clone(),
+        max_tokens: p.max_tokens,
+        stop: act.tokenizer.eos().into_iter().collect(),
+        pick: Box::new(move |l| sampler.sample(l)),
+    });
+    let mut reused = 0;
+    for ev in rx {
+        match ev {
+            GenEvent::Started { cached } => reused = cached,
+            GenEvent::Token(t) => {
+                out.push(t);
+                on_token(out).map_err(GenError::Io)?;
+            }
+            GenEvent::Done(stop) => return Ok((if stop { "stop" } else { "length" }, reused)),
+            GenEvent::Failed(m) => return Err(GenError::Model(m)),
+        }
+    }
+    Err(GenError::Model("the engine stopped".into()))
+}
+
 /// Prefill + sampling loop. `on_token` sees all tokens so far after each new (non-EOS) token.
 /// Returns the finish reason and how many prompt tokens came from the prefix cache. The EOS
 /// token is neither stored in `out` nor decoded into text.
@@ -862,6 +894,9 @@ fn generate(
     out: &mut Vec<u32>,
     mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
 ) -> Result<(&'static str, usize), GenError> {
+    if let Some(e) = &act.engine {
+        return generate_shared(e, act, p, out, on_token);
+    }
     let model = act.model.as_ref();
     let cache = &inner.prefix;
     let owner = Arc::as_ptr(&act.model) as *const () as usize;

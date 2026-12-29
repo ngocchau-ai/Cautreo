@@ -103,6 +103,9 @@ pub struct LoadedModel {
     pub model: Arc<dyn Model>,
     pub tokenizer: Arc<dyn Tokenizer>,
     pub template: ChatTemplate,
+    /// Decodes all requests together (with MTP drafts) instead of one forward call per token and
+    /// request. `None`: every request runs on its own through `model`.
+    pub engine: Option<Arc<cautreo_models::engine::SpecEngine>>,
 }
 
 /// One selectable model in `/v1/models`.
@@ -247,6 +250,7 @@ impl Server {
             model,
             tokenizer,
             template,
+            engine: None,
         };
         Self::with_model(active, sink, cfg)
     }

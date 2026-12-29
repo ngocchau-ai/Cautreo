@@ -86,7 +86,16 @@ fn decode_block(dtype: DType, blk: &[u8], out: &mut [f32]) {
         | DType::IQ3S
         | DType::IQ4NL
         | DType::IQ4XS
-        | DType::Q1_0 => out.fill(0.0),
+        | DType::Q1_0
+        | DType::EX2
+        | DType::EX3A
+        | DType::EX3B
+        | DType::EX3C
+        | DType::ET3
+        | DType::EG8
+        | DType::EG9
+        | DType::ED4
+        | DType::ED5 => out.fill(0.0),
     }
 }
 

@@ -68,6 +68,44 @@ pub fn evict_advice() -> Advice {
     })
 }
 
+/// Asks for transparent huge pages on an allocation (Linux only, best effort).
+pub fn huge_pages(p: *mut u8, len: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: advice on a live allocation of `len` bytes that starts on a 2 MB boundary.
+    unsafe {
+        libc::madvise(p as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (p, len);
+}
+
+/// RAM the system can still hand out, in bytes (`None` when it cannot be read).
+pub fn available_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let l = t.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k * 1024)
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Ms {
+            len: u32,
+            load: u32,
+            v: [u64; 7],
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut Ms) -> i32;
+        }
+        let mut m = Ms { len: std::mem::size_of::<Ms>() as u32, load: 0, v: [0; 7] };
+        // SAFETY: `m` is a MEMORYSTATUSEX with its length field set.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.v[1])
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
+}
+
 /// Page-cache advice for a slice of a mapped file. Best effort: errors are ignored.
 pub fn advise(b: &[u8], a: Advice) {
     #[cfg(target_os = "linux")]

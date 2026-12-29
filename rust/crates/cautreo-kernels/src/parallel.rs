@@ -314,7 +314,7 @@ pub fn pinned_mask() -> Option<usize> {
 }
 
 /// Row-tile granularity of the kernels; chunk boundaries are rounded to it when rows allow.
-const TILE_ROWS: usize = 4;
+const TILE_ROWS: usize = 8;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

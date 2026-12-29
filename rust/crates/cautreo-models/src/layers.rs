@@ -973,12 +973,37 @@ pub fn linear_prefill(
     out: &mut [f32],
     th: usize,
 ) {
+    linear_prefill_from(sh, p, eps, None, st, n, qkv, z, a, b, out, th)
+}
+
+/// `linear_prefill` that starts from the state `from` and writes the new one into `st` (whatever
+/// `st` held is overwritten); `from` stays untouched, so a speculative step needs no copy of the
+/// state beforehand. Each head is copied right before it is stepped, while it is in cache.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_prefill_from(
+    sh: &LinearShape,
+    p: &LinearParams,
+    eps: f32,
+    from: Option<&LinearState>,
+    st: &mut LinearState,
+    n: usize,
+    qkv: &[f32],
+    z: &[f32],
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    th: usize,
+) {
     let (dk, dv, cd, vd, nv) = (sh.d_k, sh.d_v, sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
     assert!(qkv.len() >= n * cd && z.len() >= n * vd && a.len() >= n * nv && b.len() >= n * nv);
     assert!(out.len() >= n * vd && st.s.len() == nv * dk * dv);
     thread_local! {
         /// Conv output scratch, kept across calls so its pages are mapped once.
         static XBUF: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(f) = from {
+        assert!(f.s.len() == st.s.len() && f.conv.len() == st.conv.len());
+        st.conv.copy_from_slice(&f.conv);
     }
     let mut x = XBUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if x.len() < n * cd {
@@ -1013,6 +1038,9 @@ pub fn linear_prefill(
             // per token t, out[t*vd + h*dv..][..dv], disjoint from every other head.
             let s = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(h * dk * dv), dk * dv) };
             let o = unsafe { std::slice::from_raw_parts_mut(ptr.1, n * vd) };
+            if let Some(f) = from {
+                s.copy_from_slice(&f.s[h * dk * dv..(h + 1) * dk * dv]);
+            }
             head_seq(sh, p, eps, h, n, xr, z, a, b, s, o, &mut sb);
         }
     });

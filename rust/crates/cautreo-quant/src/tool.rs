@@ -450,6 +450,8 @@ fn dtype_name(d: DType) -> String {
         DType::IQ4NL => "IQ4_NL".into(),
         DType::IQ4XS => "IQ4_XS".into(),
         DType::Q1_0 => "Q1_0".into(),
+        // in-memory layouts, never read from or written to a file
+        DType::EX2 | DType::EX3A | DType::EX3B | DType::EX3C | DType::ET3 | DType::EG8 | DType::EG9 | DType::ED4 | DType::ED5 => format!("{d:?}"),
     }
 }
 

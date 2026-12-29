@@ -17,7 +17,7 @@
 use crate::attention::{attend_par, kv_push, AttnShape, Kv1, KvWin, Rot};
 use crate::config::RopeStyle;
 use crate::decoder::{find, load_mat};
-use crate::layers::{linear_prefill, linear_step_th, LinearParams, LinearShape, LinearState};
+use crate::layers::{linear_prefill, linear_prefill_from, linear_step_th, LinearParams, LinearShape, LinearState};
 use crate::moe::{moe_ffn, moe_ffn_batch, ExpertStore, MoeLayer};
 use crate::rope::{rope_heads_ext, RopeParams};
 use crate::{Arch, Model, ModelConfig, MoeConfig, State};
@@ -316,6 +316,32 @@ struct Q4Cache {
     /// per-token history is dead weight; the ring keeps just those `QSA_POOL` rows.
     ik: Vec<QsaRing>,
     pk: Vec<PkVec>,
+    /// speculative pass in progress (`spec_begin`)
+    spec: Option<Box<Spec>>,
+}
+
+/// What a speculative pass needs to end at any of its rows (`Qwen4Model::spec_begin` /
+/// `spec_commit`): the histories at the start of the pass, and the pass's per-row inputs of
+/// everything that is not a plain append. A miss re-runs only the recurrences of the accepted
+/// rows, never the attention, experts or dense layers.
+#[derive(Clone, Default)]
+struct Spec {
+    /// a pass is open: `begin` ran and `commit` has not
+    on: bool,
+    base: usize,
+    rows: usize,
+    /// linear states at `base`; the pass writes its states into `Q4Cache::lin`
+    lin: Vec<Option<LinearState>>,
+    /// layer `li` has already taken its start state from `lin`
+    taken: Vec<bool>,
+    ple_hist: Vec<f32>,
+    ik: Vec<QsaRing>,
+    /// per layer: the rows' (qkv, z, a, b) for linear layers
+    qkv: Vec<[Vec<f32>; 4]>,
+    /// per layer: the rows' raw indexer keys
+    kr: Vec<Vec<f32>>,
+    /// the rows' PLE conv inputs
+    nx: Vec<f32>,
 }
 
 /// Per-layer QSA pooled block keys, either raw f32 rows or int8-quantised rows.
@@ -587,6 +613,7 @@ fn qsa_scores(q: &[f32], pk: &PkVec, out: &mut [(f32, u32)]) {
         PkVec::I4 { q: q4, sc: scales } => {
             debug_assert!(q4.len() >= n_vis * (QSA_HD / 2) && scales.len() >= n_vis);
             let mut buf = [0i8; QSA_HD];
+            #[cfg(target_arch = "x86_64")]
             let _ = avx2;
             for j in 0..n_vis {
                 unpack_i4(&q4[j * (QSA_HD / 2)..(j + 1) * (QSA_HD / 2)], &mut buf);
@@ -871,6 +898,14 @@ impl Drop for Q4State {
     }
 }
 
+/// The lm head rows draft steps score, in native bytes (`rows`) or tiled (`buf`).
+struct ShortHead {
+    ids: Vec<u32>,
+    dt: cautreo_tensor::DType,
+    rows: Vec<u8>,
+    buf: Option<crate::moe::HugeBuf>,
+}
+
 pub struct Qwen4Model<S: ModelSource + Send + Sync> {
     src: S,
     cfg: ModelConfig,
@@ -897,6 +932,10 @@ pub struct Qwen4Model<S: ModelSource + Send + Sync> {
     /// `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) read from a ZTAB3
     /// file instead of the GGUF tensor (`None` = the GGUF tensor row, `dequant_row`)
     ple_z3: Option<Z3Table>,
+    /// Q4_K / Q5_K matrices re-laid in 8-row tiles (`cautreo_kernels::expk`), by name
+    tiled: HashMap<String, (cautreo_tensor::DType, crate::moe::HugeBuf)>,
+    /// Rows of the lm head that draft steps score (`short_head`).
+    short: Option<ShortHead>,
 }
 
 impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
@@ -1090,7 +1129,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 },
             };
         }
-        let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new(), kv1: kv1_cfg(), mtp, ple_z3: None };
+        let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new(), kv1: kv1_cfg(), mtp, ple_z3: None, tiled: HashMap::new(), short: None };
         // `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) is read from a ZTAB3
         // file instead of the GGUF tensor; the GGUF table stays in the file untouched.
         if let Some(path) = std::env::var("CAUTREO_PLE_Z3").ok().filter(|v| !v.trim().is_empty()) {
@@ -1122,6 +1161,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         }
         if let Some(lim) = crate::residency::ram_limit() {
             m.apply_ram_limit(lim, n_block)?;
+        } else {
+            m.repack_experts()?;
+        }
+        if m.mtp.is_some() {
+            m.short = m.short_head()?;
         }
         Ok(m)
     }
@@ -1198,6 +1242,149 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             n_layers * ne,
             dead.len()
         );
+        Ok(())
+    }
+
+    /// A copy of the lm head rows worth guessing: the first `CAUTREO_SPEC_HEAD` ids (default
+    /// 32768, `0` off; BPE ids are in merge order, so frequent text comes first), every token
+    /// written with Vietnamese letters, and the `<|...|>` markers. Draft steps then read about a
+    /// sixth of the head; a token outside the list is just not drafted, the trunk still scores
+    /// the whole vocabulary.
+    fn short_head(&self) -> Result<Option<ShortHead>, String> {
+        let n0: usize = std::env::var("CAUTREO_SPEC_HEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+        let vocab = self.cfg.vocab;
+        let Some(names) = self.src.meta("tokenizer.ggml.tokens").and_then(|t| t.strs()) else { return Ok(None) };
+        if n0 == 0 || n0 * 2 > vocab || self.output.shape.len() != 2 || self.owned.contains_key(&self.output.name) {
+            return Ok(None);
+        }
+        const VI: &str = "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ";
+        let table = cautreo_formats::tokenizer::byte_to_char_table();
+        let back: HashMap<char, u8> = table.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let keep = |t: &str| {
+            if t.starts_with("<|") {
+                return true;
+            }
+            let Some(b) = t.chars().map(|c| back.get(&c).copied()).collect::<Option<Vec<u8>>>() else { return false };
+            let Ok(u) = String::from_utf8(b) else { return false };
+            !u.is_ascii() && u.to_lowercase().chars().all(|c| c.is_ascii() || VI.contains(c))
+        };
+        // the prefix grows until the rows fill whole tiles
+        let mut n1 = n0;
+        let ids = loop {
+            let mut ids: Vec<u32> = (0..n1 as u32).collect();
+            ids.extend((n1..vocab.min(names.len())).filter(|&i| keep(names[i])).map(|i| i as u32));
+            let over = ids.len() % cautreo_kernels::expk::TILE;
+            if over == 0 {
+                break ids;
+            }
+            n1 += 1;
+        };
+        let b = self.src.tensor_bytes(&self.output).map_err(|e| e.to_string())?;
+        let native = WeightView::new(self.output.dtype, vocab, self.cfg.d_model, b).map_err(|e| e.to_string())?;
+        let mut rows = Vec::with_capacity(ids.len() * native.row_bytes());
+        for &i in &ids {
+            rows.extend_from_slice(native.row(i as usize));
+        }
+        let (mut dt, mut buf) = (native.dtype, None);
+        if self.tiled.contains_key(&self.output.name) {
+            crate::residency::advise(b, crate::residency::Advice::PageOut);
+            if let Some(to) = cautreo_kernels::expk::Pack::FAST.target(native.dtype) {
+                buf = Some(crate::moe::repack_rows(&rows, dt, to, ids.len(), self.cfg.d_model, self.be.threads())?);
+                (dt, rows) = (to, Vec::new());
+            }
+        }
+        Ok(Some(ShortHead { ids, dt, rows, buf }))
+    }
+
+    /// Token ids behind the logits of `mtp_step_rows_short`; `None`: the whole vocabulary.
+    pub fn draft_ids(&self) -> Option<&[u32]> {
+        self.short.as_ref().map(|s| s.ids.as_slice())
+    }
+
+    /// Re-lays the Q4_K / Q5_K projections and the lm head in 8-row tiles: same bits out, about
+    /// half the time on AVX2. Replaces their page-cache copies, so RAM use stays the same.
+    fn tile_dense(&mut self, th: usize) -> Result<(), String> {
+        let mut names: Vec<TensorInfo> = vec![self.output.clone()];
+        for l in self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)) {
+            match &l.attn {
+                QAttn::Full { wq, wk, wv, wo, .. } => names.extend([wq, wk, wv, wo].map(|t| t.clone())),
+                QAttn::Linear { qkvz, ba, out, .. } => names.extend([qkvz, ba, out].map(|t| t.clone())),
+            }
+        }
+        for t in names {
+            if self.owned.contains_key(&t.name) || t.shape.len() != 2 {
+                continue;
+            }
+            let (rows, cols) = (t.shape[0], t.shape[1]);
+            let Some(dt) = cautreo_kernels::expk::Pack::FAST.target(t.dtype) else { continue };
+            if rows % cautreo_kernels::expk::TILE != 0 || cols % 256 != 0 {
+                continue;
+            }
+            let b = self.src.tensor_bytes(&t).map_err(|e| format!("`{}`: {e}", t.name))?;
+            let buf = crate::moe::repack_rows(b, t.dtype, dt, rows, cols, th).map_err(|e| format!("`{}`: {e}", t.name))?;
+            crate::residency::advise(b, crate::residency::Advice::PageOut);
+            self.tiled.insert(t.name.clone(), (dt, buf));
+        }
+        Ok(())
+    }
+
+    /// Re-lays the IQ experts into the EX layouts (`cautreo_kernels::expk`): the same weight
+    /// values, several times faster to read on AVX2, about 1.2 to 1.5 times the bytes, held in
+    /// anonymous RAM. `CAUTREO_EXPK=0` off, `1` always, unset: only when `CAUTREO_EXPK_FREE`
+    /// (default 3G) stays available afterwards. `CAUTREO_EXPK_SET=fast|small` fixes the layouts;
+    /// unset, both are timed at load and the faster one is kept per type (the small set when only
+    /// that fits).
+    fn repack_experts(&mut self) -> Result<(), String> {
+        use cautreo_kernels::expk::Pack;
+        let mode = std::env::var("CAUTREO_EXPK").unwrap_or_default();
+        let size = |m: &Self, pk: Pack| -> u64 { m.layers.iter().map(|l| l.moe.ex_bytes(pk) as u64).sum() };
+        if mode == "0" || !cautreo_kernels::expk::has_simd() || size(self, Pack::FAST) == 0 || self.be.kquant_mode() != Some(false) {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let th = self.be.threads();
+        let keep = std::env::var("CAUTREO_EXPK_FREE").ok().and_then(|v| crate::residency::parse_size(&v)).unwrap_or(3 << 30);
+        let avail = crate::residency::available_ram();
+        // what stays in the page cache or gets tiled next to the experts: every other weight that
+        // is read for each token, and the whole MTP block when it is loaded
+        let mtp_pre = format!("blk.{}.", self.layers.len());
+        let rest: u64 = self
+            .src
+            .tensors()
+            .iter()
+            .filter(|t| {
+                let mtp = t.name.starts_with(&mtp_pre);
+                (!mtp && !t.name.contains("_exps.") && !t.name.contains("token_embd")) || (mtp && self.mtp.is_some())
+            })
+            .map(|t| t.len)
+            .sum();
+        let fits = |n: u64| mode == "1" || avail.is_some_and(|a| a >= n.saturating_add(rest).saturating_add(keep));
+        let mut pk = match std::env::var("CAUTREO_EXPK_SET").as_deref() {
+            Ok("fast") => Pack::FAST,
+            Ok("small") => Pack::SMALL,
+            _ => {
+                let ls: Vec<&MoeLayer> = self.layers.iter().map(|l| &l.moe).collect();
+                crate::moe::choose_ex(&ls, &self.src, self.moe.expert_ffn_dim, self.cfg.d_model, th)?
+            }
+        };
+        if !fits(size(self, pk)) {
+            pk = Pack::SMALL;
+        }
+        let need = size(self, pk);
+        if !fits(need) {
+            eprintln!("{{\"expk\":false,\"need_bytes\":{},\"available_bytes\":{}}}", need + rest, avail.unwrap_or(0));
+            return Ok(());
+        }
+        for l in &mut self.layers {
+            l.moe.repack_ex(&self.src, self.moe.expert_ffn_dim, self.cfg.d_model, pk, th)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.layer.moe.repack_ex(&self.src, self.moe.expert_ffn_dim, self.cfg.d_model, pk, th)?;
+        }
+        if std::env::var("CAUTREO_EXPK_DENSE").as_deref() != Ok("0") {
+            self.tile_dense(th)?;
+        }
+        eprintln!("{{\"expk\":true,\"set\":\"{:?},{:?},{:?}\",\"bytes\":{need},\"seconds\":{:.1}}}", pk.iq1s, pk.iq2xxs, pk.iq2xs, t0.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -1729,6 +1916,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     }
 
     fn view<'a>(&'a self, t: &TensorInfo) -> Result<WeightView<'a>, String> {
+        if let Some((dt, b)) = self.tiled.get(&t.name) {
+            return WeightView::new(*dt, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
+        }
         if let Some(b) = self.owned.get(&t.name) {
             return WeightView::new(cautreo_tensor::DType::Q8_0, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
         }
@@ -1967,6 +2157,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         q4dump("ple_conv_out-1", pos, &convd);
         cache.ple_hist.drain(..hcd);
         cache.ple_hist.extend_from_slice(&nx);
+        if let Some(sp) = cache.spec.as_mut().filter(|s| s.on) {
+            sp.nx.extend_from_slice(&nx);
+        }
     }
 
     /// Pools the `QSA_POOL` raw keys `rows[0..QSA_POOL]` (position order) into one block key:
@@ -2273,6 +2466,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 len: 0,
                 ik: vec![QsaRing::default()],
                 pk: vec![PkVec::new()],
+                spec: None,
             },
         })
     }
@@ -2332,6 +2526,34 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         hiddens: &[&[f32]],
         poss: &[usize],
         want: &[bool],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        self.mtp_rows(caches, sess, toks, hiddens, poss, want, None)
+    }
+
+    /// `mtp_step_rows` whose logits cover only `draft_ids()` (all ids when that is `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_step_rows_short(
+        &self,
+        caches: &mut [&mut MtpCache],
+        sess: &[usize],
+        toks: &[u32],
+        hiddens: &[&[f32]],
+        poss: &[usize],
+        want: &[bool],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        self.mtp_rows(caches, sess, toks, hiddens, poss, want, self.short.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows(
+        &self,
+        caches: &mut [&mut MtpCache],
+        sess: &[usize],
+        toks: &[u32],
+        hiddens: &[&[f32]],
+        poss: &[usize],
+        want: &[bool],
+        short: Option<&ShortHead>,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
         let m = self.mtp.as_ref().ok_or("MTP block not loaded (CAUTREO_MTP=1)")?;
         let n = toks.len();
@@ -2512,10 +2734,18 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 let _sp = crate::prof::span(0);
                 self.hc_mix_b(&m.head, mw, &hrows, &mut hh, &mut hinj)?;
             }
-            let mut all = vec![0f32; mw * self.cfg.vocab];
-            self.mm(&self.output, &hh, mw, &mut all)?;
+            let nv = short.map_or(self.cfg.vocab, |s| s.ids.len());
+            let mut all = vec![0f32; mw * nv];
+            match short {
+                None => self.mm(&self.output, &hh, mw, &mut all)?,
+                Some(s) => {
+                    let w = WeightView::new(s.dt, nv, d, s.buf.as_deref().unwrap_or(&s.rows)).map_err(|e| e.to_string())?;
+                    // SAFETY: `all` holds mw rows of nv floats and is borrowed exclusively.
+                    unsafe { self.be.matmul(&w, &hh, mw, all.as_mut_ptr(), nv) };
+                }
+            }
             for (j, &t) in want_ix.iter().enumerate() {
-                logits[t] = all[j * self.cfg.vocab..(j + 1) * self.cfg.vocab].to_vec();
+                logits[t] = all[j * nv..(j + 1) * nv].to_vec();
             }
         }
         let residuals = (0..n).map(|t| res[t * hcd..(t + 1) * hcd].to_vec()).collect();
@@ -2743,6 +2973,16 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     /// Runs `f(range)` over contiguous ranges of `0..n` (the sessions of a `step_multi` call)
     /// on the shared pool; `th` threads at most, one chunk each. An empty range is skipped.
     /// `CAUTREO_SESS_PAR=0` forces the sequential path (for A/B timing).
+    /// `par_sessions`, or (`seq`) every session on the calling thread, whose per-session work then
+    /// uses the pool itself.
+    fn par_sessions_or_seq(&self, seq: bool, n: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
+        if seq {
+            f(0..n);
+        } else {
+            self.par_sessions(n, f);
+        }
+    }
+
     fn par_sessions(&self, n: usize, f: &(dyn Fn(std::ops::Range<usize>) + Sync)) {
         if sess_par_off() {
             f(0..n);
@@ -3053,6 +3293,101 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         self.rollback_cache(c, mk)
     }
 
+    fn with_reg<R>(&self, state: &dyn State, f: impl FnOnce(&mut Q4Cache) -> Result<R, String>) -> Result<R, String> {
+        let key = state as *const dyn State as *const () as usize;
+        let mut m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+        f(m.get_mut(&key).ok_or("state does not belong to this model")?)
+    }
+
+    /// Opens a speculative pass on `state`: the next `forward_multi_logits_res` call may feed
+    /// draft tokens, and `spec_commit` then keeps any number of them. Costs no state copy.
+    pub fn spec_begin(&self, state: &mut dyn State) -> Result<(), String> {
+        let n = self.cfg.n_layers;
+        self.with_reg(state, |c| {
+            let mut sp = c.spec.take().unwrap_or_default();
+            if sp.on {
+                return Err("spec_begin: a speculative pass is already open".into());
+            }
+            sp.on = true;
+            sp.base = c.len;
+            sp.rows = 0;
+            if sp.lin.len() != c.lin.len() {
+                sp.lin = c.lin.clone();
+            }
+            std::mem::swap(&mut sp.lin, &mut c.lin);
+            sp.taken.clear();
+            sp.taken.resize(n, false);
+            sp.ple_hist.clone_from(&c.ple_hist);
+            sp.ik.clone_from(&c.ik);
+            sp.qkv.resize_with(n, Default::default);
+            sp.qkv.iter_mut().flatten().for_each(|v| v.clear());
+            sp.kr.resize_with(n, Vec::new);
+            sp.kr.iter_mut().for_each(|v| v.clear());
+            sp.nx.clear();
+            c.spec = Some(sp);
+            Ok(())
+        })
+    }
+
+    /// Closes the pass, keeping its first `keep` fed tokens. The session is then exactly where it
+    /// would be had only those tokens been fed.
+    pub fn spec_commit(&self, state: &mut dyn State, keep: usize) -> Result<(), String> {
+        self.with_reg(state, |c| {
+            let mut sp = c.spec.take().filter(|s| s.on).ok_or("spec_commit: no speculative pass is open")?;
+            sp.on = false;
+            if keep > sp.rows || c.len != sp.base + sp.rows || (keep == 0 && sp.rows == 0) {
+                self.reset_cache(c);
+                return Err(format!("spec_commit: {keep} of {} rows (session cleared)", sp.rows));
+            }
+            if keep < sp.rows {
+                let len = sp.base + keep;
+                for w in c.kv.iter_mut().flatten() {
+                    w.truncate(len.min(w.len()))?;
+                }
+                let w = self.shape.n_kv_heads * self.shape.head_dim;
+                for v in c.k.iter_mut().chain(c.v.iter_mut()) {
+                    v.truncate(w * len);
+                }
+                c.toks.truncate(len);
+                c.len = len;
+                for li in 0..self.cfg.n_layers {
+                    if let Some(ix) = &self.layers[li].idx {
+                        c.pk[li].truncate_blocks(sp.base / QSA_POOL);
+                        c.ik[li].rows.clone_from(&sp.ik[li].rows);
+                        for r in 0..keep {
+                            self.qsa_push(ix, &mut c.ik[li], &mut c.pk[li], &sp.kr[li][r * QSA_HD..(r + 1) * QSA_HD], sp.base + r);
+                        }
+                    }
+                }
+                if !sp.nx.is_empty() {
+                    let hcd = sp.nx.len() / sp.rows;
+                    let mut h = std::mem::take(&mut sp.ple_hist);
+                    if h.is_empty() {
+                        h = vec![0f32; c.ple_hist.len()];
+                    }
+                    h.extend_from_slice(&sp.nx[..keep * hcd]);
+                    h.drain(..keep * hcd);
+                    c.ple_hist = h;
+                }
+                let sh = &self.lin;
+                let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
+                if keep == 0 {
+                    std::mem::swap(&mut c.lin, &mut sp.lin);
+                } else {
+                    let mut out = vec![0f32; keep * vd];
+                    for li in 0..self.cfg.n_layers {
+                        if let (QAttn::Linear { params, .. }, Some(st), Some(from)) = (&self.layers[li].attn, c.lin[li].as_mut(), sp.lin[li].as_ref()) {
+                            let [q, z, a, b] = &sp.qkv[li];
+                            linear_prefill_from(sh, params, self.cfg.norm_eps, Some(from), st, keep, &q[..keep * cd], &z[..keep * vd], &a[..keep * nv], &b[..keep * nv], &mut out, self.be.threads());
+                        }
+                    }
+                }
+            }
+            c.spec = Some(sp);
+            Ok(())
+        })
+    }
+
     fn mark_cache(c: &Q4Cache, into: &mut Q4Mark) {
         into.len = c.len;
         crate::layers::copy_states_par(&mut into.lin, &c.lin);
@@ -3224,6 +3559,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
 
     /// Clears a session's state after a failed forward (nothing left half updated).
     fn reset_cache(&self, c: &mut Q4Cache) {
+        c.spec = None;
         c.len = 0;
         c.k.iter_mut().chain(c.v.iter_mut()).for_each(|v| v.clear());
         c.kv.iter_mut().flatten().for_each(|w| w.clear());
@@ -3481,7 +3817,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                             .filter(|&s| rl[s] > 0)
                             .map(|s| (s, rs[s], rl[s]))
                             .collect();
-                        self.par_sessions(ranges.len(), &|rr| {
+                        // few sessions, many cores: one session after the other, its attention
+                        // split over all threads
+                        let wide = ranges.len() * 2 <= self.be.threads();
+                        let ath = if wide { self.be.threads() } else { 1 };
+                        self.par_sessions_or_seq(wide, ranges.len(), &|rr| {
                             let (mut q, mut gt) = (vec![0f32; nh * hd], vec![0f32; nh * hd]);
                             let mut tmp = vec![0f32; hd];
                             for ri in rr {
@@ -3523,6 +3863,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                     {
                                         let _sp2q = crate::prof::span2(25);
                                         if let Some(ix) = &l.idx {
+                                            if let Some(sp) = c.spec.as_mut().filter(|s| s.on) {
+                                                sp.kr[li].extend_from_slice(&kr[t * QSA_HD..(t + 1) * QSA_HD]);
+                                            }
                                             self.qsa_push(ix, &mut c.ik[li], &mut c.pk[li], &kr[t * QSA_HD..(t + 1) * QSA_HD], pos);
                                             if !qr.is_empty() {
                                                 let qrt = &qr[t * QSA_NH * QSA_HD..(t + 1) * QSA_NH * QSA_HD];
@@ -3533,8 +3876,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                     // The pool is busy with this job: attention runs on the
                                     // calling thread (heads only partition independent work).
                                     match &cells {
-                                        Some(cs) => self.attend_kv(&q, c, li, Some(cs), pos + 1, cx, 1),
-                                        None => self.attend_kv(&q, c, li, None, pos + 1, cx, 1),
+                                        Some(cs) => self.attend_kv(&q, c, li, Some(cs), pos + 1, cx, ath),
+                                        None => self.attend_kv(&q, c, li, None, pos + 1, cx, ath),
                                     }
                                     drop(_sp2b);
                                     let _sp2g = crate::prof::span2(24);
@@ -3580,21 +3923,36 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                 .filter(|&s| rl[s] > 0)
                                 .map(|s| (s, rs[s], rl[s]))
                                 .collect();
-                            self.par_sessions(ranges.len(), &|rr| {
+                            let wide = ranges.len() * 2 <= self.be.threads();
+                            let lth = if wide { self.be.threads() } else { 1 };
+                            self.par_sessions_or_seq(wide, ranges.len(), &|rr| {
                                 for ri in rr {
                                     let (s, a0, m) = ranges[ri];
                                     // SAFETY: session `s` owns its linear state and its rows of
                                     // qkv/z/a/b/lout (disjoint between sessions); cp is the raw
                                     // cache pointer table and `err` collects the only error.
-                                    let Some(st) = unsafe { &mut *cp.at(s) }.lin[li].as_mut() else {
+                                    let c = unsafe { &mut *cp.at(s) };
+                                    let mut from = None;
+                                    if let Some(sp) = c.spec.as_mut().filter(|s| s.on) {
+                                        let [q, zz, aa, bb] = &mut sp.qkv[li];
+                                        q.extend_from_slice(&qkv[a0 * cd..(a0 + m) * cd]);
+                                        zz.extend_from_slice(&z[a0 * vd..(a0 + m) * vd]);
+                                        aa.extend_from_slice(&a[a0 * nv..(a0 + m) * nv]);
+                                        bb.extend_from_slice(&b[a0 * nv..(a0 + m) * nv]);
+                                        if !std::mem::replace(&mut sp.taken[li], true) {
+                                            from = sp.lin[li].as_ref();
+                                        }
+                                    }
+                                    let Some(st) = c.lin[li].as_mut() else {
                                         *err.lock().unwrap_or_else(|p| p.into_inner()) = Some("missing linear state".into());
                                         return;
                                     };
                                     let lo = unsafe { std::slice::from_raw_parts_mut(lp.at(a0 * vd), m * vd) };
-                                    linear_prefill(
+                                    linear_prefill_from(
                                         sh,
                                         params,
                                         self.cfg.norm_eps,
+                                        from,
                                         st,
                                         m,
                                         &qkv[a0 * cd..(a0 + m) * cd],
@@ -3602,7 +3960,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                                         &a[a0 * nv..(a0 + m) * nv],
                                         &b[a0 * nv..(a0 + m) * nv],
                                         lo,
-                                        1,
+                                        lth,
                                     );
                                 }
                             });
@@ -3644,6 +4002,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             let m = want.len();
             if m == 0 {
                 for s in 0..ns {
+                    if let Some(sp) = caches[s].spec.as_mut().filter(|p| p.on) {
+                        sp.rows += rl[s];
+                    }
                     caches[s].len += rl[s];
                 }
                 p0 = p1;
@@ -3664,6 +4025,9 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
             for s in 0..ns {
                 caches[s].len += rl[s];
+                if let Some(sp) = caches[s].spec.as_mut().filter(|p| p.on) {
+                    sp.rows += rl[s];
+                }
             }
             p0 = p1;
         }
@@ -3942,8 +4306,12 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         if toks.len() != states.len() || skips.len() != toks.len() || toks.iter().any(|t| t.is_empty()) {
             return Err("forward_multi_logits_res: one non-empty token list, state and skip per session".into());
         }
+        let spec_open = {
+            let m = self.reg.lock().map_err(|_| "state registry poisoned")?;
+            states.iter().any(|s| m.get(&(*s as *const dyn State as *const () as usize)).is_some_and(|c| c.spec.as_ref().is_some_and(|p| p.on)))
+        };
         // one session (or the no-batch dump mode): token by token
-        if toks.len() == 1 || q4dump_on() {
+        if (toks.len() == 1 && !spec_open) || q4dump_on() {
             let mut lgs = Vec::with_capacity(toks.len());
             let mut rss = Vec::with_capacity(toks.len());
             for (t, st) in toks.iter().zip(states.iter_mut()) {
@@ -3953,9 +4321,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 rss.push(r);
             }
             return Ok((lgs, rss));
-        }
-        if toks.len() < 2 {
-            return Err("forward_multi_logits_res: needs >= 1 session".into());
         }
         let keys: Vec<usize> =
             states.iter().map(|s| *s as *const dyn State as *const () as usize).collect();
@@ -4111,6 +4476,7 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
             len: 0,
             ik: vec![QsaRing::default(); n],
             pk: (0..n).map(|_| PkVec::new()).collect(),
+            spec: None,
         };
         if let Ok(mut m) = self.reg.lock() {
             m.insert(st.key, cache);
@@ -4120,7 +4486,8 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
     fn fork_state(&self, state: &dyn State) -> Option<Box<dyn State>> {
         let key = state as *const dyn State as *const () as usize;
         let mut m = self.reg.lock().ok()?;
-        let c = m.get(&key)?.clone();
+        let mut c = m.get(&key)?.clone();
+        c.spec = None;
         let mut st = Box::new(Q4State { key: 0, reg: self.reg.clone() });
         st.key = &*st as *const Q4State as usize;
         m.insert(st.key, c);
@@ -4362,6 +4729,75 @@ mod tests {
     /// Several sessions advanced in one batched `forward_multi` step give the same logits as
     /// running each session on its own (bit for bit), through prefill and decode; a bad input
     /// changes no session.
+
+    /// A speculative pass may keep any prefix of what it fed: afterwards the session gives the
+    /// logits of one that never saw the dropped tokens, bit for bit.
+    #[test]
+    fn spec_commit_keeps_any_prefix() {
+        let m = Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap();
+        let text: Vec<u32> = (0..40).map(|i| 1 + (i * 11 % 29) as u32).collect();
+        let mut plain = m.new_state();
+        let want: Vec<Vec<f32>> = text.iter().map(|&t| m.forward(&[t], plain.as_mut()).unwrap()).collect();
+        let mut st = m.new_state();
+        m.forward(&text[..5], st.as_mut()).unwrap();
+        let mut at = 5;
+        for (round, keep) in [1usize, 3, 2, 4, 1, 1, 4, 2, 3, 1].into_iter().enumerate() {
+            // `keep` true tokens, then wrong ones
+            let feed: Vec<u32> = (0..4).map(|i| if i < keep { text[at + i] } else { 30 - (round % 3) as u32 }).collect();
+            m.spec_begin(st.as_mut()).unwrap();
+            let (lg, _) = m.forward_multi_logits_res(&[&feed], &mut [st.as_mut()], &[0]).unwrap();
+            for i in 0..keep {
+                assert!(lg[0][i] == want[at + i], "round {round} row {i}");
+            }
+            m.spec_commit(st.as_mut(), keep).unwrap();
+            at += keep;
+        }
+        let l = m.forward(&[text[at]], st.as_mut()).unwrap();
+        assert!(l == want[at]);
+    }
+
+    /// The request engine gives every client what plain greedy decoding gives, whatever else runs
+    /// beside it, and a follow-up prompt continues from the kept session.
+    #[test]
+    fn engine_matches_plain_decoding() {
+        use crate::engine::{GenEvent, GenRequest, SpecEngine};
+        let m = Arc::new(Qwen4Model::load_with_backend(tiny_q4(), cautreo_kernels::detect()).unwrap());
+        let plain = |p: &[u32], n: usize| -> Vec<u32> {
+            let mut st = m.new_state();
+            let mut l = m.forward(p, st.as_mut()).unwrap();
+            let mut out = vec![argmax(&l)];
+            while out.len() < n {
+                l = m.forward(&[out[out.len() - 1]], st.as_mut()).unwrap();
+                out.push(argmax(&l));
+            }
+            out
+        };
+        let eng = SpecEngine::new(m.clone(), crate::spec::SpecConfig::default(), 3, 8).unwrap();
+        let ask = |prompt: Vec<u32>, n: usize| eng.submit(GenRequest { prompt, max_tokens: n, stop: vec![], pick: Box::new(|l| Ok(argmax(l))) });
+        let read = |rx: std::sync::mpsc::Receiver<GenEvent>| {
+            let (mut cached, mut toks) = (0, Vec::new());
+            for e in rx {
+                match e {
+                    GenEvent::Started { cached: c } => cached = c,
+                    GenEvent::Token(t) => toks.push(t),
+                    GenEvent::Done(_) => return (cached, toks),
+                    GenEvent::Failed(e) => panic!("{e}"),
+                }
+            }
+            panic!("no end event");
+        };
+        let prompts: Vec<Vec<u32>> = (0..5usize).map(|i| (0..6 + 3 * i).map(|j| 1 + ((i * 5 + j * 7) % 30) as u32).collect()).collect();
+        let rx: Vec<_> = prompts.iter().enumerate().map(|(i, p)| ask(p.clone(), 9 + i)).collect();
+        for (i, r) in rx.into_iter().enumerate() {
+            assert_eq!(read(r), (0, plain(&prompts[i], 9 + i)), "client {i}");
+        }
+        let mut next = prompts[2].clone();
+        next.extend(plain(&prompts[2], 11));
+        next.extend([4, 9, 2]);
+        let (cached, toks) = read(ask(next.clone(), 6));
+        assert_eq!(cached, prompts[2].len() + 10);
+        assert_eq!(toks, plain(&next, 6));
+    }
 
     /// `CAUTREO_KV1` on the tiny model: with a per-channel plane (group 1) the 1-bit cache is
     /// lossless, so the logits equal the plain f16 cache; with group 128 (the whole 8-channel

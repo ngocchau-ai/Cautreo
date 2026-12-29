@@ -9,6 +9,8 @@ macro_rules! env_once {
     }};
 }
 
+pub mod engine;
+pub mod spec;
 pub mod prof;
 
 #[derive(Clone, Debug, PartialEq)]

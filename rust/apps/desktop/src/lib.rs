@@ -206,8 +206,11 @@ impl FsProvider {
         let sha = src.weights_sha256().to_string();
         // Qwen4 (`qwen4exp`) has its own model type; both run on all cores (CAUTREO_THREADS).
         let is_q4 = matches!(src.meta("general.architecture"), Some(MetaValue::Str(a)) if a == "qwen4exp");
+        let mut engine = None;
         let model: Arc<dyn cautreo_models::Model> = if is_q4 {
-            Arc::new(cautreo_models::Qwen4Model::load_with_backend(src, par_backend())?)
+            let m = Arc::new(cautreo_models::Qwen4Model::load_with_backend(src, par_backend())?);
+            engine = q4_engine(&m)?;
+            m
         } else {
             Arc::new(DecoderModel::load_with_backend(src, par_backend())?)
         };
@@ -231,6 +234,7 @@ impl FsProvider {
             model,
             tokenizer,
             template,
+            engine,
         })
     }
 
@@ -248,8 +252,22 @@ impl FsProvider {
             model: Arc::new(model),
             tokenizer: Arc::new(ByteTokenizer { vocab }),
             template: Arc::new(chatml),
+            engine: None,
         })
     }
+}
+
+/// The shared decode engine of a Qwen4 model: `CAUTREO_ENGINE` requests at once (default 4, `0`
+/// off: one forward call per token and request), `CAUTREO_SPEC` MTP drafts per pass (default 2;
+/// needs the MTP block, `CAUTREO_MTP=1`).
+fn q4_engine(m: &Arc<cautreo_models::Qwen4Model<AnySource>>) -> Result<Option<Arc<cautreo_models::engine::SpecEngine>>, String> {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let run = env("CAUTREO_ENGINE", 4);
+    if run == 0 {
+        return Ok(None);
+    }
+    let cfg = cautreo_models::spec::SpecConfig { max_draft: env("CAUTREO_SPEC", 2), fixed: false };
+    Ok(Some(Arc::new(cautreo_models::engine::SpecEngine::new(m.clone(), cfg, run, run)?)))
 }
 
 impl ModelProvider for FsProvider {

@@ -478,6 +478,24 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
             }
             (0..ns).map(|s| (0..p).map(|i| ids[(s * 3 + i) % ids.len()]).collect()).collect()
         }
+        Ok("4") => {
+            // one real prompt per line of CAUTREO_MULTI_PROMPT=<file> (ids); session s takes line
+            // `s % lines`, cut to its last `p` ids (every line needs at least `p`).
+            let path = std::env::var("CAUTREO_MULTI_PROMPT").map_err(|_| "CAUTREO_MULTI_REP=4 needs CAUTREO_MULTI_PROMPT=<file>")?;
+            let txt = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let lines: Vec<Vec<u32>> = txt
+                .lines()
+                .map(|l| l.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect::<Vec<u32>>())
+                .filter(|v| !v.is_empty())
+                .collect();
+            if let Some(v) = lines.iter().find(|v| v.len() < p) {
+                return Err(format!("{path}: a line has {} ids, need prompt-len {p}", v.len()));
+            }
+            if lines.is_empty() {
+                return Err(format!("{path}: no prompt"));
+            }
+            (0..ns).map(|s| { let l = &lines[s % lines.len()]; l[l.len() - p..].to_vec() }).collect()
+        }
         Ok("1") => {
             // repeated-token prompts (like the `run` n-gram prompt) so n-gram speculation has
             // something to draft from; session s gets its own rotation of the cycle.
@@ -507,6 +525,13 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
     if let Some(_ng) = ng {
         if !solo {
             return cmd_multi_q4_ngram(&model, &prompts, ns, p, n, o, base_hwm, base_anon, t_all);
+        }
+    }
+    // `CAUTREO_SPEC=<max drafts>` (with `CAUTREO_MTP=1`, which loads the draft block): the
+    // adaptive decoder of `cautreo_models::spec`; `CAUTREO_SPEC_FIXED=1` always drafts the maximum
+    if let Some(k) = std::env::var("CAUTREO_SPEC").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if !solo {
+            return cmd_multi_q4_spec(&model, &prompts, n, k, o, t_all);
         }
     }
     // `CAUTREO_MTP=1` (and the block loaded): MTP (nextn) speculative decoding
@@ -635,6 +660,72 @@ fn cmd_multi_q4(o: &Opts, src: source::AnySource) -> Result<(), String> {
         o.threads,
         (ns * n) as f64 / wall,
         (ns * n) as f64 / decode_s.max(1e-9),
+        proc_kb("VmHWM:"),
+        proc_kb("RssAnon:"),
+        hashes.join(",")
+    );
+    Ok(())
+}
+
+/// Greedy decoding of every prompt with `cautreo_models::spec::SpecDecoder`.
+fn cmd_multi_q4_spec(
+    model: &cautreo_models::Qwen4Model<source::AnySource>,
+    prompts: &[Vec<u32>],
+    n: usize,
+    k: usize,
+    o: &Opts,
+    t_all: std::time::Instant,
+) -> Result<(), String> {
+    use cautreo_models::spec::{SpecConfig, SpecDecoder, SpecSession};
+    use std::time::Instant;
+    let ns = prompts.len();
+    let cfg = SpecConfig { max_draft: k, fixed: std::env::var("CAUTREO_SPEC_FIXED").as_deref() == Ok("1") };
+    let mut dec = SpecDecoder::new(model, cfg);
+    let mut argmax = |_: usize, v: &[f32]| v.iter().enumerate().fold((0usize, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0 as u32;
+    let ps: Vec<&[u32]> = prompts.iter().map(|p| p.as_slice()).collect();
+    let tp = Instant::now();
+    let mut ss = dec.start(&ps, &mut argmax)?;
+    let prefill_s = tp.elapsed().as_secs_f64();
+    if cautreo_models::prof::on() {
+        cautreo_models::prof::reset();
+    }
+    let td = Instant::now();
+    let mut outs: Vec<Vec<u32>> = ss.iter().map(|s| vec![s.last_token()]).collect();
+    while outs.iter().any(|v| v.len() < n) {
+        let act: Vec<usize> = (0..ns).filter(|&s| outs[s].len() < n).collect();
+        let room: Vec<usize> = act.iter().map(|&s| n - outs[s].len()).collect();
+        let mut r: Vec<&mut SpecSession> = ss.iter_mut().enumerate().filter(|(s, _)| act.contains(s)).map(|(_, s)| s).collect();
+        for (i, got) in dec.step(&mut r, &room, &mut argmax)?.into_iter().enumerate() {
+            outs[act[i]].extend(got);
+        }
+    }
+    let decode_s = td.elapsed().as_secs_f64();
+    if std::env::var_os("CAUTREO_DUMP_TOKENS").is_some() {
+        eprintln!("spec_tokens {outs:?}");
+    }
+    if cautreo_models::prof::on() {
+        eprintln!("prof {}", cautreo_models::prof::report());
+    }
+    let s = dec.stats;
+    let c = dec.cost();
+    eprintln!("spec_timing draft_s={:.3} verify_s={:.3} commit_s={:.3} row_ms={:.1} draft_ms={:.1}", s.draft_s, s.verify_s, s.commit_s, c.per_row() * 1e3, c.per_draft() * 1e3);
+    let hashes: Vec<String> = outs
+        .iter()
+        .map(|v| {
+            let h = v[..n].iter().flat_map(|t| t.to_le_bytes()).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            format!("\"{h:016x}\"")
+        })
+        .collect();
+    println!(
+        "{{\"sessions\":{ns},\"threads\":{},\"prompt_len\":{},\"n\":{n},\"spec\":{k},\"wall_s\":{:.3},\"prefill_s\":{prefill_s:.3},\"decode_s\":{decode_s:.3},\"decode_tok_s\":{:.2},\"passes\":{},\"rows\":{},\"drafted\":{},\"accepted\":{},\"hwm_kb\":{},\"anon_kb\":{},\"hashes\":[{}]}}",
+        o.threads,
+        prompts[0].len(),
+        t_all.elapsed().as_secs_f64(),
+        (ns * n) as f64 / decode_s.max(1e-9),
+        s.passes,
+        s.rows,
+        s.drafted,
+        s.accepted,
         proc_kb("VmHWM:"),
         proc_kb("RssAnon:"),
         hashes.join(",")

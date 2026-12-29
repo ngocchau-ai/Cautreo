@@ -53,6 +53,20 @@ pub enum DType {
     /// semantics as llama.cpp 80d05b1): 128 weights, f16 d + 16 sign bytes (18 bytes), bit 1 = +d.
     /// Element j uses bit `j & 7` of byte `qs[j >> 3]` (LSB-first); 1 -> +d, 0 -> -d.
     Q1_0,
+    /// In-memory expert layouts of `cautreo-kernels::expk` (never in a file): the same weight
+    /// values as IQ1_S / IQ2_XXS / IQ2_XS / IQ1_M, as bit-packed codes in 8-row tiles. A view must
+    /// cover whole tiles; sizes below are per row and 256 columns.
+    EX2,
+    EX3A,
+    EX3B,
+    EX3C,
+    /// Compact EX layouts: fewer bytes, more work per weight (see `expk`).
+    ET3,
+    EG8,
+    EG9,
+    /// Q4_K / Q5_K in 8-row tiles (see `cautreo-kernels::expk`).
+    ED4,
+    ED5,
 }
 
 impl DType {
@@ -71,7 +85,16 @@ impl DType {
             | DType::IQ2XXS
             | DType::IQ2XS
             | DType::IQ3S
-            | DType::IQ4XS => 256,
+            | DType::IQ4XS
+            | DType::EX2
+            | DType::EX3A
+            | DType::EX3B
+            | DType::EX3C
+            | DType::ET3
+            | DType::EG8
+            | DType::EG9
+            | DType::ED4
+            | DType::ED5 => 256,
         }
     }
 
@@ -96,6 +119,14 @@ impl DType {
             DType::IQ4NL => 18,
             DType::IQ4XS => 136,
             DType::Q1_0 => 18,
+            DType::EX2 => 70,
+            DType::EX3A => 102,
+            DType::EX3B | DType::EX3C => 106,
+            DType::ET3 => 58,
+            DType::EG8 => 70,
+            DType::EG9 => 74,
+            DType::ED4 => 148,
+            DType::ED5 => 180,
         }
     }
 
