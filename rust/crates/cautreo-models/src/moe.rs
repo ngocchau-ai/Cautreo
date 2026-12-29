@@ -699,9 +699,10 @@ pub fn moe_ffn_batch(
                     let r = (|| -> Result<(), String> {
                         let vg = view(&layer.gate, gb, e, f, d)?;
                         let vu = view(&layer.up, ub, e, f, d)?;
-                        let rb = vg.row_bytes();
+                        // gate and up can have different dtypes, so different row sizes
+                        let (rb, rbu) = (vg.row_bytes(), vu.row_bytes());
                         let sub_g = WeightView { dtype: vg.dtype, rows: hi - lo, cols: d, bytes: &vg.bytes[lo * rb..hi * rb] };
-                        let sub_u = WeightView { dtype: vu.dtype, rows: hi - lo, cols: d, bytes: &vu.bytes[lo * rb..hi * rb] };
+                        let sub_u = WeightView { dtype: vu.dtype, rows: hi - lo, cols: d, bytes: &vu.bytes[lo * rbu..hi * rbu] };
                         let t0 = if mp { Some(std::time::Instant::now()) } else { None };
                         // SAFETY: rows [lo, hi) of this expert's gate/up are written by this item
                         // only (items partition the row range); tokens [tok0, tok0+m) of `xq`
@@ -1358,5 +1359,68 @@ mod tests {
         assert!(m
             .set_expert_store(ExpertStore::new(1, Box::new(Lru::new())))
             .is_err());
+    }
+
+    /// Experts whose gate and up matrices have different k-quant types (as in the UD-IQ1_S
+    /// files) give the same output for a small batch as token by token. The banded path used the
+    /// gate's row size to slice `up`, which read the wrong rows.
+    #[test]
+    fn mixed_gate_up_dtypes_batch_matches_single() {
+        struct Src(Vec<TensorInfo>, Vec<u8>);
+        impl ModelSource for Src {
+            fn tensors(&self) -> &[TensorInfo] {
+                &self.0
+            }
+            fn meta(&self, _: &str) -> Option<&cautreo_formats::MetaValue> {
+                None
+            }
+            fn tensor_bytes(&self, i: &TensorInfo) -> std::io::Result<&[u8]> {
+                Ok(&self.1[i.offset as usize..(i.offset + i.len) as usize])
+            }
+            fn weights_sha256(&self) -> &str {
+                "mixed-experts"
+            }
+        }
+        let (d, f, ne) = (256usize, 256usize, 4usize);
+        let be = cautreo_kernels::detect();
+        for (gate, up, down) in [
+            (DType::IQ1S, DType::IQ2XXS, DType::IQ2XXS),
+            (DType::IQ2XXS, DType::IQ1S, DType::IQ2XS),
+            (DType::IQ1S, DType::IQ1S, DType::IQ1S),
+        ] {
+            let mut rng = SplitMix(77);
+            let mut src = Src(Vec::new(), Vec::new());
+            let mut push = |name: &str, dt: DType, shape: Vec<usize>, bytes: Vec<u8>| {
+                src.0.push(TensorInfo { name: format!("blk.0.{name}"), dtype: dt, shape, offset: src.1.len() as u64, len: bytes.len() as u64 });
+                src.1.extend(bytes);
+            };
+            let router: Vec<u8> = (0..ne * d).flat_map(|_| (rng.noise() * 0.1).to_le_bytes()).collect();
+            push("ffn_gate_inp.weight", DType::F32, vec![ne, d], router);
+            for (name, dt) in [("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up), ("ffn_down_exps.weight", down)] {
+                // every super-block: a small f16 scale, then random codes
+                let bytes: Vec<u8> = (0..ne * f)
+                    .flat_map(|_| {
+                        let mut b: Vec<u8> = (0..dt.block_bytes()).map(|_| (rng.next_f32() * 256.0) as u8).collect();
+                        b[..2].copy_from_slice(&cautreo_tensor::f32_to_f16(0.002).to_le_bytes());
+                        b
+                    })
+                    .collect();
+                push(name, dt, vec![ne * f, d], bytes);
+            }
+            let cfg = MoeConfig { n_experts: ne, top_k: 2, expert_ffn_dim: f, n_shared_experts: 0, norm_topk_prob: true };
+            let layer = MoeLayer::load(&src, 0, &cfg, d).unwrap();
+            let store = ExpertStore::unbounded();
+            for n in [2usize, 3, 5] {
+                let h: Vec<f32> = (0..n * d).map(|_| rng.noise()).collect();
+                let mut got = vec![0f32; n * d];
+                moe_ffn_batch(be.as_ref(), &src, &store, &cfg, &layer, 0, n, &h, &mut got).unwrap();
+                for t in 0..n {
+                    let mut want = vec![0f32; d];
+                    moe_ffn(be.as_ref(), &src, &store, &cfg, &layer, 0, &h[t * d..(t + 1) * d], &mut want).unwrap();
+                    assert!(want.iter().any(|v| *v != 0.0));
+                    assert!(got[t * d..(t + 1) * d] == want[..], "{gate:?}/{up:?}/{down:?} n={n} token {t}: batch and single differ");
+                }
+            }
+        }
     }
 }
