@@ -7,7 +7,8 @@
 //! Ported from the llama.cpp `qwen4exp` graph (MIT). Token-by-token; the QSA sparse attention
 //! selector is not run: with <= 2048 cached tokens it selects every cell, so plain causal
 //! attention is exact there. Longer contexts are refused.
-use crate::attention::{attend_par, kv_push, AttnShape};
+use crate::attention::{attend_par, AttnShape};
+use crate::kv_store::{kv_dir, kv_keep_tail_tokens, kv_max_ctx_override, KvBuf};
 use crate::config::RopeStyle;
 use crate::decoder::{find, load_mat};
 use crate::layers::{linear_prefill, linear_step_th, LinearParams, LinearShape, LinearState};
@@ -175,8 +176,8 @@ struct Ple {
 
 #[derive(Clone, Default)]
 struct Q4Cache {
-    k: Vec<Vec<u16>>,
-    v: Vec<Vec<u16>>,
+    k: Vec<KvBuf>,
+    v: Vec<KvBuf>,
     lin: Vec<Option<LinearState>>,
     /// every token of the sequence (PLE n-gram predecessors)
     toks: Vec<u32>,
@@ -395,6 +396,13 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut cfg = cfg;
         if layers.iter().any(|l| l.idx.is_some()) || qsa_dense() {
             cfg.max_ctx = std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+        } else if let Some(mctx) = kv_max_ctx_override().or_else(|| {
+            std::env::var("CAUTREO_Q4_MAX_CTX").ok().and_then(|v| v.parse().ok())
+        }) {
+            cfg.max_ctx = mctx;
+        } else if kv_dir().is_some() {
+            // Allow 16K context when SSD KV cache is enabled.
+            cfg.max_ctx = cfg.max_ctx.max(16384);
         }
         let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new() };
         if std::env::var("CAUTREO_Q4_HC8").map_or(true, |v| v != "0") {
@@ -902,8 +910,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     }
                     rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
                     rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut kk, pos, false);
-                    kv_push(&mut cache.k[li], &kk);
-                    kv_push(&mut cache.v[li], &vv);
+                    cache.k[li].push_f32(&kk);
+                    cache.v[li].push_f32(&vv);
                     let mut cells = None;
                     if let Some(ix) = &l.idx {
                         let mut kr = vec![0f32; QSA_HD];
@@ -918,6 +926,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                     match &cells {
                         Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, &mut ctx),
                         None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, &mut ctx, self.be.threads()),
+                    }
+                    if cache.k[li].is_disk() && pos % 64 == 63 {
+                        let keep = kv_keep_tail_tokens() * kk.len();
+                        cache.k[li].evict_cold(keep);
+                        cache.v[li].evict_cold(keep);
                     }
                     ctx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     self.mv(wo, &ctx, &mut o)?;
@@ -1136,8 +1149,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         }
                         rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, &mut q, pos, true);
                         rope_heads_ext(self.be.as_ref(), RopeStyle::NeoX, self.shape.rope_theta, &self.rope, hd, kt, pos, false);
-                        kv_push(&mut cache.k[li], kt);
-                        kv_push(&mut cache.v[li], &vv[t * nkv * hd..(t + 1) * nkv * hd]);
+                        cache.k[li].push_f32(kt);
+                        cache.v[li].push_f32(&vv[t * nkv * hd..(t + 1) * nkv * hd]);
                         let cx = &mut ctx[t * nh * hd..(t + 1) * nh * hd];
                         let mut cells = None;
                         if let Some(ix) = &l.idx {
@@ -1150,6 +1163,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                         match &cells {
                             Some(cs) => self.attend_cells(&q, &cache.k[li], &cache.v[li], cs, cx),
                             None => attend_par(self.be.as_ref(), &self.shape, &q, &cache.k[li], &cache.v[li], pos + 1, cx, self.be.threads()),
+                        }
+                        if cache.k[li].is_disk() && (t + 1 == n || pos % 64 == 63) {
+                            let keep = kv_keep_tail_tokens() * nkv * hd;
+                            cache.k[li].evict_cold(keep);
+                            cache.v[li].evict_cold(keep);
                         }
                         cx.iter_mut().zip(&gt).for_each(|(a, g)| *a *= sigm(*g));
                     }
@@ -1241,8 +1259,8 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
         st.key = &*st as *const Q4State as usize;
         let n = self.cfg.n_layers;
         let cache = Q4Cache {
-            k: vec![Vec::new(); n],
-            v: vec![Vec::new(); n],
+            k: (0..n).map(|_| KvBuf::new()).collect(),
+            v: (0..n).map(|_| KvBuf::new()).collect(),
             lin: self.recur[..n].iter().map(|r| if *r { Some(LinearState::new(&self.lin)) } else { None }).collect(),
             toks: Vec::new(),
             ple_hist: Vec::new(),
@@ -1269,7 +1287,7 @@ impl<S: ModelSource + Send + Sync> Model for Qwen4Model<S> {
         let Ok(m) = self.reg.lock() else { return 0 };
         let Some(c) = m.get(&key) else { return 0 };
         let f32s = |v: &Vec<Vec<f32>>| v.iter().map(|x| x.len() * 4).sum::<usize>();
-        c.k.iter().chain(c.v.iter()).map(|x| x.len() * 2).sum::<usize>()
+        c.k.iter().chain(c.v.iter()).map(|x| x.ram_bytes()).sum::<usize>()
             + c.lin.iter().flatten().map(|l| l.bytes()).sum::<usize>()
             + f32s(&c.ik)
             + f32s(&c.pk)

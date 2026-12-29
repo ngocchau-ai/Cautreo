@@ -10,7 +10,8 @@ const USAGE: &str = "usage: cautreo-desktop [--model <file.gguf|hf_dir>] [--mode
   --port        listen port (default: random free port)\n\
   --token-file  file containing API auth token (Bearer header, ?token=, or cookie)\n\
   --no-open     do not open the browser (CI, headless)\n\
-  --ram-limit   RAM budget for model weights, e.g. 6G (`none` = no limit); also settable in the app";
+  --ram-limit   RAM budget for model weights, e.g. 6G (`none` = no limit); also settable in the app\n\
+  --kv-dir      directory for sparse SSD-backed KV cache files (enables 8K-16K context)";
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut o = Options {
@@ -39,6 +40,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         .ok_or(format!("--ram-limit: `{v}` is not a size (e.g. 6G, 512M, none)"))?,
                 );
             }
+            "--kv-dir" => o.kv_dir = Some(PathBuf::from(val("--kv-dir")?)),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -82,9 +84,11 @@ mod tests {
 
     #[test]
     fn parses_flags() {
-        let o = parse(&a(&["--synth", "--no-open", "--port", "8123"])).unwrap();
+        let o = parse(&a(&["--synth", "--no-open", "--port", "8123", "--kv-dir", "/tmp/kv"])).unwrap();
         assert!(o.synth && !o.open_browser && o.port == 8123);
+        assert_eq!(o.kv_dir, Some(PathBuf::from("/tmp/kv")));
         assert!(parse(&a(&["--port"])).is_err());
+        assert!(parse(&a(&["--kv-dir"])).is_err());
         assert!(parse(&a(&["--bogus"])).is_err());
     }
 }

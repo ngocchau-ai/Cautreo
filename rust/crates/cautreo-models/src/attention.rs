@@ -283,7 +283,101 @@ pub(crate) mod fk {
         i
     }
 
-    /// `dot(a, f16 b)`: same lanes and order as [`dot`] on the widened values.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn f16_lut() -> &'static [f32; 65536] {
+        static LUT: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut t = vec![0f32; 65536].into_boxed_slice();
+            for (i, slot) in t.iter_mut().enumerate() {
+                *slot = f16_to_f32(i as u16);
+            }
+            t.try_into().expect("65536 f16 entries")
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_h_neon(a: &[f32], b: &[u16]) -> f32 {
+        use std::arch::aarch64::*;
+        let lut = f16_lut();
+        let (pa, pb, n) = (a.as_ptr(), b.as_ptr(), a.len());
+        // Exact 16-lane x 4-accumulator summation order matching `dot_lanes` / `dot512_h` bit-for-bit.
+        let z = vdupq_n_f32(0.0);
+        let mut acc = [[z; 4]; 4];
+        let mut i = 0usize;
+        // SAFETY: lengths are equal; every index stays below n.
+        unsafe {
+            let load4 = |off: usize| -> float32x4_t {
+                let b0 = [
+                    *lut.get_unchecked(*pb.add(off) as usize),
+                    *lut.get_unchecked(*pb.add(off + 1) as usize),
+                    *lut.get_unchecked(*pb.add(off + 2) as usize),
+                    *lut.get_unchecked(*pb.add(off + 3) as usize),
+                ];
+                vld1q_f32(b0.as_ptr())
+            };
+            while i + 64 <= n {
+                for u in 0..4usize {
+                    let base = i + u * 16;
+                    for c in 0..4usize {
+                        let off = base + c * 4;
+                        acc[u][c] = vfmaq_f32(acc[u][c], vld1q_f32(pa.add(off)), load4(off));
+                    }
+                }
+                i += 64;
+            }
+            while i + 16 <= n {
+                for c in 0..4usize {
+                    let off = i + c * 4;
+                    acc[0][c] = vfmaq_f32(acc[0][c], vld1q_f32(pa.add(off)), load4(off));
+                }
+                i += 16;
+            }
+            let mut s = [0f32; 16];
+            for c in 0..4usize {
+                let v = vaddq_f32(vaddq_f32(acc[0][c], acc[1][c]), vaddq_f32(acc[2][c], acc[3][c]));
+                vst1q_f32(s.as_mut_ptr().add(c * 4), v);
+            }
+            let mut r: f32 = s.iter().sum();
+            while i < n {
+                r += *pa.add(i) * *lut.get_unchecked(*pb.add(i) as usize);
+                i += 1;
+            }
+            r
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn axpy_h_neon(y: &mut [f32], w: f32, x: &[u16]) {
+        use std::arch::aarch64::*;
+        let lut = f16_lut();
+        let (py, px, n) = (y.as_mut_ptr(), x.as_ptr(), y.len());
+        let wv = vdupq_n_f32(w);
+        let mut i = 0usize;
+        // SAFETY: lengths are equal; every index stays below n.
+        unsafe {
+            while i + 4 <= n {
+                let xv = [
+                    *lut.get_unchecked(*px.add(i) as usize),
+                    *lut.get_unchecked(*px.add(i + 1) as usize),
+                    *lut.get_unchecked(*px.add(i + 2) as usize),
+                    *lut.get_unchecked(*px.add(i + 3) as usize),
+                ];
+                let yv = vld1q_f32(py.add(i));
+                // Match `mul_add` (`f16_paths_agree` checks exact fused rounding).
+                vst1q_f32(py.add(i), vfmaq_f32(yv, wv, vld1q_f32(xv.as_ptr())));
+                i += 4;
+            }
+            while i < n {
+                *py.add(i) = w.mul_add(*lut.get_unchecked(*px.add(i) as usize), *py.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    /// `dot(a, f16 b)`: zero-allocation SIMD on x86_64/aarch64; portable stack fallback otherwise.
     #[inline]
     pub fn dot_h(a: &[f32], b: &[u16]) -> f32 {
         debug_assert_eq!(a.len(), b.len());
@@ -292,8 +386,27 @@ pub(crate) mod fk {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { dot512_h(a, b) };
         }
-        let w: Vec<f32> = b.iter().map(|h| f16_to_f32(*h)).collect();
-        dot_lanes(a, &w)
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64.
+            return unsafe { dot_h_neon(a, b) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut acc = [0f32; 16];
+            let mut i = 0;
+            while i + 16 <= a.len() {
+                for l in 0..16 {
+                    acc[l] = a[i + l].mul_add(f16_to_f32(b[i + l]), acc[l]);
+                }
+                i += 16;
+            }
+            let mut r: f32 = acc.iter().sum();
+            for j in i..a.len() {
+                r = a[j].mul_add(f16_to_f32(b[j]), r);
+            }
+            r
+        }
     }
 
     /// `y += w * f16 x`.
@@ -305,6 +418,12 @@ pub(crate) mod fk {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { axpy512_h(y, w, x) };
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64.
+            return unsafe { axpy_h_neon(y, w, x) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         y.iter_mut().zip(x).for_each(|(y, x)| *y = w.mul_add(f16_to_f32(*x), *y));
     }
 
@@ -371,7 +490,7 @@ pub(crate) mod fk {
             // SAFETY: feature checked above; lengths equal and a multiple of 16.
             return unsafe { axpy512(y, w, x) };
         }
-        y.iter_mut().zip(x).for_each(|(y, x)| *y += w * x);
+        y.iter_mut().zip(x).for_each(|(y, x)| *y = w.mul_add(*x, *y));
     }
 
     /// Portable version with the same 16-lane, 4-accumulator summation order as `dot512`.

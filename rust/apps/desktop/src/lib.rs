@@ -41,6 +41,8 @@ pub struct Options {
     pub token_file: Option<PathBuf>,
     /// RAM budget for model weights in bytes (`u64::MAX` = none); the UI can change it per load.
     pub ram_limit: Option<u64>,
+    /// Optional directory for sparse SSD-backed KV cache (`mmap` + cold eviction).
+    pub kv_dir: Option<PathBuf>,
 }
 
 pub struct Desktop {
@@ -62,6 +64,16 @@ impl Desktop {
 pub fn start(opts: &Options) -> Result<Desktop, String> {
     if let Some(b) = opts.ram_limit {
         cautreo_models::residency::set_ram_limit(b);
+    }
+    if let Some(ref d) = opts.kv_dir {
+        std::fs::create_dir_all(d)
+            .map_err(|e| format!("cannot create --kv-dir `{}`: {e}", d.display()))?;
+        cautreo_models::kv_store::set_kv_dir(Some(d.clone()));
+        eprintln!(
+            "cautreo-desktop: SSD KV cache enabled at {} (keep_tail={} tokens)",
+            d.display(),
+            cautreo_models::kv_store::kv_keep_tail_tokens()
+        );
     }
     let provider = Arc::new(FsProvider::new(opts));
     let first = match &opts.model {

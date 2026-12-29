@@ -6,7 +6,8 @@
 //! state handed out by `new_state` is a small handle whose heap address is the key (and whose
 //! `Drop` frees the entry). `forward` recovers the key from the `&mut dyn State` data pointer.
 //! No `unsafe`, no contract change. A foreign or forged state is rejected with an error.
-use crate::attention::{attend, attend_par, kv_push, rope_heads, AttnShape};
+use crate::attention::{attend, attend_par, rope_heads, AttnShape};
+use crate::kv_store::{kv_keep_tail_tokens, KvBuf};
 use crate::config::{
     arch_name, config_from_source, rope_style_from_source, scalars_from_source, Scalars,
 };
@@ -92,9 +93,9 @@ enum Ffn {
 
 #[derive(Default, Clone)]
 struct KvCache {
-    /// IEEE f16 bits (see `attention::attend`).
-    k: Vec<Vec<u16>>,
-    v: Vec<Vec<u16>>,
+    /// IEEE f16 bits in RAM or unlinked sparse SSD mmap file (see `kv_store::KvBuf`).
+    k: Vec<KvBuf>,
+    v: Vec<KvBuf>,
     /// Recurrent state of linear-attention layers (`None` for KV layers).
     lin: Vec<Option<LinearState>>,
     len: usize,
@@ -103,7 +104,7 @@ struct KvCache {
 type Registry = Mutex<HashMap<usize, KvCache>>;
 
 fn cache_bytes(c: &KvCache) -> usize {
-    let kv: usize = c.k.iter().chain(&c.v).map(|v| v.len() * 2).sum();
+    let kv: usize = c.k.iter().chain(&c.v).map(|v| v.ram_bytes()).sum();
     kv + c.lin.iter().flatten().map(|l| l.bytes()).sum::<usize>()
 }
 
@@ -745,8 +746,12 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                                 false,
                             );
                         }
-                        kv_push(&mut cache.k[li], &k);
-                        kv_push(&mut cache.v[li], &v);
+                        cache.k[li].push_f32(&k);
+                        cache.v[li].push_f32(&v);
+                        if cache.k[li].is_disk() && pos >= 64 && pos.is_multiple_of(64) {
+                            cache.k[li].advise_seq();
+                            cache.v[li].advise_seq();
+                        }
                         match l.kind {
                             AttnKind::Sliding(w) => attend_window(
                                 self.be.as_ref(),
@@ -768,6 +773,11 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                                 &mut ctx[..q_dim],
                                 self.be.threads(),
                             ),
+                        }
+                        if cache.k[li].is_disk() && pos % 64 == 63 {
+                            let keep = kv_keep_tail_tokens() * k.len();
+                            cache.k[li].evict_cold(keep);
+                            cache.v[li].evict_cold(keep);
                         }
                         if fa.out_gate {
                             // attention output * sigmoid(gate) before o_proj
@@ -1057,8 +1067,12 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
             }
             for (s, cache) in caches.iter_mut().enumerate() {
                 let (a, b) = (starts[s], starts[s + 1]);
-                kv_push(&mut cache.k[li], &ks[a * kv_dim..b * kv_dim]);
-                kv_push(&mut cache.v[li], &vs[a * kv_dim..b * kv_dim]);
+                cache.k[li].push_f32(&ks[a * kv_dim..b * kv_dim]);
+                cache.v[li].push_f32(&vs[a * kv_dim..b * kv_dim]);
+                if cache.k[li].is_disk() {
+                    cache.k[li].advise_seq();
+                    cache.v[li].advise_seq();
+                }
             }
             // Attention of every prompt token, spread over the backend's threads. Each token
             // reads the finished cache prefix [0, pos] and writes only its own `ctxs` row, so
@@ -1095,6 +1109,13 @@ impl<S: ModelSource + Send + Sync> DecoderModel<S> {
                 }
             });
             prof[1] += _pa.elapsed().as_secs_f64();
+            for cache in caches.iter_mut() {
+                if cache.k[li].is_disk() {
+                    let keep = kv_keep_tail_tokens() * kv_dim;
+                    cache.k[li].evict_cold(keep);
+                    cache.v[li].evict_cold(keep);
+                }
+            }
             if fa.out_gate {
                 let gr = &gates;
                 par_rows(th, &mut ctxs[..n * q_dim], q_dim, &|t, cx| {
@@ -1326,8 +1347,8 @@ impl<S: ModelSource + Send + Sync> Model for DecoderModel<S> {
         });
         st.key = &*st as *const DecoderState as usize;
         let cache = KvCache {
-            k: vec![Vec::new(); self.cfg.n_layers],
-            v: vec![Vec::new(); self.cfg.n_layers],
+            k: (0..self.cfg.n_layers).map(|_| KvBuf::new()).collect(),
+            v: (0..self.cfg.n_layers).map(|_| KvBuf::new()).collect(),
             lin: self
                 .plan
                 .kinds

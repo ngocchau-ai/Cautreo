@@ -68,6 +68,7 @@ pub mod decoder;
 pub mod ffn_probe;
 #[cfg(test)]
 mod hf_families;
+pub mod kv_store;
 pub mod layers;
 pub mod moe;
 pub mod prompt_cache;
