@@ -194,31 +194,55 @@ unsafe fn matvec_q8_sdot(w: &WeightView<'_>, xq: &[i8], xd: &[f32], y: &mut [f32
             let r1 = w.row(r + 1);
             let r2 = w.row(r + 2);
             let r3 = w.row(r + 3);
-            let mut acc0 = 0.0f64;
-            let mut acc1 = 0.0f64;
-            let mut acc2 = 0.0f64;
-            let mut acc3 = 0.0f64;
+            let mut acc01 = vdupq_n_f64(0.0);
+            let mut acc23 = vdupq_n_f64(0.0);
             for b in 0..nb {
                 let bo = b * 34;
                 let dx = *xd.get_unchecked(b);
                 let x0 = vld1q_s8(xq.as_ptr().add(b * 32));
                 let x1 = vld1q_s8(xq.as_ptr().add(b * 32 + 16));
-                let rows = [r0.as_ptr().add(bo), r1.as_ptr().add(bo), r2.as_ptr().add(bo), r3.as_ptr().add(bo)];
-                let accs = [&mut acc0, &mut acc1, &mut acc2, &mut acc3];
-                for (rp, acc) in rows.into_iter().zip(accs) {
-                    let dw = lut[u16::from_le_bytes([*rp, *rp.add(1)]) as usize];
-                    let w0 = vld1q_s8(rp.add(2) as *const i8);
-                    let w1 = vld1q_s8(rp.add(18) as *const i8);
-                    let mut s = vdupq_n_s32(0);
-                    s = vdotq_s32(s, w0, x0);
-                    s = vdotq_s32(s, w1, x1);
-                    *acc += (dw * dx) as f64 * vaddvq_s32(s) as f64;
-                }
+                let p0 = r0.as_ptr().add(bo);
+                let p1 = r1.as_ptr().add(bo);
+                let p2 = r2.as_ptr().add(bo);
+                let p3 = r3.as_ptr().add(bo);
+                let dw0 = lut[u16::from_le_bytes([*p0, *p0.add(1)]) as usize];
+                let dw1 = lut[u16::from_le_bytes([*p1, *p1.add(1)]) as usize];
+                let dw2 = lut[u16::from_le_bytes([*p2, *p2.add(1)]) as usize];
+                let dw3 = lut[u16::from_le_bytes([*p3, *p3.add(1)]) as usize];
+                let s0 = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), vld1q_s8(p0.add(2) as *const i8), x0),
+                    vld1q_s8(p0.add(18) as *const i8),
+                    x1,
+                );
+                let s1 = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), vld1q_s8(p1.add(2) as *const i8), x0),
+                    vld1q_s8(p1.add(18) as *const i8),
+                    x1,
+                );
+                let s2 = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), vld1q_s8(p2.add(2) as *const i8), x0),
+                    vld1q_s8(p2.add(18) as *const i8),
+                    x1,
+                );
+                let s3 = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), vld1q_s8(p3.add(2) as *const i8), x0),
+                    vld1q_s8(p3.add(18) as *const i8),
+                    x1,
+                );
+                let p01 = vpaddq_s32(s0, s1);
+                let p23 = vpaddq_s32(s2, s3);
+                let sums = vpaddq_s32(p01, p23);
+                let v01 = vcvtq_f64_s64(vmovl_s32(vget_low_s32(sums)));
+                let v23 = vcvtq_f64_s64(vmovl_high_s32(sums));
+                let s01 = vmulq_f64(vcombine_f64(vdup_n_f64(dw0 as f64), vdup_n_f64(dw1 as f64)), vdupq_n_f64(dx as f64));
+                let s23 = vmulq_f64(vcombine_f64(vdup_n_f64(dw2 as f64), vdup_n_f64(dw3 as f64)), vdupq_n_f64(dx as f64));
+                acc01 = vfmaq_f64(acc01, v01, s01);
+                acc23 = vfmaq_f64(acc23, v23, s23);
             }
-            y[r] = acc0 as f32;
-            y[r + 1] = acc1 as f32;
-            y[r + 2] = acc2 as f32;
-            y[r + 3] = acc3 as f32;
+            y[r] = vgetq_lane_f64::<0>(acc01) as f32;
+            y[r + 1] = vgetq_lane_f64::<1>(acc01) as f32;
+            y[r + 2] = vgetq_lane_f64::<0>(acc23) as f32;
+            y[r + 3] = vgetq_lane_f64::<1>(acc23) as f32;
             r += 4;
         }
         while r < w.rows {

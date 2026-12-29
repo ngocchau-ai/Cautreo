@@ -502,11 +502,38 @@ pub unsafe fn matmul_q(w: &WeightView<'_>, xq: &XQ8K, n: usize, ys: *mut f32, ld
 #[cfg(target_arch = "aarch64")]
 mod arm64 {
     use super::{h, XTok, Q4K_BYTES, Q5K_BYTES, Q6K_BYTES, QK};
-    use cautreo_tensor::kquant::scale_min_k4;
     use std::arch::aarch64::*;
 
-    /// Single Q4_K / Q5_K block dot against `xq[0..256]` (bit-identical to `dot_q45k_ref`).
-    #[inline]
+    #[inline(always)]
+    unsafe fn unpack_scales_k4(q: *const u8) -> ([u8; 8], [u8; 8]) {
+        unsafe {
+            let (q0, q1, q2, q3) = (*q, *q.add(1), *q.add(2), *q.add(3));
+            let (q4, q5, q6, q7) = (*q.add(4), *q.add(5), *q.add(6), *q.add(7));
+            let (q8, q9, q10, q11) = (*q.add(8), *q.add(9), *q.add(10), *q.add(11));
+            let sc = [
+                q0 & 63,
+                q1 & 63,
+                q2 & 63,
+                q3 & 63,
+                (q8 & 0x0f) | ((q0 >> 6) << 4),
+                (q9 & 0x0f) | ((q1 >> 6) << 4),
+                (q10 & 0x0f) | ((q2 >> 6) << 4),
+                (q11 & 0x0f) | ((q3 >> 6) << 4),
+            ];
+            let mn = [
+                q4 & 63,
+                q5 & 63,
+                q6 & 63,
+                q7 & 63,
+                (q8 >> 4) | ((q4 >> 6) << 4),
+                (q9 >> 4) | ((q5 >> 6) << 4),
+                (q10 >> 4) | ((q6 >> 6) << 4),
+                (q11 >> 4) | ((q7 >> 6) << 4),
+            ];
+            (sc, mn)
+        }
+    }
+
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn block_q45k<const FIVE: bool>(
         blk: *const u8,
@@ -519,19 +546,18 @@ mod arm64 {
             let b_slice = std::slice::from_raw_parts(blk, if FIVE { Q5K_BYTES } else { Q4K_BYTES });
             let d = h(b_slice);
             let dmin = h(&b_slice[2..]);
-            let sc_bytes = &b_slice[4..16];
+            let (sc, mn) = unpack_scales_k4(blk.add(4));
             let m4 = vdupq_n_u8(0x0f);
             let one = vdupq_n_u8(1);
-            let qh = if FIVE { blk.add(16) } else { std::ptr::null() };
+            let mut h0 = if FIVE { vld1q_u8(blk.add(16)) } else { vdupq_n_u8(0) };
+            let mut h1 = if FIVE { vld1q_u8(blk.add(32)) } else { vdupq_n_u8(0) };
             let qs = blk.add(if FIVE { 48 } else { 16 });
             let mut m = 0i32;
+            for i in 0..8usize {
+                m += mn[i] as i32 * *bs.add(i) as i32;
+            }
             let mut acc = 0i32;
             for g in 0..4usize {
-                let (sc0, mn0) = scale_min_k4(2 * g, sc_bytes);
-                let (sc1, mn1) = scale_min_k4(2 * g + 1, sc_bytes);
-                m += mn0 as i32 * *bs.add(2 * g) as i32;
-                m += mn1 as i32 * *bs.add(2 * g + 1) as i32;
-
                 let v0 = vld1q_u8(qs.add(32 * g));
                 let v1 = vld1q_u8(qs.add(32 * g + 16));
                 let mut lo0 = vandq_u8(v0, m4);
@@ -539,18 +565,16 @@ mod arm64 {
                 let mut hi0 = vshrq_n_u8::<4>(v0);
                 let mut hi1 = vshrq_n_u8::<4>(v1);
                 if FIVE {
-                    let h0 = vld1q_u8(qh);
-                    let h1 = vld1q_u8(qh.add(16));
-                    let sh0 = -(2 * g as i32);
-                    let sh1 = -(2 * g as i32 + 1);
-                    let hb0_lo = vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, vdupq_n_s8(sh0 as i8)), one));
-                    let hb1_lo = vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, vdupq_n_s8(sh0 as i8)), one));
-                    let hb0_hi = vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, vdupq_n_s8(sh1 as i8)), one));
-                    let hb1_hi = vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, vdupq_n_s8(sh1 as i8)), one));
-                    lo0 = vorrq_u8(lo0, hb0_lo);
-                    lo1 = vorrq_u8(lo1, hb1_lo);
-                    hi0 = vorrq_u8(hi0, hb0_hi);
-                    hi1 = vorrq_u8(hi1, hb1_hi);
+                    lo0 = vorrq_u8(lo0, vshlq_n_u8::<4>(vandq_u8(h0, one)));
+                    lo1 = vorrq_u8(lo1, vshlq_n_u8::<4>(vandq_u8(h1, one)));
+                    h0 = vshrq_n_u8::<1>(h0);
+                    h1 = vshrq_n_u8::<1>(h1);
+                    hi0 = vorrq_u8(hi0, vshlq_n_u8::<4>(vandq_u8(h0, one)));
+                    hi1 = vorrq_u8(hi1, vshlq_n_u8::<4>(vandq_u8(h1, one)));
+                    if g < 3 {
+                        h0 = vshrq_n_u8::<1>(h0);
+                        h1 = vshrq_n_u8::<1>(h1);
+                    }
                 }
                 let x0 = vld1q_s8(xq.add(64 * g));
                 let x1 = vld1q_s8(xq.add(64 * g + 16));
@@ -563,8 +587,10 @@ mod arm64 {
                 let mut s1 = vdupq_n_s32(0);
                 s1 = vdotq_s32(s1, vreinterpretq_s8_u8(hi0), x2);
                 s1 = vdotq_s32(s1, vreinterpretq_s8_u8(hi1), x3);
-                acc += sc0 as i32 * vaddvq_s32(s0);
-                acc += sc1 as i32 * vaddvq_s32(s1);
+                let p = vpaddq_s32(s0, s1);
+                let q = vpaddq_s32(p, p);
+                acc += sc[2 * g] as i32 * vgetq_lane_s32::<0>(q)
+                    + sc[2 * g + 1] as i32 * vgetq_lane_s32::<1>(q);
             }
             let fb = (acc as f32).mul_add(d, (-(m as f32)).mul_add(dmin, 0.0));
             fb.mul_add(xd, f)
@@ -594,6 +620,7 @@ mod arm64 {
     #[target_feature(enable = "neon,dotprod")]
     pub(super) unsafe fn dot4_q45k<const FIVE: bool>(rows: [*const u8; 4], nb: usize, x: XTok<'_>) -> [f32; 4] {
         let bb = if FIVE { Q5K_BYTES } else { Q4K_BYTES };
+        let qs_off = if FIVE { 48 } else { 16 };
         let mut f = [0f32; 4];
         unsafe {
             let m4 = vdupq_n_u8(0x0f);
@@ -602,31 +629,38 @@ mod arm64 {
                 let xq = x.q.as_ptr().add(b * QK);
                 let bs = x.bs32.as_ptr().add(b * 8);
                 let xd = *x.d.get_unchecked(b);
+                let bs_i32: [i32; 8] = std::array::from_fn(|i| *bs.add(i) as i32);
                 let mut m = [0i32; 4];
                 let mut acc = [0i32; 4];
                 let mut d = [0f32; 4];
                 let mut dmin = [0f32; 4];
+                let mut sc = [[0u8; 8]; 4];
+                let mut h0 = [vdupq_n_u8(0); 4];
+                let mut h1 = [vdupq_n_u8(0); 4];
                 for r in 0..4usize {
-                    let b_slice = std::slice::from_raw_parts(rows[r].add(b * bb), bb);
+                    let blk = rows[r].add(b * bb);
+                    let b_slice = std::slice::from_raw_parts(blk, bb);
                     d[r] = h(b_slice);
                     dmin[r] = h(&b_slice[2..]);
+                    let (sr, mr) = unpack_scales_k4(blk.add(4));
+                    sc[r] = sr;
+                    let mut mr_sum = 0i32;
+                    for i in 0..8usize {
+                        mr_sum += mr[i] as i32 * bs_i32[i];
+                    }
+                    m[r] = mr_sum;
+                    if FIVE {
+                        h0[r] = vld1q_u8(blk.add(16));
+                        h1[r] = vld1q_u8(blk.add(32));
+                    }
                 }
                 for g in 0..4usize {
                     let x0 = vld1q_s8(xq.add(64 * g));
                     let x1 = vld1q_s8(xq.add(64 * g + 16));
                     let x2 = vld1q_s8(xq.add(64 * g + 32));
                     let x3 = vld1q_s8(xq.add(64 * g + 48));
-                    let bs0 = *bs.add(2 * g) as i32;
-                    let bs1 = *bs.add(2 * g + 1) as i32;
-                    let sh0 = -(2 * g as i32);
-                    let sh1 = -(2 * g as i32 + 1);
                     for r in 0..4usize {
-                        let blk = rows[r].add(b * bb);
-                        let sc_bytes = std::slice::from_raw_parts(blk.add(4), 12);
-                        let (sc0, mn0) = scale_min_k4(2 * g, sc_bytes);
-                        let (sc1, mn1) = scale_min_k4(2 * g + 1, sc_bytes);
-                        m[r] += mn0 as i32 * bs0 + mn1 as i32 * bs1;
-                        let qs = blk.add(if FIVE { 48 } else { 16 } + 32 * g);
+                        let qs = rows[r].add(b * bb + qs_off + 32 * g);
                         let v0 = vld1q_u8(qs);
                         let v1 = vld1q_u8(qs.add(16));
                         let mut lo0 = vandq_u8(v0, m4);
@@ -634,13 +668,16 @@ mod arm64 {
                         let mut hi0 = vshrq_n_u8::<4>(v0);
                         let mut hi1 = vshrq_n_u8::<4>(v1);
                         if FIVE {
-                            let qh = blk.add(16);
-                            let h0 = vld1q_u8(qh);
-                            let h1 = vld1q_u8(qh.add(16));
-                            lo0 = vorrq_u8(lo0, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, vdupq_n_s8(sh0 as i8)), one)));
-                            lo1 = vorrq_u8(lo1, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, vdupq_n_s8(sh0 as i8)), one)));
-                            hi0 = vorrq_u8(hi0, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, vdupq_n_s8(sh1 as i8)), one)));
-                            hi1 = vorrq_u8(hi1, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, vdupq_n_s8(sh1 as i8)), one)));
+                            lo0 = vorrq_u8(lo0, vshlq_n_u8::<4>(vandq_u8(h0[r], one)));
+                            lo1 = vorrq_u8(lo1, vshlq_n_u8::<4>(vandq_u8(h1[r], one)));
+                            let h0_1 = vshrq_n_u8::<1>(h0[r]);
+                            let h1_1 = vshrq_n_u8::<1>(h1[r]);
+                            hi0 = vorrq_u8(hi0, vshlq_n_u8::<4>(vandq_u8(h0_1, one)));
+                            hi1 = vorrq_u8(hi1, vshlq_n_u8::<4>(vandq_u8(h1_1, one)));
+                            if g < 3 {
+                                h0[r] = vshrq_n_u8::<1>(h0_1);
+                                h1[r] = vshrq_n_u8::<1>(h1_1);
+                            }
                         }
                         let mut s0 = vdupq_n_s32(0);
                         s0 = vdotq_s32(s0, vreinterpretq_s8_u8(lo0), x0);
@@ -648,7 +685,10 @@ mod arm64 {
                         let mut s1 = vdupq_n_s32(0);
                         s1 = vdotq_s32(s1, vreinterpretq_s8_u8(hi0), x2);
                         s1 = vdotq_s32(s1, vreinterpretq_s8_u8(hi1), x3);
-                        acc[r] += sc0 as i32 * vaddvq_s32(s0) + sc1 as i32 * vaddvq_s32(s1);
+                        let p = vpaddq_s32(s0, s1);
+                        let q = vpaddq_s32(p, p);
+                        acc[r] += sc[r][2 * g] as i32 * vgetq_lane_s32::<0>(q)
+                            + sc[r][2 * g + 1] as i32 * vgetq_lane_s32::<1>(q);
                     }
                 }
                 for r in 0..4usize {
