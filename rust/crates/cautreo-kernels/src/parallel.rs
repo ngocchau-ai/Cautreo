@@ -18,6 +18,63 @@ use std::thread::JoinHandle;
 /// Spin iterations before a worker (or the caller) parks on a condvar.
 const SPIN: u32 = 20_000;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn big_cores() -> &'static [usize] {
+    static CORES: OnceLock<Vec<usize>> = OnceLock::new();
+    CORES.get_or_init(|| {
+        if std::env::var("CAUTREO_PIN_BIG").as_deref() == Ok("0") {
+            return Vec::new();
+        }
+        let mut list = Vec::new();
+        for cpu in 0..32usize {
+            let max_p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            if let Ok(s) = std::fs::read_to_string(&max_p) {
+                if let Ok(freq) = s.trim().parse::<u64>() {
+                    list.push((freq, cpu));
+                }
+            }
+        }
+        if list.len() < 2 {
+            return Vec::new();
+        }
+        let f_min = list.iter().map(|&(f, _)| f).min().unwrap_or(0);
+        let f_max = list.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        if f_min == f_max {
+            return Vec::new();
+        }
+        // Descending by max frequency so slot 0 gets the Prime core (e.g. cpu7 on SD855),
+        // slots 1..3 get Gold cores (cpu4..6), and remaining slots get Silver cores.
+        list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        list.into_iter().map(|(_, cpu)| cpu).collect()
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn pin_thread(slot_idx: usize) {
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
+    }
+    let cores = big_cores();
+    let Some(&cpu) = cores.get(slot_idx) else {
+        return;
+    };
+    let bits = usize::BITS as usize;
+    let word = cpu / bits;
+    let mut mask = [0usize; 16]; // 128 bytes on 64-bit Linux (1024 CPUs)
+    if word >= mask.len() {
+        return;
+    }
+    mask[word] = 1usize << (cpu % bits);
+    // SAFETY: valid stack buffer with exact byte size for sched_setaffinity.
+    unsafe {
+        let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[inline]
+fn pin_thread(_slot_idx: usize) {}
+
 /// Row-tile granularity of the kernels; chunk boundaries are rounded to it when rows allow.
 const TILE_ROWS: usize = 4;
 
@@ -57,6 +114,7 @@ pub struct ThreadPool {
 }
 
 fn worker(sh: Arc<Shared>, idx: usize) {
+    pin_thread(idx);
     let mut seen = 0u64;
     loop {
         let mut spins = 0;
@@ -132,6 +190,15 @@ impl ThreadPool {
     /// Runs `f(0..nchunks)` concurrently and returns when all are done. Chunk 0 runs on the
     /// caller; `nchunks` must not exceed `workers + 1`. One call at a time per pool.
     pub fn run(&self, nchunks: usize, f: &(dyn Fn(usize) + Sync)) {
+        thread_local! {
+            static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        PINNED.with(|p| {
+            if !p.get() {
+                pin_thread(0);
+                p.set(true);
+            }
+        });
         assert!(
             nchunks <= self.handles.len() + 1,
             "more chunks than threads"

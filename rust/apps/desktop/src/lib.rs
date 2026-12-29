@@ -35,6 +35,10 @@ pub struct Options {
     pub open_browser: bool,
     /// Loopback port; 0 picks a free one.
     pub port: u16,
+    /// Bind address (default `127.0.0.1`). Use `0.0.0.0` with `--token-file` for LAN access.
+    pub bind: Option<String>,
+    /// Optional path to a file containing an auth token (`Authorization: Bearer`, `?token=`, cookie).
+    pub token_file: Option<PathBuf>,
     /// RAM budget for model weights in bytes (`u64::MAX` = none); the UI can change it per load.
     pub ram_limit: Option<u64>,
 }
@@ -70,19 +74,33 @@ pub fn start(opts: &Options) -> Result<Desktop, String> {
             provider.load(&e.id)?
         }
     };
+    let auth_token = match &opts.token_file {
+        Some(p) => {
+            let s = std::fs::read_to_string(p)
+                .map_err(|e| format!("cannot read --token-file `{}`: {e}", p.display()))?;
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                return Err(format!("--token-file `{}` is empty", p.display()));
+            }
+            Some(t)
+        }
+        None => None,
+    };
     let server = Server::with_model(
         first,
         Arc::new(RingSink::new(LEDGER_CAP)),
         ServerConfig {
             default_max_tokens: 64,
+            auth_token,
             ..ServerConfig::default()
         },
     )
     .with_provider(provider.clone())
     .with_ui(UI_HTML);
+    let host = opts.bind.as_deref().unwrap_or("127.0.0.1");
     let handle = server
-        .bind(("127.0.0.1", opts.port))
-        .map_err(|e| format!("cannot bind 127.0.0.1:{}: {e}", opts.port))?;
+        .bind((host, opts.port))
+        .map_err(|e| format!("cannot bind {host}:{}: {e}", opts.port))?;
     let url = format!("http://{}/", handle.local_addr());
     if opts.open_browser {
         if let Err(e) = open_browser(&url) {
@@ -159,10 +177,14 @@ impl FsProvider {
             ));
         }
         if let Some(d) = &self.dir {
+            let model_canon = self.model.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
             let mut found: Vec<(ModelEntry, Option<PathBuf>)> = Vec::new();
             if let Ok(rd) = std::fs::read_dir(d) {
                 for e in rd.flatten() {
                     let p = e.path();
+                    if model_canon.is_some() && std::fs::canonicalize(&p).ok() == model_canon {
+                        continue;
+                    }
                     let name = e.file_name().to_string_lossy().into_owned();
                     let kind = if is_hf_dir(&p) {
                         "hf"
@@ -203,7 +225,7 @@ impl FsProvider {
         let src = open_source(path)?;
         let tok = src.tokenizer()?;
         let family = ChatFamily::detect(&src);
-        let sha = src.weights_sha256().to_string();
+        let sha = fast_model_id(path, &src);
         // Qwen4 (`qwen4exp`) has its own model type; both run on all cores (CAUTREO_THREADS).
         let is_q4 = matches!(src.meta("general.architecture"), Some(MetaValue::Str(a)) if a == "qwen4exp");
         let model: Arc<dyn cautreo_models::Model> = if is_q4 {
@@ -396,6 +418,49 @@ fn open_source(path: &Path) -> Result<AnySource, String> {
     GgufFile::open(path)
         .map(AnySource::Gguf)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn fnv1a_update(mut h: u64, data: &[u8]) -> u64 {
+    const PRIME: u64 = 0x1000_0000_01b3;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+/// Fast fingerprint for large GGUF files (> 512 MiB) so startup does not read gigabytes of cold
+/// weights into the page cache just to compute an identity hash. Set `CAUTREO_FULL_SHA256=1` for
+/// the full SHA-256.
+fn fast_model_id(path: &Path, src: &dyn ModelSource) -> String {
+    if std::env::var("CAUTREO_FULL_SHA256").as_deref() == Ok("1") {
+        return src.weights_sha256().to_string();
+    }
+    const LARGE_THRESHOLD: u64 = 512 * 1024 * 1024;
+    const EDGE: usize = 64 * 1024;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.len() > LARGE_THRESHOLD {
+            use std::io::{Read, Seek, SeekFrom};
+            if let Ok(mut f) = std::fs::File::open(path) {
+                let len = meta.len();
+                let mut head = vec![0u8; EDGE];
+                let mut tail = vec![0u8; EDGE];
+                let hn = f.read(&mut head).unwrap_or(0);
+                let tn = if f.seek(SeekFrom::End(-(EDGE as i64))).is_ok() {
+                    f.read(&mut tail).unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+                let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+                let lb = len.to_le_bytes();
+                h1 = fnv1a_update(fnv1a_update(fnv1a_update(h1, &lb), &head[..hn]), &tail[..tn]);
+                h2 = fnv1a_update(fnv1a_update(fnv1a_update(h2, &tail[..tn]), &lb), &head[..hn]);
+                return format!("fast:{h1:016x}{h2:016x}:{len}");
+            }
+        }
+    }
+    src.weights_sha256().to_string()
 }
 
 #[cfg(test)]

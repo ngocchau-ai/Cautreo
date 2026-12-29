@@ -133,6 +133,8 @@ pub struct ServerConfig {
     pub default_max_tokens: usize,
     pub max_connections: usize,
     pub io_timeout: Duration,
+    /// Optional auth token (`Authorization: Bearer`, `?token=`, or `caco_auth` cookie).
+    pub auth_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -145,6 +147,7 @@ impl Default for ServerConfig {
             default_max_tokens: 16,
             max_connections: 64,
             io_timeout: Duration::from_secs(30),
+            auth_token: None,
         }
     }
 }

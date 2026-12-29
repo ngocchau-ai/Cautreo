@@ -34,6 +34,11 @@ pub enum DType {
     IQ1S,
     /// GGUF IQ2_XXS: 256 weights, f16 d + 32 u16 (66 bytes).
     IQ2XXS,
+    /// Raw byte blob (GGUF I8, type 24), e.g. `per_layer_token_embd.nen` (BANG table).
+    I8,
+    /// Compressed MoE expert tensor `BEN` (GGUF type 208..=499, storing `s = id - 200`).
+    /// Declared block is 512 elements -> `s` bytes; actual layout uses the `"TBEN"` header.
+    Ben(u16),
 }
 
 impl DType {
@@ -46,6 +51,8 @@ impl DType {
             DType::Q4K | DType::Q5K | DType::Q6K => 256,
             DType::Q4_0 | DType::Q5_0 => 32,
             DType::Q2K | DType::IQ1S | DType::IQ2XXS => 256,
+            DType::I8 => 1,
+            DType::Ben(_) => 512,
         }
     }
 
@@ -64,6 +71,8 @@ impl DType {
             DType::Q2K => 84,
             DType::IQ1S => 50,
             DType::IQ2XXS => 66,
+            DType::I8 => 1,
+            DType::Ben(s) => s as usize,
         }
     }
 

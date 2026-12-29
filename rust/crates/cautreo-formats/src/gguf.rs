@@ -272,6 +272,8 @@ impl GgmlType {
             Self::Other(10) => Some(DType::Q2K),
             Self::Other(19) => Some(DType::IQ1S),
             Self::Other(16) => Some(DType::IQ2XXS),
+            Self::Other(24) => Some(DType::I8),
+            Self::Other(id @ 208..=499) => Some(DType::Ben((id - 200) as u16)),
             _ => None,
         }
     }
@@ -291,6 +293,8 @@ impl GgmlType {
             DType::Q2K => Self::Other(10),
             DType::IQ1S => Self::Other(19),
             DType::IQ2XXS => Self::Other(16),
+            DType::I8 => Self::Other(24),
+            DType::Ben(s) => Self::Other(200 + s as u32),
         }
     }
 
@@ -307,6 +311,8 @@ impl GgmlType {
             Self::Other(11) => Some((256, 110)),
             Self::Other(19) => Some((256, 50)),
             Self::Other(16) => Some((256, 66)),
+            Self::Other(24) => Some((1, 1)),
+            Self::Other(id @ 208..=499) => Some((512, (id - 200) as usize)),
             Self::Other(_) => None,
             t => t.dtype().map(|d| (d.block_elems(), d.block_bytes())),
         }

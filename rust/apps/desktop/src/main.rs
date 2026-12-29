@@ -2,11 +2,13 @@
 use cautreo_desktop::{start, Options};
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: cautreo-desktop [--model <file.gguf|hf_dir>] [--models-dir <folder>] [--synth] [--port N] [--no-open]\n\
+const USAGE: &str = "usage: cautreo-desktop [--model <file.gguf|hf_dir>] [--models-dir <folder>] [--synth] [--bind IP] [--port N] [--token-file <path>] [--no-open]\n\
   --model       load this model at start\n\
   --models-dir  folder scanned for *.gguf files and Hugging Face directories (picker)\n\
   --synth       offer synthetic random-weight demo models\n\
-  --port        loopback port (default: random free port)\n\
+  --bind        bind IP address (default: 127.0.0.1)\n\
+  --port        listen port (default: random free port)\n\
+  --token-file  file containing API auth token (Bearer header, ?token=, or cookie)\n\
   --no-open     do not open the browser (CI, headless)\n\
   --ram-limit   RAM budget for model weights, e.g. 6G (`none` = no limit); also settable in the app";
 
@@ -21,6 +23,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--model" => o.model = Some(PathBuf::from(val("--model")?)),
             "--models-dir" => o.models_dir = Some(PathBuf::from(val("--models-dir")?)),
+            "--bind" => o.bind = Some(val("--bind")?),
+            "--token-file" => o.token_file = Some(PathBuf::from(val("--token-file")?)),
             "--port" => {
                 o.port = val("--port")?
                     .parse()

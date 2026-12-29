@@ -155,6 +155,7 @@ struct QLayer {
 struct Ple {
     layer: usize,
     table: TensorInfo,
+    bang: Option<cautreo_kernels::tra::BangMeta>,
     row: usize,
     mult: Vec<u64>,
     offs: Vec<u64>,
@@ -326,8 +327,16 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             Ok(v) if !v.is_empty() => {
                 let layer = v[0] as usize;
                 let p = |x: &str| format!("blk.{layer}.{x}");
-                let table = find(s, "per_layer_token_embd.weight").ok_or("missing per_layer_token_embd.weight")?.clone();
-                let row = table.shape[1];
+                let (table, bang, row) = if let Some(t) = find(s, "per_layer_token_embd.weight") {
+                    (t.clone(), None, t.shape[1])
+                } else if let Some(t) = find(s, "per_layer_token_embd.nen") {
+                    let tb = s.tensor_bytes(t).map_err(|e| format!("per_layer_token_embd.nen: {e}"))?;
+                    let bm = cautreo_kernels::tra::BangMeta::open(tb)
+                        .map_err(|e| format!("per_layer_token_embd.nen: {e}"))?;
+                    (t.clone(), Some(bm), 128usize)
+                } else {
+                    return Err("missing per_layer_token_embd.weight / .nen".into());
+                };
                 let ngram = meta_int(s, &k("ple.ngram_size"))? as usize;
                 let per_gram = meta_int(s, &k("ple.heads_per_ngram"))? as usize;
                 let n_h = (ngram - 1) * per_gram;
@@ -336,6 +345,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 let pl = Ple {
                     layer,
                     row,
+                    bang,
                     mult: u(meta_ints(s, &k("ple.layer_multipliers"))?),
                     offs: u(meta_ints(s, &k("ple.head_offsets"))?),
                     vocab: u(meta_ints(s, &k("ple.head_vocab_sizes"))?),
@@ -353,6 +363,12 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 };
                 if pl.offs.len() != n_h || pl.vocab.len() != n_h || pl.mult.len() < ngram {
                     return Err("bad PLE hash tables".into());
+                }
+                if let Some(bm) = &pl.bang {
+                    let need = (0..n_h).map(|h| (pl.offs[h] + pl.vocab[h]) as usize).max().unwrap_or(0);
+                    if bm.n_rows < need {
+                        return Err(format!("BANG table has {} rows, PLE needs {need}", bm.n_rows));
+                    }
                 }
                 Some(pl)
             }
@@ -646,13 +662,26 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let hcd = hc * d;
         let rows = self.ple_rows(p, &cache.toks, pos);
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
         let mut emb = vec![0f32; rows.len() * p.row];
         let cold = crate::residency::ram_limit().is_some();
-        for (h, r) in rows.iter().enumerate() {
-            dequant_row(tw.dtype, tw.row(*r), &mut emb[h * p.row..(h + 1) * p.row]);
+        if let Some(bm) = &p.bang {
+            let slices: Vec<&[u8]> = rows.iter().map(|&r| bm.row_slice(tb, r).1).collect();
+            crate::residency::prefetch_slices(&slices);
+            for (h, r) in rows.iter().enumerate() {
+                bm.decode_row(tb, *r, &mut emb[h * p.row..(h + 1) * p.row]);
+            }
             if cold {
-                crate::residency::advise(tw.row(*r), crate::residency::Advice::Cold);
+                for sl in &slices {
+                    crate::residency::advise(sl, crate::residency::Advice::Cold);
+                }
+            }
+        } else {
+            let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+            for (h, r) in rows.iter().enumerate() {
+                dequant_row(tw.dtype, tw.row(*r), &mut emb[h * p.row..(h + 1) * p.row]);
+                if cold {
+                    crate::residency::advise(tw.row(*r), crate::residency::Advice::Cold);
+                }
             }
         }
         q4dump("ple_embd", pos, &emb);
@@ -668,7 +697,6 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -677,12 +705,26 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         // read every row of the chunk first (sorted, so the kernel sees forward reads)
         let mut order: Vec<(usize, usize, usize)> = rows.iter().enumerate().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, r)| (*r, t, h))).collect();
         order.sort_unstable();
-        for &(r, t, h) in &order {
-            dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
-        }
-        if cold {
-            for &(r, _, _) in &order {
-                crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+        if let Some(bm) = &p.bang {
+            let slices: Vec<&[u8]> = order.iter().map(|&(r, _, _)| bm.row_slice(tb, r).1).collect();
+            crate::residency::prefetch_slices(&slices);
+            for &(r, t, h) in &order {
+                bm.decode_row(tb, r, &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+            }
+            if cold {
+                for sl in &slices {
+                    crate::residency::advise(sl, crate::residency::Advice::Cold);
+                }
+            }
+        } else {
+            let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
+            for &(r, t, h) in &order {
+                dequant_row(tw.dtype, tw.row(r), &mut emb[t * ew + h * p.row..t * ew + (h + 1) * p.row]);
+            }
+            if cold {
+                for &(r, _, _) in &order {
+                    crate::residency::advise(tw.row(r), crate::residency::Advice::Cold);
+                }
             }
         }
         let (mut key, mut value) = (vec![0f32; n * hcd], vec![0f32; n * d]);

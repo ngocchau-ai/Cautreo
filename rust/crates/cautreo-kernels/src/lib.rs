@@ -11,11 +11,14 @@ pub mod amx;
 pub mod packed;
 pub mod parallel;
 pub mod scalar;
+pub mod tra;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub mod avx512;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 
 #[cfg(test)]
 mod testkit;
@@ -163,6 +166,15 @@ pub fn detect() -> Box<dyn Backend> {
             return Box::new(b);
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::env::var("CAUTREO_BACKEND").as_deref() == Ok("scalar") {
+            return Box::new(scalar::Scalar);
+        }
+        if let Some(b) = neon::Neon::new() {
+            return Box::new(b);
+        }
+    }
     Box::new(scalar::Scalar)
 }
 
@@ -292,6 +304,12 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
             }
         }
         DType::Q4_0 | DType::Q5_0 | DType::Q2K | DType::IQ1S | DType::IQ2XXS => crate::iq::dequant_row(dtype, row, out),
+        DType::I8 => {
+            for (b, o) in row.iter().zip(out.iter_mut()) {
+                *o = (*b as i8) as f32;
+            }
+        }
+        DType::Ben(_) => panic!("dequant_row not supported for {dtype:?}"),
     }
 }
 
@@ -315,7 +333,7 @@ mod detect_tests {
     fn detect_picks_a_working_backend_and_is_stable() {
         let a = detect();
         let b = detect();
-        assert!(["scalar", "avx2", "avx512"].contains(&a.name()));
+        assert!(["scalar", "avx2", "avx512", "neon", "neon-dotprod"].contains(&a.name()));
         // The micro-benchmark result is cached, so repeated calls agree.
         assert_eq!(a.name(), b.name());
         testkit::check_matvec(a.as_ref(), 41, 20).unwrap();

@@ -33,11 +33,18 @@ use cautreo_tensor::{DType, WeightView};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Storage layout of a stacked 3-D expert tensor.
+#[derive(Clone, Debug)]
+enum StackedLayout {
+    Dense { bytes_per_expert: usize },
+    Ben(cautreo_kernels::tra::BenHeader),
+}
+
 /// A stacked 3-D expert tensor viewed as `n_expert` row-blocks of `[rows, cols]`.
 #[derive(Clone, Debug)]
 pub struct Stacked {
     info: TensorInfo,
-    bytes_per_expert: usize,
+    layout: StackedLayout,
 }
 
 impl Stacked {
@@ -56,6 +63,15 @@ impl Stacked {
                 t.shape
             ));
         }
+        if matches!(t.dtype, DType::Ben(_)) {
+            let bytes = src.tensor_bytes(t).map_err(|e| format!("`{name}`: {e}"))?;
+            let hdr = cautreo_kernels::tra::BenHeader::parse(bytes, n_exp, rows, cols)
+                .map_err(|e| format!("`{name}`: {e}"))?;
+            return Ok(Self {
+                info: t.clone(),
+                layout: StackedLayout::Ben(hdr),
+            });
+        }
         let row_bytes = t.dtype.bytes_for(cols).ok_or_else(|| {
             format!(
                 "`{name}`: {cols} columns not block aligned for {:?}",
@@ -69,12 +85,26 @@ impl Stacked {
         }
         Ok(Self {
             info: t.clone(),
-            bytes_per_expert,
+            layout: StackedLayout::Dense { bytes_per_expert },
         })
     }
 
     fn slice<'a>(&self, all: &'a [u8], e: usize) -> &'a [u8] {
-        &all[e * self.bytes_per_expert..(e + 1) * self.bytes_per_expert]
+        match &self.layout {
+            StackedLayout::Dense { bytes_per_expert } => {
+                &all[e * bytes_per_expert..(e + 1) * bytes_per_expert]
+            }
+            StackedLayout::Ben(hdr) => hdr
+                .expert_byte_range(all, e)
+                .map_or(&[], |(a, b)| &all[a..b]),
+        }
+    }
+
+    fn ben_header(&self) -> Option<&cautreo_kernels::tra::BenHeader> {
+        match &self.layout {
+            StackedLayout::Ben(hdr) => Some(hdr),
+            StackedLayout::Dense { .. } => None,
+        }
     }
 }
 
@@ -257,6 +287,19 @@ impl ExpertStore {
         n_experts: usize,
         ids: &[usize],
     ) -> Result<Vec<Arc<Expert>>, String> {
+        self.fetch_inner(src, layer, layer_idx, n_experts, ids, true)
+            .map(|(v, _)| v)
+    }
+
+    fn fetch_inner(
+        &self,
+        src: &dyn ModelSource,
+        layer: &MoeLayer,
+        layer_idx: usize,
+        n_experts: usize,
+        ids: &[usize],
+        advise_miss: bool,
+    ) -> Result<(Vec<Arc<Expert>>, Vec<usize>), String> {
         let units = ids
             .iter()
             .map(|e| {
@@ -273,6 +316,7 @@ impl ExpertStore {
             t.push('\n');
         }
         let mut out = Vec::with_capacity(ids.len());
+        let mut missed = Vec::new();
         for (&e, &u) in ids.iter().zip(&units) {
             g.stats.accesses += 1;
             if !g.data.contains_key(&u) {
@@ -290,8 +334,12 @@ impl ExpertStore {
                     g.stats.evictions += 1;
                 }
                 let _ = (src, layer, e);
-                if let Some(a) = &self.advisor {
-                    a(u, true);
+                if advise_miss {
+                    if let Some(a) = &self.advisor {
+                        a(u, true);
+                    }
+                } else {
+                    missed.push(e);
                 }
                 g.data.insert(u, Arc::new(Expert));
                 g.resident.push(u);
@@ -299,7 +347,7 @@ impl ExpertStore {
             g.policy.on_access(u, tick);
             out.push(g.data[&u].clone());
         }
-        Ok(out)
+        Ok((out, missed))
     }
 }
 
@@ -368,20 +416,154 @@ pub fn moe_ffn(
     let sel = route(be, &logits, cfg.top_k, cfg.norm_topk_prob);
     drop(sp);
     let ids: Vec<usize> = sel.iter().map(|(e, _)| *e).collect();
+    let is_ben = layer.gate.ben_header().is_some()
+        && layer.up.ben_header().is_some()
+        && layer.down.ben_header().is_some();
     let sp = crate::prof::span(2);
-    let experts = store.fetch(src, layer, layer_idx, cfg.n_experts, &ids)?;
+    let (experts, missed) = store.fetch_inner(src, layer, layer_idx, cfg.n_experts, &ids, !is_ben)?;
     drop(sp);
     let sp = crate::prof::span(3);
     out.iter_mut().for_each(|v| *v = 0.0);
     drop(experts);
     let tb = |s: &Stacked| src.tensor_bytes(&s.info).map_err(|er| format!("`{}`: {er}", s.info.name));
     let (gb, ub, db) = (tb(&layer.gate)?, tb(&layer.up)?, tb(&layer.down)?);
-    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.info.dtype, r, c, s.slice(all, e)).map_err(|er| er.to_string());
+    let ib = |t: &TensorInfo| src.tensor_bytes(t).map_err(|er| format!("`{}`: {er}", t.name));
     let k = sel.len();
+    if let (Some(gh), Some(uh), Some(dh)) = (
+        layer.gate.ben_header(),
+        layer.up.ben_header(),
+        layer.down.ben_header(),
+    ) {
+        use cautreo_kernels::tra::{
+            ben_expert_down_with_buf, ben_expert_gate_up_group, BenGateUpLut,
+        };
+        let d_mask = gh.d_mask | uh.d_mask;
+        // Phase A prefetch: overlap missed gate/up slices with LUT construction.
+        let lut = if !missed.is_empty() {
+            let mut pf_gu: Vec<&[u8]> = Vec::with_capacity(missed.len() * 2);
+            for &e in &missed {
+                pf_gu.push(layer.gate.slice(gb, e));
+                pf_gu.push(layer.up.slice(ub, e));
+            }
+            let _pf_guard = crate::residency::prefetch_begin(&pf_gu);
+            BenGateUpLut::build(h, d_mask)
+        } else {
+            BenGateUpLut::build(h, d_mask)
+        };
+        // Phase B prefetch: overlap missed down slices with big-core gate/up computation.
+        let pf_dn: Vec<&[u8]> = missed.iter().map(|&e| layer.down.slice(db, e)).collect();
+        let pf_down = if !pf_dn.is_empty() {
+            Some(crate::residency::prefetch_begin(&pf_dn))
+        } else {
+            None
+        };
+        let mut gu = vec![0f32; 2 * k * f];
+        let g_cnt = f / 32;
+        let total_jobs = 2 * k * g_cnt;
+        struct Fp(*mut f32);
+        // SAFETY: each job writes its own disjoint 32-float group slice.
+        unsafe impl Sync for Fp {}
+        impl Fp {
+            fn at(&self, i: usize) -> *mut f32 {
+                self.0.wrapping_add(i)
+            }
+        }
+        let gup = Fp(gu.as_mut_ptr());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let th = be.threads().max(1).min(total_jobs).max(1);
+        cautreo_kernels::parallel::run_chunks(th, &|_| loop {
+            let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if j >= total_jobs {
+                break;
+            }
+            let g = j % g_cnt;
+            let slot = j / g_cnt;
+            let is_up = slot & 1;
+            let i = slot >> 1;
+            let e = sel[i].0;
+            // SAFETY: slot (i, is_up, g) is uniquely owned by job `j`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(gup.at((2 * i + is_up) * f + g * 32), 32) };
+            if is_up == 0 {
+                ben_expert_gate_up_group(gh, gb, e, g, &lut, dst);
+            } else {
+                ben_expert_gate_up_group(uh, ub, e, g, &lut, dst);
+            }
+        });
+        drop(pf_down);
+        let mut acts = vec![0f32; k * f];
+        for i in 0..k {
+            let (gt, up) = gu[2 * i * f..(2 * i + 2) * f].split_at_mut(f);
+            be.silu_mul(gt, up);
+            acts[i * f..(i + 1) * f].copy_from_slice(gt);
+        }
+        let mut ys = vec![0f32; k * d];
+        let ysp = Fp(ys.as_mut_ptr());
+        let next_d = std::sync::atomic::AtomicUsize::new(0);
+        let th_d = be.threads().max(1).min(k).max(1);
+        cautreo_kernels::parallel::run_chunks(th_d, &|_| {
+            let mut lut_buf = vec![0u8; 64 + 256 * 32];
+            loop {
+                let i = next_d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= k {
+                    break;
+                }
+                let e = sel[i].0;
+                // SAFETY: each expert index `i` writes its own disjoint d-float slice.
+                let dst = unsafe { std::slice::from_raw_parts_mut(ysp.at(i * d), d) };
+                ben_expert_down_with_buf(dh, db, e, &acts[i * f..(i + 1) * f], dst, &mut lut_buf);
+            }
+        });
+        for (i, (_, w)) in sel.iter().enumerate() {
+            out.iter_mut()
+                .zip(&ys[i * d..(i + 1) * d])
+                .for_each(|(o, v)| *o += w * v);
+        }
+        drop(sp);
+        if let Some(sh) = &layer.shared {
+            let sd = sh.dim;
+            let mut sgu = vec![0f32; 2 * sd + 1];
+            let p = sgu.as_mut_ptr();
+            let mut jobs = Vec::with_capacity(3);
+            jobs.push(cautreo_kernels::MvJob {
+                w: WeightView::new(sh.gate.dtype, sd, d, ib(&sh.gate)?).map_err(|e| e.to_string())?,
+                x: h,
+                y: p,
+            });
+            jobs.push(cautreo_kernels::MvJob {
+                w: WeightView::new(sh.up.dtype, sd, d, ib(&sh.up)?).map_err(|e| e.to_string())?,
+                x: h,
+                y: unsafe { p.add(sd) },
+            });
+            if let Some(t) = &sh.inp {
+                jobs.push(cautreo_kernels::MvJob {
+                    w: WeightView::new(t.dtype, 1, d, ib(t)?).map_err(|e| e.to_string())?,
+                    x: h,
+                    y: unsafe { p.add(2 * sd) },
+                });
+            }
+            // SAFETY: disjoint slices of `sgu`.
+            unsafe { be.matvec_many(&jobs) };
+            let (gt, up) = sgu[..2 * sd].split_at_mut(sd);
+            be.silu_mul(gt, up);
+            let mut shy = vec![0f32; d];
+            let wdown = WeightView::new(sh.down.dtype, d, sd, ib(&sh.down)?)
+                .map_err(|e| e.to_string())?;
+            be.matvec(&wdown, gt, &mut shy);
+            let scale = if sh.inp.is_some() {
+                1.0 / (1.0 + (-sgu[2 * sd]).exp())
+            } else {
+                1.0
+            };
+            out.iter_mut()
+                .zip(&shy)
+                .for_each(|(o, v)| *o += scale * v);
+        }
+        return Ok(());
+    }
+    let view = |s: &Stacked, all, e, r, c| WeightView::new(s.info.dtype, r, c, s.slice(all, e)).map_err(|er| er.to_string());
     let sd = layer.shared.as_ref().map_or(0, |s| s.dim);
     // phase A: every projection of `h` (gate/up of the k experts, shared gate/up/inp), one dispatch
     let mut gu = vec![0f32; 2 * k * f + 2 * sd + 1];
-    let ib = |t: &TensorInfo| src.tensor_bytes(t).map_err(|er| format!("`{}`: {er}", t.name));
     {
         let mut jobs = Vec::with_capacity(2 * k + 3);
         let p = gu.as_mut_ptr();
@@ -469,9 +651,21 @@ pub fn moe_ffn_batch(
     let sels: Vec<Vec<(usize, f32)>> = (0..n).map(|t| route(be, &lg[t * ne..(t + 1) * ne], cfg.top_k, cfg.norm_topk_prob)).collect();
     drop(sp);
     let sp = crate::prof::span(2);
+    let is_ben = layer.gate.ben_header().is_some()
+        && layer.up.ben_header().is_some()
+        && layer.down.ben_header().is_some();
+    let mut missed_all: Vec<usize> = Vec::new();
     for sel in &sels {
         let ids: Vec<usize> = sel.iter().map(|(e, _)| *e).collect();
-        drop(store.fetch(src, layer, layer_idx, ne, &ids)?);
+        let (exp, missed) = store.fetch_inner(src, layer, layer_idx, ne, &ids, !is_ben)?;
+        drop(exp);
+        if is_ben {
+            missed_all.extend(missed);
+        }
+    }
+    if is_ben {
+        missed_all.sort_unstable();
+        missed_all.dedup();
     }
     drop(sp);
     let _sp = crate::prof::span(3);
@@ -494,7 +688,70 @@ pub fn moe_ffn_batch(
     // experts (largest first) and runs the single-thread kernel; values equal the row-split
     // pooled matmul (both quantise each token once and use the same per-row dot).
     let kq = cautreo_kernels::kquant::is_kquant;
-    if be.kquant_mode() == Some(false)
+    let mut done_par = false;
+    if let (Some(gh), Some(uh), Some(dh)) = (
+        layer.gate.ben_header(),
+        layer.up.ben_header(),
+        layer.down.ben_header(),
+    ) {
+        use cautreo_kernels::tra::{
+            ben_expert_gate_up_group, BenGateUpLut,
+        };
+        let d_mask = gh.d_mask | uh.d_mask;
+        let luts: Vec<BenGateUpLut> = if !missed_all.is_empty() {
+            let mut pf_slices: Vec<&[u8]> = Vec::with_capacity(missed_all.len() * 3);
+            for &e in &missed_all {
+                pf_slices.push(layer.gate.slice(gb, e));
+                pf_slices.push(layer.up.slice(ub, e));
+                pf_slices.push(layer.down.slice(db, e));
+            }
+            let _pf_guard = crate::residency::prefetch_begin(&pf_slices);
+            (0..n)
+                .map(|t| BenGateUpLut::build(&h[t * d..(t + 1) * d], d_mask))
+                .collect()
+        } else {
+            (0..n)
+                .map(|t| BenGateUpLut::build(&h[t * d..(t + 1) * d], d_mask))
+                .collect()
+        };
+        let mut order: Vec<usize> = (0..ne).filter(|&e| !users[e].is_empty()).collect();
+        order.sort_by_key(|&e| std::cmp::Reverse(users[e].len()));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        struct Yp(*mut f32);
+        // SAFETY: every (token, choice) slot of `ys` is written by exactly one expert job.
+        unsafe impl Sync for Yp {}
+        impl Yp {
+            fn at(&self, i: usize) -> *mut f32 {
+                self.0.wrapping_add(i)
+            }
+        }
+        let yp = Yp(ys.as_mut_ptr());
+        let th = be.threads().max(1).min(order.len()).max(1);
+        let g_cnt = f / 32;
+        cautreo_kernels::parallel::run_chunks(th, &|_| {
+            let mut gt = vec![0f32; f];
+            let mut up = vec![0f32; f];
+            let mut dn = vec![0f32; d];
+            let mut lut_buf = vec![0u8; 64 + 256 * 32];
+            loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&e) = order.get(j) else { break };
+                for &(t, i) in &users[e] {
+                    let lut = &luts[t];
+                    for grp in 0..g_cnt {
+                        ben_expert_gate_up_group(gh, gb, e, grp, lut, &mut gt[grp * 32..(grp + 1) * 32]);
+                        ben_expert_gate_up_group(uh, ub, e, grp, lut, &mut up[grp * 32..(grp + 1) * 32]);
+                    }
+                    be.silu_mul(&mut gt, &up);
+                    cautreo_kernels::tra::ben_expert_down_with_buf(dh, db, e, &gt, &mut dn, &mut lut_buf);
+                    // SAFETY: slot (t, i) belongs exclusively to expert `e`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(yp.at((t * k + i) * d), d) };
+                    dst.copy_from_slice(&dn);
+                }
+            }
+        });
+        done_par = true;
+    } else if be.kquant_mode() == Some(false)
         && kq(layer.gate.info.dtype)
         && kq(layer.up.info.dtype)
         && kq(layer.down.info.dtype)
@@ -556,12 +813,8 @@ pub fn moe_ffn_batch(
         if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
+        done_par = true;
     }
-    let done_par = be.kquant_mode() == Some(false)
-        && kq(layer.gate.info.dtype)
-        && kq(layer.up.info.dtype)
-        && kq(layer.down.info.dtype)
-        && std::env::var("CAUTREO_MOE_PAR").as_deref() != Ok("0");
     let mv_max: usize = if done_par { usize::MAX } else { std::env::var("CAUTREO_MOE_MV").ok().and_then(|v| v.parse().ok()).unwrap_or(4) };
     let small: Vec<(usize, usize, usize)> = users
         .iter()

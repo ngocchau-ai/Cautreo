@@ -90,6 +90,9 @@ pub fn random_weights(rng: &mut Rng, dtype: DType, rows: usize, cols: usize) -> 
                 out.extend((0..code_bytes).map(|_| rng.next_u64() as u8));
             }
         }
+        DType::I8 | DType::Ben(_) => {
+            panic!("testkit does not synthesize {dtype:?}");
+        }
         DType::Q4_0 | DType::Q5_0 | DType::IQ1S | DType::IQ2XXS | DType::Q2K => {
             // random codes; a small valid f16 scale (Q2_K: d and dmin at the block end)
             for _ in 0..nblk {

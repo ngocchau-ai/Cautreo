@@ -80,6 +80,19 @@ pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Res
         }
     };
     inner.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let mut set_cookie_hdr: Option<String> = None;
+    if let Some(expected) = inner.cfg.auth_token.as_deref() {
+        let (ok, from_query) = check_auth(&req, expected);
+        if !ok {
+            inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            return error(&mut stream, 401, "auth_error", "unauthorized");
+        }
+        if from_query && matches!(req.path.as_str(), "/" | "/index.html") {
+            set_cookie_hdr = Some(format!(
+                "caco_auth={expected}; Path=/; HttpOnly; SameSite=Lax"
+            ));
+        }
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             let act = inner.active();
@@ -106,13 +119,19 @@ pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Res
             )
         }
         ("GET", "/" | "/index.html") => match inner.ui {
-            Some(html) => http::write_response(
-                &mut stream,
-                200,
-                "text/html; charset=utf-8",
-                &[("Cache-Control", "no-store")],
-                html.as_bytes(),
-            ),
+            Some(html) => {
+                let mut hdrs: Vec<(&str, &str)> = vec![("Cache-Control", "no-store")];
+                if let Some(ref c) = set_cookie_hdr {
+                    hdrs.push(("Set-Cookie", c.as_str()));
+                }
+                http::write_response(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    &hdrs,
+                    html.as_bytes(),
+                )
+            }
             None => {
                 inner.metrics.errors.fetch_add(1, Ordering::Relaxed);
                 error(&mut stream, 404, "not_found", "no UI configured")
@@ -140,6 +159,43 @@ pub(crate) fn handle_connection(inner: &Inner, mut stream: TcpStream) -> io::Res
             error(&mut stream, 404, "not_found", "unknown route")
         }
     }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_auth(req: &Request, expected: &str) -> (bool, bool) {
+    let eb = expected.as_bytes();
+    if let Some(auth) = req.header("authorization") {
+        if let Some(tok) = auth.strip_prefix("Bearer ") {
+            if ct_eq(tok.trim().as_bytes(), eb) {
+                return (true, false);
+            }
+        }
+    }
+    if let Some(qtok) = query_param(&req.query, "token") {
+        if ct_eq(qtok.as_bytes(), eb) {
+            return (true, true);
+        }
+    }
+    if let Some(cookie) = req.header("cookie") {
+        for part in cookie.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == "caco_auth" && ct_eq(v.trim().as_bytes(), eb) {
+                    return (true, false);
+                }
+            }
+        }
+    }
+    (false, false)
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -672,7 +728,7 @@ fn run_inference(
     let model_name = act.name.as_str();
     let n_prompt = p.prompt.len();
 
-    let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize, usize)>| {
+    let chunk = |delta: &str, role: bool, finish: Option<&str>, usage: Option<(usize, usize, usize)>, timings: Option<&GenOutcome>| {
         let fin = finish.map_or(Json::Null, Json::str);
         let choice = if chat {
             let mut d = vec![];
@@ -710,6 +766,9 @@ fn run_inference(
         ];
         if let Some((pt, ct, cached)) = usage {
             o.push(("usage", usage_json(pt, ct, cached)));
+            if let Some(go) = timings {
+                o.push(("timings", timings_json(go, ct)));
+            }
         }
         Json::obj(o).encode()
     };
@@ -720,7 +779,7 @@ fn run_inference(
     let result = if p.stream {
         http::write_sse_head(w)?;
         if chat {
-            http::write_sse_data(w, &chunk("", true, None, None))?;
+            http::write_sse_data(w, &chunk("", true, None, None, None))?;
         }
         let r = generate(inner, act, &p, &mut generated, |toks| {
             // Emit only the text that is final: the decode of all tokens must extend what was sent.
@@ -728,20 +787,20 @@ fn run_inference(
             if full.len() > emitted.len() && full.starts_with(&emitted) {
                 let delta = full[emitted.len()..].to_string();
                 emitted = full;
-                http::write_sse_data(w, &chunk(&delta, false, None, None))?;
+                http::write_sse_data(w, &chunk(&delta, false, None, None, None))?;
             }
             Ok(())
         });
         match &r {
-            Ok((finish, cached)) => {
+            Ok(go) => {
                 let full = act.tokenizer.decode(&generated);
                 if full.len() > emitted.len() && full.starts_with(&emitted) {
                     let delta = full[emitted.len()..].to_string();
-                    http::write_sse_data(w, &chunk(&delta, false, None, None))?;
+                    http::write_sse_data(w, &chunk(&delta, false, None, None, None))?;
                 }
                 http::write_sse_data(
                     w,
-                    &chunk("", false, Some(finish), Some((n_prompt, generated.len(), *cached))),
+                    &chunk("", false, Some(go.finish), Some((n_prompt, generated.len(), go.cached)), Some(go)),
                 )?;
             }
             Err(GenError::Model(m)) => {
@@ -756,7 +815,7 @@ fn run_inference(
     } else {
         let r = generate(inner, act, &p, &mut generated, |_| Ok(()));
         match &r {
-            Ok((finish, cached)) => {
+            Ok(go) => {
                 let text = act.tokenizer.decode(&generated);
                 let choice = if chat {
                     Json::obj(vec![
@@ -768,14 +827,14 @@ fn run_inference(
                                 ("content", Json::str(text)),
                             ]),
                         ),
-                        ("finish_reason", Json::str(*finish)),
+                        ("finish_reason", Json::str(go.finish)),
                     ])
                 } else {
                     Json::obj(vec![
                         ("index", Json::num(0)),
                         ("text", Json::str(text)),
                         ("logprobs", Json::Null),
-                        ("finish_reason", Json::str(*finish)),
+                        ("finish_reason", Json::str(go.finish)),
                     ])
                 };
                 let body = Json::obj(vec![
@@ -791,7 +850,8 @@ fn run_inference(
                     ("created", Json::Num(created as f64)),
                     ("model", Json::str(model_name)),
                     ("choices", Json::Arr(vec![choice])),
-                    ("usage", usage_json(n_prompt, generated.len(), *cached)),
+                    ("usage", usage_json(n_prompt, generated.len(), go.cached)),
+                    ("timings", timings_json(go, generated.len())),
                 ]);
                 json_response(w, 200, &body)?;
             }
@@ -804,6 +864,9 @@ fn run_inference(
     };
 
     let secs = t0.elapsed().as_secs_f64();
+    if cautreo_models::prof::on() {
+        eprintln!("prof {}", cautreo_models::prof::report());
+    }
     let m = &inner.metrics;
     m.prompt_tokens
         .fetch_add(n_prompt as u64, Ordering::Relaxed);
@@ -813,8 +876,8 @@ fn run_inference(
         m.last_tps
             .store((generated.len() as f64 / secs).to_bits(), Ordering::Relaxed);
     }
-    if let Ok((_, cached)) = &result {
-        m.cached_tokens.fetch_add(*cached as u64, Ordering::Relaxed);
+    if let Ok(go) = &result {
+        m.cached_tokens.fetch_add(go.cached as u64, Ordering::Relaxed);
     }
     match result {
         Ok(_) => Ok(Outcome {
@@ -852,16 +915,54 @@ enum GenError {
     Io(io::Error),
 }
 
+struct GenOutcome {
+    finish: &'static str,
+    cached: usize,
+    prompt_eval: usize,
+    prefill_ms: f64,
+    decode_steps: usize,
+    decode_ms: f64,
+}
+
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn timings_json(o: &GenOutcome, predicted_n: usize) -> Json {
+    let prompt_tps = if o.prompt_eval > 0 && o.prefill_ms > 0.0 {
+        (o.prompt_eval as f64) / (o.prefill_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let predicted_tps = if o.decode_steps > 0 && o.decode_ms > 0.0 {
+        (o.decode_steps as f64) / (o.decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    Json::obj(vec![
+        ("prompt_n", Json::num(o.prompt_eval)),
+        ("prompt_ms", Json::Num(round2(o.prefill_ms))),
+        ("prompt_per_second", Json::Num(round2(prompt_tps))),
+        ("predicted_n", Json::num(predicted_n)),
+        ("predicted_ms", Json::Num(round2(o.decode_ms))),
+        ("predicted_per_second", Json::Num(round2(predicted_tps))),
+    ])
+}
+
 /// Prefill + sampling loop. `on_token` sees all tokens so far after each new (non-EOS) token.
-/// Returns the finish reason and how many prompt tokens came from the prefix cache. The EOS
-/// token is neither stored in `out` nor decoded into text.
+/// Returns finish reason, prefix cache hit count, and separate prefill/decode timings.
+/// The EOS token is neither stored in `out` nor decoded into text.
 fn generate(
     inner: &Inner,
     act: &LoadedModel,
     p: &Params,
     out: &mut Vec<u32>,
     mut on_token: impl FnMut(&[u32]) -> io::Result<()>,
-) -> Result<(&'static str, usize), GenError> {
+) -> Result<GenOutcome, GenError> {
     let model = act.model.as_ref();
     let cache = &inner.prefix;
     let owner = Arc::as_ptr(&act.model) as *const () as usize;
@@ -869,13 +970,17 @@ fn generate(
         [b] => Some(*b),
         _ => None,
     };
+    let t_pre = Instant::now();
     let (mut state, mut logits, reused) = cache
         .prefill(model, owner, &p.prompt, boundary)
         .map_err(GenError::Model)?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let t_dec = Instant::now();
     let mut fed = p.prompt.clone();
     let mut sampler = Sampler::new(p.sampler.clone());
     let eos = act.tokenizer.eos();
     let mut finish = "length";
+    let mut decode_steps = 0usize;
     for _ in 0..p.max_tokens {
         let tok = sampler.sample(&logits).map_err(GenError::Model)?;
         if Some(tok) == eos {
@@ -890,9 +995,18 @@ fn generate(
         logits = model
             .forward(&[tok], state.as_mut())
             .map_err(GenError::Model)?;
+        decode_steps += 1;
         fed.push(tok);
     }
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     cache.touch(owner, &p.prompt[..reused]);
     cache.put(model, owner, fed, state, true);
-    Ok((finish, reused))
+    Ok(GenOutcome {
+        finish,
+        cached: reused,
+        prompt_eval: p.prompt.len().saturating_sub(reused),
+        prefill_ms,
+        decode_steps,
+        decode_ms,
+    })
 }
