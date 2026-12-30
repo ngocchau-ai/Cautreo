@@ -1179,7 +1179,14 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         }
         if let Some(lim) = crate::residency::ram_limit() {
             m.apply_ram_limit(lim, n_block)?;
+            if !crate::residency::can_release() {
+                eprintln!("warning: --ram-limit cannot release pages on this system; it is not enforced");
+            }
+            if let Err(e) = crate::residency::cap_working_set(Some(lim)) {
+                eprintln!("warning: --ram-limit: working set cap not set ({e}); only expert eviction applies");
+            }
         } else {
+            let _ = crate::residency::cap_working_set(None);
             m.repack_experts()?;
         }
         if m.mtp.is_some() {
@@ -1189,7 +1196,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     }
 
     /// RAM limit (user setting): every non-expert weight the model reads stays resident, the
-    /// rest of the budget holds the most recently used experts. A miss prefetches the expert,
+    /// rest of the budget (in bytes) holds the most recently used experts. A miss prefetches the expert,
     /// an eviction pushes it out of the page cache; the PLE table (read a row at a time) gets no
     /// readahead; weights never read again (BF16 mixers replaced at load, the MTP block) are
     /// pushed out.
@@ -1199,15 +1206,16 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let ne = self.moe.n_experts;
         let n_layers = self.cfg.n_layers;
         let mut units: Vec<[(usize, usize); 3]> = Vec::with_capacity(n_layers * ne);
-        let mut exp_bytes = 0u64;
         for l in &self.layers {
             for e in 0..ne {
                 let sl = l.moe.expert_slices(s, e)?;
-                exp_bytes += sl.iter().map(|b| b.len() as u64).sum::<u64>();
                 units.push([0, 1, 2].map(|i| (sl[i].as_ptr() as usize, sl[i].len())));
             }
         }
-        let unit = exp_bytes / units.len().max(1) as u64;
+        // whole pages: an expert keeps the pages at its ends as well
+        let sizes: Vec<u64> = units.iter().map(|r| r.iter().map(|&(p, n)| crate::residency::page_span(p, n)).sum()).collect();
+        let exp_bytes: u64 = sizes.iter().sum();
+        let empty = sizes.iter().filter(|s| **s == 0).count();
         let ple_name = self.ple.as_ref().and_then(|p| Some(p.table.as_ref()?.name.clone()));
         let mut fixed = 0u64;
         let mut dead: Vec<TensorInfo> = Vec::new();
@@ -1227,12 +1235,11 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         // ("0"/"none" = no reserve)
         let reserve: u64 = std::env::var("CAUTREO_RAM_RESERVE").ok().and_then(|v| crate::residency::parse_size(&v)).map(|v| if v == u64::MAX { 0 } else { v }).unwrap_or(640 << 20);
         let budget = limit.saturating_sub(fixed.saturating_add(reserve));
-        let cap = ((budget / unit.max(1)) as usize).max(2 * self.moe.top_k).min(units.len());
         let policy: Box<dyn cautreo_pager::ResidencyPolicy + Send> = match std::env::var("CAUTREO_EXPERT_POLICY").ok().as_deref().and_then(|v| v.strip_prefix("ema:")).and_then(|w| w.parse().ok()) {
             Some(w) => Box::new(cautreo_pager::Ema::new(w)),
             None => Box::new(cautreo_pager::Lru::new()),
         };
-        let mut store = ExpertStore::new(cap, policy);
+        let mut store = ExpertStore::with_budget(budget, sizes, policy);
         let units = Arc::new(units);
         store.set_advisor(Box::new(move |u, load| {
             if let Some(r) = units.get(u as usize) {
@@ -1254,12 +1261,12 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
         }
         eprintln!(
-            "{{\"ram_limit\":{limit},\"fixed_bytes\":{fixed},\"reserve\":{reserve},\"expert_bytes\":{exp_bytes},\"unit_bytes\":{unit},\"expert_capacity\":{cap},\"experts_total\":{},\"dead_tensors\":{}}}",
+            "{{\"ram_limit\":{limit},\"fixed_bytes\":{fixed},\"reserve\":{reserve},\"expert_bytes\":{exp_bytes},\"expert_budget\":{budget},\"experts_total\":{},\"experts_empty\":{empty},\"dead_tensors\":{}}}",
             n_layers * ne,
             dead.len()
         );
         // the dense matrices stay in RAM either way (`fixed`): tiled, they are read faster
-        if self.can_tile() {
+        if self.can_tile() && crate::residency::available_ram().is_none_or(|a| a > fixed) {
             self.tile_dense(self.be.threads())?;
         }
         Ok(())

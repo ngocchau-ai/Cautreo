@@ -79,6 +79,12 @@ pub fn huge_pages(p: *mut u8, len: usize) {
     let _ = (p, len);
 }
 
+/// Bytes of the 4 KB pages that `[p, p + n)` touches.
+pub fn page_span(p: usize, n: usize) -> u64 {
+    const PAGE: usize = 4096;
+    if n == 0 { 0 } else { ((p + n).next_multiple_of(PAGE) - p / PAGE * PAGE) as u64 }
+}
+
 /// RAM the system can still hand out, in bytes (`None` when it cannot be read).
 pub fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -136,15 +142,128 @@ pub fn advise(b: &[u8], a: Advice) {
             libc::madvise(s as *mut libc::c_void, e - s, adv);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    win::advise(b, a);
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (b, a);
     }
 }
 
+/// Whether `advise` can hand pages back on this system. Where it cannot, a RAM limit only sizes
+/// the resident set on paper, so the loader says so instead of ignoring the setting silently.
+pub const fn can_release() -> bool {
+    cfg!(any(target_os = "linux", windows))
+}
+
+/// Windows: caps the working set of this process at `limit` bytes (`None` lifts a cap set
+/// earlier). The memory manager then trims the coldest pages itself, so mapped weights cannot
+/// grow past the limit even when the expert budget guessed too high; trimmed file pages go to
+/// the standby list, which counts as available RAM. `CAUTREO_RAM_HARD=0` turns the cap off.
+/// Elsewhere this does nothing (Linux: use a cgroup).
+pub fn cap_working_set(limit: Option<u64>) -> Result<(), String> {
+    #[cfg(windows)]
+    return win::cap_working_set(limit);
+    #[cfg(not(windows))]
+    {
+        let _ = limit;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::Advice;
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PAGE: usize = 4096;
+
+    /// WIN32_MEMORY_RANGE_ENTRY
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Range {
+        addr: *const c_void,
+        len: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn VirtualUnlock(addr: *const c_void, len: usize) -> i32;
+        fn PrefetchVirtualMemory(process: *mut c_void, n: usize, ranges: *const Range, flags: u32) -> i32;
+        fn SetProcessWorkingSetSizeEx(process: *mut c_void, min: usize, max: usize, flags: u32) -> i32;
+    }
+
+    /// Prefetch and release are hints: a failure is reported once, then ignored.
+    fn warn_once(flag: &AtomicBool, what: &str) {
+        if !flag.swap(true, Ordering::Relaxed) {
+            eprintln!("warning: {what} failed: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    /// Reads all ranges ahead with one call, so the memory manager can merge the disk reads.
+    pub fn prefetch(slices: &[&[u8]]) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        let r: Vec<Range> = slices.iter().filter(|s| !s.is_empty()).map(|s| Range { addr: s.as_ptr().cast(), len: s.len() }).collect();
+        if r.is_empty() {
+            return;
+        }
+        // SAFETY: `r` holds valid ranges of live slices; the call only reads pages in.
+        if unsafe { PrefetchVirtualMemory(GetCurrentProcess(), r.len(), r.as_ptr(), 0) } == 0 {
+            warn_once(&WARNED, "PrefetchVirtualMemory");
+        }
+    }
+
+    pub fn advise(b: &[u8], a: Advice) {
+        match a {
+            Advice::WillNeed => prefetch(&[b]),
+            // Windows sets the read-ahead mode when a file is opened, not per range.
+            Advice::Random => {}
+            // Unlocking pages that are not locked takes them out of the working set: file pages
+            // go to the standby list, first in line when RAM is needed, contents kept until then.
+            // Only pages fully inside the range, so neighbours stay.
+            Advice::PageOut | Advice::DontNeed | Advice::Cold => {
+                let start = b.as_ptr() as usize;
+                let (s, e) = ((start + PAGE - 1) & !(PAGE - 1), (start + b.len()) & !(PAGE - 1));
+                if e > s {
+                    // SAFETY: the range lies inside the live slice `b`; page contents are kept.
+                    // The return value is 0 with ERROR_NOT_LOCKED here by design.
+                    unsafe { VirtualUnlock(s as *const c_void, e - s) };
+                }
+            }
+        }
+    }
+
+    pub fn cap_working_set(limit: Option<u64>) -> Result<(), String> {
+        static CAPPED: AtomicBool = AtomicBool::new(false);
+        const MIN_DISABLE: u32 = 2;
+        const MAX_ENABLE: u32 = 4;
+        const MAX_DISABLE: u32 = 8;
+        let (max, flag) = match limit {
+            Some(_) if std::env::var("CAUTREO_RAM_HARD").as_deref() == Ok("0") => return Ok(()),
+            Some(v) => (usize::try_from(v).unwrap_or(usize::MAX).max(64 << 20) & !(PAGE - 1), MAX_ENABLE),
+            None if !CAPPED.load(Ordering::Relaxed) => return Ok(()),
+            None => (64 << 20, MAX_DISABLE),
+        };
+        // SAFETY: plain call on the current process.
+        if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1 << 20, max, MIN_DISABLE | flag) } == 0 {
+            return Err(format!("SetProcessWorkingSetSizeEx: {}", std::io::Error::last_os_error()));
+        }
+        CAPPED.store(limit.is_some(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use super::{page_span, parse_size};
+    #[test]
+    fn spans_whole_pages() {
+        for (p, n, want) in [(0, 0, 0), (5, 0, 0), (0, 1, 1), (4095, 1, 1), (4095, 2, 2), (4096, 4096, 1), (1, 8192, 3)] {
+            assert_eq!(page_span(p, n), want * 4096, "{p} {n}");
+        }
+    }
     #[test]
     fn sizes() {
         assert_eq!(parse_size("6G"), Some(6 << 30));

@@ -434,6 +434,8 @@ pub struct StoreStats {
 struct Inner {
     policy: Box<dyn ResidencyPolicy + Send>,
     resident: Vec<UnitId>,
+    /// Bytes of `resident` (byte budget only).
+    used: u64,
     data: HashMap<UnitId, Arc<Expert>>,
     tick: u64,
     stats: StoreStats,
@@ -446,6 +448,8 @@ pub type Advisor = Box<dyn Fn(UnitId, bool) + Send + Sync>;
 /// Bounded resident set of experts shared by all MoE layers of a model.
 pub struct ExpertStore {
     capacity: usize,
+    /// Byte budget and the bytes of every unit; replaces `capacity`.
+    bytes: Option<(u64, Vec<u64>)>,
     inner: Mutex<Inner>,
     advisor: Option<Advisor>,
 }
@@ -456,9 +460,11 @@ impl ExpertStore {
     pub fn new(capacity: usize, policy: Box<dyn ResidencyPolicy + Send>) -> Self {
         Self {
             capacity,
+            bytes: None,
             inner: Mutex::new(Inner {
                 policy,
                 resident: Vec::new(),
+                used: 0,
                 data: HashMap::new(),
                 tick: 0,
                 stats: StoreStats::default(),
@@ -466,6 +472,18 @@ impl ExpertStore {
             }),
             advisor: None,
         }
+    }
+
+    /// Bounded by bytes: `sizes[unit]` is what unit `unit` keeps in RAM. Experts differ a lot in
+    /// size in the BEN files, so a count would not bound the bytes. Units without bytes are free.
+    /// The experts of one token always fit, whatever the budget.
+    pub fn with_budget(budget: u64, sizes: Vec<u64>, policy: Box<dyn ResidencyPolicy + Send>) -> Self {
+        Self { bytes: Some((budget, sizes)), ..Self::new(usize::MAX, policy) }
+    }
+
+    /// Bytes of the resident experts (byte budget only).
+    pub fn resident_bytes(&self) -> u64 {
+        self.inner.lock().map_or(0, |g| g.used)
     }
 
     /// Page-cache hook (RAM limit): prefetch on a miss, release on an eviction.
@@ -538,13 +556,24 @@ impl ExpertStore {
         for (&e, &u) in ids.iter().zip(&units) {
             g.stats.accesses += 1;
             if !g.data.contains_key(&u) {
+                let size = |u: UnitId| self.bytes.as_ref().map_or(0, |(_, s)| s.get(u as usize).copied().unwrap_or(0));
+                if self.bytes.is_some() && size(u) == 0 {
+                    out.push(Arc::new(Expert)); // nothing stored, nothing to keep
+                    continue;
+                }
                 g.stats.misses += 1;
-                if g.resident.len() >= self.capacity {
+                while match &self.bytes {
+                    Some((budget, _)) => g.used + size(u) > *budget,
+                    None => g.resident.len() >= self.capacity,
+                } {
                     let v = g.policy.victims(&g.resident, 1, &units);
-                    let v = *v
-                        .first()
-                        .ok_or("residency policy returned no victim (capacity too small)")?;
+                    let v = match v.first() {
+                        Some(v) => *v,
+                        None if self.bytes.is_some() => break,
+                        None => return Err("residency policy returned no victim (capacity too small)".into()),
+                    };
                     g.resident.retain(|r| *r != v);
+                    g.used -= size(v);
                     g.data.remove(&v);
                     if let Some(a) = &self.advisor {
                         a(v, false);
@@ -557,6 +586,7 @@ impl ExpertStore {
                 }
                 g.data.insert(u, Arc::new(Expert));
                 g.resident.push(u);
+                g.used += size(u);
             }
             g.policy.on_access(u, tick);
             out.push(g.data[&u].clone());
@@ -1627,6 +1657,34 @@ mod tests {
                 "cap {cap}: {} accesses, lru misses {}, ema64 misses {}",
                 r[0].1.accesses, r[0].1.misses, r[1].1.misses
             );
+        }
+    }
+
+    /// A byte budget holds for experts of very different sizes, where a count sized by the mean
+    /// does not; it changes no output, and empty experts take no room.
+    #[test]
+    fn a_byte_budget_bounds_the_resident_bytes() {
+        let plain = moe_model();
+        let want = generate(&plain);
+        let n = plain.config().moe.clone().unwrap();
+        let (k, units) = (n.top_k as u64, 2 * n.n_experts);
+        let sizes: Vec<u64> = (0..units).map(|i| [0, 10, 100, 1000][i % 4]).collect();
+        for budget in [0, 500, 1500, 2200] {
+            let mut m = moe_model();
+            let mut s = ExpertStore::with_budget(budget, sizes.clone(), Box::new(Lru::new()));
+            let live = Arc::new(Mutex::new((0u64, 0u64)));
+            let (l, z) = (live.clone(), sizes.clone());
+            s.set_advisor(Box::new(move |u, load| {
+                let mut g = l.lock().unwrap();
+                g.0 = if load { g.0 + z[u as usize] } else { g.0 - z[u as usize] };
+                g.1 = g.1.max(g.0);
+                assert!(z[u as usize] > 0, "advice for an empty expert");
+            }));
+            m.set_expert_store(s).unwrap();
+            assert_eq!(generate(&m), want, "budget {budget}");
+            let (now, peak) = *live.lock().unwrap();
+            assert_eq!(now, m.expert_store().resident_bytes());
+            assert!(peak <= budget.max(k * 1000), "budget {budget}: peak {peak}");
         }
     }
 
