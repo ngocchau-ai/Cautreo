@@ -95,7 +95,9 @@ fn decode_block(dtype: DType, blk: &[u8], out: &mut [f32]) {
         | DType::EG8
         | DType::EG9
         | DType::ED4
-        | DType::ED5 => out.fill(0.0),
+        | DType::ED5
+        | DType::I8
+        | DType::Ben(_) => out.fill(0.0),
     }
 }
 

@@ -1,0 +1,7 @@
+doc-nen
+Copyright 2026 199X Ngọc Châu
+
+The ZTAB3, ZTAB4 and ZTAB5 formats and their decoding tables come from Tam
+(Copyright 2026 NgocChau-AI, Apache License 2.0).
+The BEN and BANG formats and the BEN codebooks come from the published source of Qwen4-nen.
+This crate is a new implementation of these formats.

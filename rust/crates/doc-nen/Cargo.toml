@@ -1,0 +1,15 @@
+[package]
+name = "doc-nen"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Reader for the 91sLab compressed model formats: BEN expert tensors, BANG and ZTAB embedding tables"
+
+[lib]
+name = "doc_nen"
+
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

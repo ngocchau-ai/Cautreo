@@ -21,7 +21,8 @@ use crate::layers::{linear_prefill, linear_prefill_from, linear_step_th, LinearP
 use crate::moe::{moe_ffn, moe_ffn_batch, ExpertStore, MoeLayer};
 use crate::rope::{rope_heads_ext, RopeParams};
 use crate::{Arch, Model, ModelConfig, MoeConfig, State};
-use cautreo_formats::z3::Z3Table;
+use cautreo_formats::gguf::FileMap;
+use doc_nen::table::Table;
 use cautreo_formats::{MetaValue, ModelSource, TensorInfo};
 use cautreo_kernels::{dequant_row, Backend};
 use cautreo_tensor::WeightView;
@@ -251,36 +252,42 @@ struct MtpBlock {
     head: HcMix,
 }
 
-/// One PLE table row source: the GGUF tensor row (dequantised) or a z3 row (decoded).
-struct PleSrc<'a> {
-    tw: WeightView<'a>,
-    z3: Option<&'a Z3Table>,
+/// One PLE table row source.
+enum PleSrc<'a> {
+    /// A GGUF weight tensor, dequantised.
+    Rows(WeightView<'a>),
+    /// A compressed table (BANG or ZTAB*): in the GGUF file or in a file of its own.
+    Nen(&'a Table, &'a [u8]),
 }
 
 impl PleSrc<'_> {
     #[inline]
     fn row(&self, r: usize, out: &mut [f32]) -> Result<(), String> {
-        match self.z3 {
-            Some(t) => t.decode_row(r as u64, out),
-            None => {
-                dequant_row(self.tw.dtype, self.tw.row(r), out);
+        match self {
+            Self::Nen(t, b) => t.row(b, r as u64, out).map_err(|e| format!("PLE table: {e}")),
+            Self::Rows(w) => {
+                dequant_row(w.dtype, w.row(r), out);
                 Ok(())
             }
         }
     }
-    /// Drops the row from the page cache (`CAUTREO_RAM_LIMIT`); the z3 path reads with `pread`
-    /// from its own file, so there is no mapped page to advise.
+    /// Drops the row from the page cache (`CAUTREO_RAM_LIMIT`).
     #[inline]
     fn cold(&self, r: usize) {
-        if self.z3.is_none() {
-            crate::residency::advise(self.tw.row(r), crate::residency::Advice::Cold);
-        }
+        let b = match self {
+            Self::Rows(w) => w.row(r),
+            Self::Nen(t, b) => t.row_range(b, r as u64).map_or(&[][..], |at| &b[at]),
+        };
+        crate::residency::advise(b, crate::residency::Advice::Cold);
     }
 }
 
 struct Ple {
     layer: usize,
-    table: TensorInfo,
+    /// The table tensor; `None` when only `CAUTREO_PLE_Z3` provides the rows.
+    table: Option<TensorInfo>,
+    /// Header of a compressed `table` (`doc_nen::TABLE_TENSOR`).
+    nen: Option<Table>,
     row: usize,
     mult: Vec<u64>,
     offs: Vec<u64>,
@@ -929,11 +936,10 @@ pub struct Qwen4Model<S: ModelSource + Send + Sync> {
     kv1: Option<(usize, usize, usize, bool)>,
     /// `CAUTREO_MTP=1`: the nextn (MTP) draft block (`blk.<n_layers>`), `None` otherwise
     mtp: Option<MtpBlock>,
-    /// `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) read from a ZTAB3
-    /// file instead of the GGUF tensor (`None` = the GGUF tensor row, `dequant_row`)
-    ple_z3: Option<Z3Table>,
+    /// `CAUTREO_PLE_Z3`: PLE rows from a compressed table file instead of the GGUF tensor
+    ple_z3: Option<(FileMap, Table)>,
     /// Q4_K / Q5_K matrices re-laid in 8-row tiles (`cautreo_kernels::expk`), by name
-    tiled: HashMap<String, (cautreo_tensor::DType, crate::moe::HugeBuf)>,
+    tiled: HashMap<String, (cautreo_tensor::DType, usize, crate::moe::HugeBuf)>,
     /// Rows of the lm head that draft steps score (`short_head`).
     short: Option<ShortHead>,
 }
@@ -1069,8 +1075,19 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             Ok(v) if !v.is_empty() => {
                 let layer = v[0] as usize;
                 let p = |x: &str| format!("blk.{layer}.{x}");
-                let table = find(s, "per_layer_token_embd.weight").ok_or("missing per_layer_token_embd.weight")?.clone();
-                let row = table.shape[1];
+                let file = std::env::var("CAUTREO_PLE_Z3").is_ok_and(|v| !v.trim().is_empty());
+                let (table, nen, row) = if let Some(t) = find(s, "per_layer_token_embd.weight") {
+                    (Some(t.clone()), None, t.shape[1])
+                } else if let Some(t) = find(s, doc_nen::TABLE_TENSOR) {
+                    let b = s.tensor_bytes(t).map_err(|e| format!("`{}`: {e}", t.name))?;
+                    let n = Table::open(b).map_err(|e| format!("`{}`: {e}", t.name))?;
+                    let w = n.width();
+                    (Some(t.clone()), Some(n), w)
+                } else if file {
+                    (None, None, meta_int(s, &k("embedding_length_per_layer_input"))? as usize)
+                } else {
+                    return Err("missing per_layer_token_embd.weight".into());
+                };
                 let ngram = meta_int(s, &k("ple.ngram_size"))? as usize;
                 let per_gram = meta_int(s, &k("ple.heads_per_ngram"))? as usize;
                 let n_h = (ngram - 1) * per_gram;
@@ -1078,6 +1095,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
                 let u = |v: Vec<i64>| v.into_iter().map(|x| x as u64).collect::<Vec<u64>>();
                 let pl = Ple {
                     layer,
+                    nen,
                     row,
                     mult: u(meta_ints(s, &k("ple.layer_multipliers"))?),
                     offs: u(meta_ints(s, &k("ple.head_offsets"))?),
@@ -1130,31 +1148,31 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             };
         }
         let mut m = Self { src, cfg, be, hc, embd, output, head, layers, recur, ple, shape, rope, lin, moe, experts: ExpertStore::unbounded(), reg: Arc::new(Mutex::new(HashMap::new())), owned: HashMap::new(), kv1: kv1_cfg(), mtp, ple_z3: None, tiled: HashMap::new(), short: None };
-        // `CAUTREO_PLE_Z3=<file.z3>`: the PLE table (`per_layer_token_embd`) is read from a ZTAB3
-        // file instead of the GGUF tensor; the GGUF table stays in the file untouched.
+        // `CAUTREO_PLE_Z3=<file.z3 | file.bg>`: the PLE table is read from a compressed table file
+        // (any format of `doc_nen::table`); a table in the GGUF file stays there untouched.
         if let Some(path) = std::env::var("CAUTREO_PLE_Z3").ok().filter(|v| !v.trim().is_empty()) {
             let p = m.ple.as_ref().ok_or("CAUTREO_PLE_Z3 set but the model has no PLE table")?;
-            if p.row != cautreo_formats::z3::Z3_ROW_WIDTH {
-                return Err(format!("CAUTREO_PLE_Z3: PLE row is {} wide, z3 is 128", p.row));
+            let bad = |e: String| format!("CAUTREO_PLE_Z3: {path}: {e}");
+            let map = FileMap::open(path.trim().as_ref()).map_err(|e| bad(e.to_string()))?;
+            let t = Table::open(&map).map_err(|e| bad(e.to_string()))?;
+            if t.width() != p.row {
+                return Err(bad(format!("rows of {} values, the model wants {}", t.width(), p.row)));
             }
-            let t = Z3Table::open(path.trim()).map_err(|e| format!("CAUTREO_PLE_Z3: {e}"))?;
-            if t.rows() != p.table.shape[0] as u64 {
-                return Err(format!(
-                    "CAUTREO_PLE_Z3: table has {} rows, the GGUF PLE table has {}",
-                    t.rows(),
-                    p.table.shape[0]
-                ));
+            eprintln!("{{\"ple_table\":\"{}\",\"rows\":{},\"bytes\":{}}}", t.format(), t.rows(), map.len());
+            crate::residency::advise(&map, crate::residency::Advice::Random);
+            m.ple_z3 = Some((map, t));
+        }
+        if let Some(p) = &m.ple {
+            // every row the n-gram hash can ask for must exist
+            let need = p.offs.iter().zip(&p.vocab).map(|(o, v)| o + v).max().unwrap_or(0);
+            let have = match (&m.ple_z3, &p.nen, &p.table) {
+                (Some((_, t)), _, _) | (None, Some(t), _) => t.rows(),
+                (None, None, Some(t)) => t.shape[0] as u64,
+                (None, None, None) => 0,
+            };
+            if have < need {
+                return Err(format!("PLE table has {have} rows, the model asks for {need}"));
             }
-            eprintln!(
-                "{{\"ple_z3\":\"{}\",\"rows\":{},\"S\":{},\"ghead\":{},\"row_bytes\":{},\"z3_bytes\":{}}}",
-                path.trim().replace('\\', "/"),
-                t.rows(),
-                t.s(),
-                t.ghead(),
-                t.row_bytes(),
-                t.file_len()
-            );
-            m.ple_z3 = Some(t);
         }
         if std::env::var("CAUTREO_Q4_HC8").map_or(true, |v| v != "0") {
             m.requant_hc()?;
@@ -1190,7 +1208,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
         }
         let unit = exp_bytes / units.len().max(1) as u64;
-        let ple_name = self.ple.as_ref().map(|p| p.table.name.clone());
+        let ple_name = self.ple.as_ref().and_then(|p| Some(p.table.as_ref()?.name.clone()));
         let mut fixed = 0u64;
         let mut dead: Vec<TensorInfo> = Vec::new();
         for t in s.tensors() {
@@ -1227,10 +1245,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
         }));
         self.experts = store;
-        if let Some(p) = &self.ple {
-            if let Ok(b) = s.tensor_bytes(&p.table) {
-                advise(b, Advice::Random);
-            }
+        if let Some(Ok(b)) = self.ple.as_ref().and_then(|p| p.table.as_ref()).map(|t| s.tensor_bytes(t)) {
+            advise(b, Advice::Random);
         }
         for t in &dead {
             if let Ok(b) = s.tensor_bytes(t) {
@@ -1242,6 +1258,10 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             n_layers * ne,
             dead.len()
         );
+        // the dense matrices stay in RAM either way (`fixed`): tiled, they are read faster
+        if self.can_tile() {
+            self.tile_dense(self.be.threads())?;
+        }
         Ok(())
     }
 
@@ -1301,10 +1321,15 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         self.short.as_ref().map(|s| s.ids.as_slice())
     }
 
-    /// Re-lays the Q4_K / Q5_K projections and the lm head in 8-row tiles: same bits out, about
-    /// half the time on AVX2. Replaces their page-cache copies, so RAM use stays the same.
+    /// Re-lays the Q4_K / Q5_K matrices that every token reads (projections, lm head,
+    /// hyper-connection mixers, shared experts) in 8-row tiles: same bits out, about half the time
+    /// on AVX2. Replaces their page-cache copies, so RAM use stays the same.
     fn tile_dense(&mut self, th: usize) -> Result<(), String> {
         let mut names: Vec<TensorInfo> = vec![self.output.clone()];
+        let mixers = self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)).flat_map(|l| [&l.attn_mix, &l.ffn_mix]);
+        for m in mixers.chain([&self.head]).chain(self.mtp.iter().map(|m| &m.head)) {
+            names.extend([&m.down, &m.up].into_iter().chain(&m.inject).cloned());
+        }
         for l in self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)) {
             match &l.attn {
                 QAttn::Full { wq, wk, wv, wo, .. } => names.extend([wq, wk, wv, wo].map(|t| t.clone())),
@@ -1317,15 +1342,43 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             }
             let (rows, cols) = (t.shape[0], t.shape[1]);
             let Some(dt) = cautreo_kernels::expk::Pack::FAST.target(t.dtype) else { continue };
-            if rows % cautreo_kernels::expk::TILE != 0 || cols % 256 != 0 {
+            // the merged down mixer has `lo + hc` rows: padded with zero rows, `mixer_rows` tells
+            let mixer = t.name.contains("hc_");
+            let full = rows.next_multiple_of(cautreo_kernels::expk::TILE);
+            if (full != rows && !mixer) || cols % 256 != 0 {
                 continue;
             }
             let b = self.src.tensor_bytes(&t).map_err(|e| format!("`{}`: {e}", t.name))?;
-            let buf = crate::moe::repack_rows(b, t.dtype, dt, rows, cols, th).map_err(|e| format!("`{}`: {e}", t.name))?;
+            let mut padded = Vec::new();
+            if full != rows {
+                padded.extend_from_slice(b);
+                padded.resize(b.len() / rows * full, 0);
+            }
+            let from = if full != rows { &padded[..] } else { b };
+            let buf = crate::moe::repack_rows(from, t.dtype, dt, full, cols, th).map_err(|e| format!("`{}`: {e}", t.name))?;
             crate::residency::advise(b, crate::residency::Advice::PageOut);
-            self.tiled.insert(t.name.clone(), (dt, buf));
+            self.tiled.insert(t.name.clone(), (dt, full, buf));
+        }
+        for l in self.layers.iter_mut().chain(self.mtp.iter_mut().map(|m| &mut m.layer)) {
+            l.moe.tile_shared(&self.src, th)?;
         }
         Ok(())
+    }
+
+    /// This CPU and backend read the re-laid layouts of `cautreo_kernels::expk`.
+    fn can_relay(&self) -> bool {
+        cautreo_kernels::expk::has_simd() && self.be.kquant_mode() == Some(false)
+    }
+
+    /// `tile_dense` applies: the CPU can, and neither `CAUTREO_EXPK=0` nor `CAUTREO_EXPK_DENSE=0`.
+    fn can_tile(&self) -> bool {
+        let off = |k| std::env::var(k).as_deref() == Ok("0");
+        self.can_relay() && !off("CAUTREO_EXPK") && !off("CAUTREO_EXPK_DENSE")
+    }
+
+    /// Rows the product with mixer `t` writes (more than `t` has when it was padded to whole tiles).
+    fn mixer_rows(&self, t: &TensorInfo) -> usize {
+        self.tiled.get(&t.name).map_or(t.shape[0], |(_, r, _)| *r)
     }
 
     /// Re-lays the IQ experts into the EX layouts (`cautreo_kernels::expk`): the same weight
@@ -1338,7 +1391,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         use cautreo_kernels::expk::Pack;
         let mode = std::env::var("CAUTREO_EXPK").unwrap_or_default();
         let size = |m: &Self, pk: Pack| -> u64 { m.layers.iter().map(|l| l.moe.ex_bytes(pk) as u64).sum() };
-        if mode == "0" || !cautreo_kernels::expk::has_simd() || size(self, Pack::FAST) == 0 || self.be.kquant_mode() != Some(false) {
+        if mode == "0" || !self.can_relay() {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -1359,6 +1412,16 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
             .map(|t| t.len)
             .sum();
         let fits = |n: u64| mode == "1" || avail.is_some_and(|a| a >= n.saturating_add(rest).saturating_add(keep));
+        let dense = self.can_tile();
+        if size(self, Pack::FAST) == 0 {
+            // BEN and K-quant experts are read as they are in the file; the dense matrices, most of
+            // the bytes a token reads in the 12x files, still gain from the tiles
+            if dense && fits(0) {
+                self.tile_dense(th)?;
+                eprintln!("{{\"expk\":\"dense\",\"tiled\":{},\"seconds\":{:.1}}}", self.tiled.len(), t0.elapsed().as_secs_f64());
+            }
+            return Ok(());
+        }
         let mut pk = match std::env::var("CAUTREO_EXPK_SET").as_deref() {
             Ok("fast") => Pack::FAST,
             Ok("small") => Pack::SMALL,
@@ -1381,7 +1444,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         if let Some(m) = &mut self.mtp {
             m.layer.moe.repack_ex(&self.src, self.moe.expert_ffn_dim, self.cfg.d_model, pk, th)?;
         }
-        if std::env::var("CAUTREO_EXPK_DENSE").as_deref() != Ok("0") {
+        if dense {
             self.tile_dense(th)?;
         }
         eprintln!("{{\"expk\":true,\"set\":\"{:?},{:?},{:?}\",\"bytes\":{need},\"seconds\":{:.1}}}", pk.iq1s, pk.iq2xxs, pk.iq2xs, t0.elapsed().as_secs_f64());
@@ -1916,8 +1979,8 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     }
 
     fn view<'a>(&'a self, t: &TensorInfo) -> Result<WeightView<'a>, String> {
-        if let Some((dt, b)) = self.tiled.get(&t.name) {
-            return WeightView::new(*dt, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
+        if let Some((dt, rows, b)) = self.tiled.get(&t.name) {
+            return WeightView::new(*dt, *rows, t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
         }
         if let Some(b) = self.owned.get(&t.name) {
             return WeightView::new(cautreo_tensor::DType::Q8_0, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name));
@@ -1971,7 +2034,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let mut lo = vec![0f32; m.lo];
         drop(_sp_alloc2);
         if m.merged {
-            let mut li = vec![0f32; m.lo + hc];
+            let mut li = vec![0f32; self.mixer_rows(&m.down)];
             {
                 let _sp = crate::prof::span2(30);
                 self.mv(&m.down, &xn, &mut li)?;
@@ -2030,11 +2093,17 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         }
     }
 
-    /// Row reader for the PLE table: the z3 table (`CAUTREO_PLE_Z3`) when on, else the GGUF
-    /// tensor (`dequant_row`).
-    fn ple_src<'a>(&'a self, p: &Ple, tb: &'a [u8]) -> Result<PleSrc<'a>, String> {
-        let tw = WeightView::new(p.table.dtype, p.table.shape[0], p.row, tb).map_err(|e| e.to_string())?;
-        Ok(PleSrc { tw, z3: self.ple_z3.as_ref() })
+    /// Row reader for the PLE table: the `CAUTREO_PLE_Z3` file when given, else the GGUF tensor.
+    fn ple_src<'a>(&'a self, p: &'a Ple) -> Result<PleSrc<'a>, String> {
+        if let Some((map, t)) = &self.ple_z3 {
+            return Ok(PleSrc::Nen(t, map));
+        }
+        let info = p.table.as_ref().ok_or("the model has no PLE table")?;
+        let b = self.src.tensor_bytes(info).map_err(|e| format!("PLE table: {e}"))?;
+        match &p.nen {
+            Some(t) => Ok(PleSrc::Nen(t, b)),
+            None => WeightView::new(info.dtype, info.shape[0], p.row, b).map(PleSrc::Rows).map_err(|e| e.to_string()),
+        }
     }
 
     /// PLE n-gram rows of the token at `cache.toks[pos]`.
@@ -2068,8 +2137,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let rows = self.ple_rows(p, &cache.toks, pos);
-        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let ps = self.ple_src(p, tb)?;
+        let ps = self.ple_src(p)?;
         let mut emb = vec![0f32; rows.len() * p.row];
         let cold = crate::residency::ram_limit().is_some();
         for (h, r) in rows.iter().enumerate() {
@@ -2090,8 +2158,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
     fn ple_batch(&self, p: &Ple, cache: &mut Q4Cache, pos0: usize, n: usize, res: &mut [f32]) -> Result<(), String> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
-        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let ps = self.ple_src(p, tb)?;
+        let ps = self.ple_src(p)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -2905,7 +2972,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let inv = 1.0 / hc as f32;
         let mut lo = vec![0f32; n * m.lo];
         if m.merged {
-            let r = m.lo + hc;
+            let r = self.mixer_rows(&m.down);
             let mut li = vec![0f32; n * r];
             let _sp2 = crate::prof::span2(13);
             self.mm(&m.down, &xn, n, &mut li)?;
@@ -3581,8 +3648,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let n = pos.len();
-        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let ps = self.ple_src(p, tb)?;
+        let ps = self.ple_src(p)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -3629,8 +3695,7 @@ impl<S: ModelSource + Send + Sync> Qwen4Model<S> {
         let (d, hc) = (self.cfg.d_model, self.hc);
         let hcd = hc * d;
         let n = row_sess.len();
-        let tb = self.src.tensor_bytes(&p.table).map_err(|e| format!("PLE table: {e}"))?;
-        let ps = self.ple_src(p, tb)?;
+        let ps = self.ple_src(p)?;
         let cold = crate::residency::ram_limit().is_some();
         let nr = (p.ngram - 1) * p.per_gram;
         let ew = nr * p.row;
@@ -4607,14 +4672,19 @@ mod tests {
     }
 
     fn tiny_q4() -> TinyQ4 {
-        let (d, hc, lo) = (32usize, 2usize, 16usize);
+        tiny_q4_sized(32, 16, 64)
+    }
+
+    /// `tiny_q4` with model width `d`, expert width `eff` and `ple_row` values per table row.
+    fn tiny_q4_sized(d: usize, eff: usize, ple_row: usize) -> TinyQ4 {
+        let (hc, lo) = (2usize, 16usize);
         let hcd = hc * d;
         let (nh, nkv, hd) = (2usize, 1usize, 8usize);
-        let (n_exp, top_k, eff) = (4usize, 2usize, 16usize);
+        let (n_exp, top_k) = (4usize, 2usize);
         let vocab = 32usize;
         let (nk, nv, dk, dv, ck) = (1usize, 2usize, 4usize, 8usize, 4usize);
         let (vd, cd) = (nv * dv, 2 * nk * dk + nv * dv);
-        let (ngram, per_gram, kern, ple_row) = (3usize, 2usize, 4usize, 64usize);
+        let (ngram, per_gram, kern) = (3usize, 2usize, 4usize);
         let n_h = (ngram - 1) * per_gram;
         let mut b = Builder { infos: Vec::new(), data: Vec::new(), rng: SplitMix(0x51c0) };
         b.mat("token_embd.weight", vocab, d);
@@ -4717,6 +4787,137 @@ mod tests {
             MetaValue::Array((0..n_h).map(|_| MetaValue::Int(64)).collect()),
         );
         TinyQ4 { infos: b.infos, data: b.data, meta }
+    }
+
+    use crate::nen_samples as samples;
+
+    impl TinyQ4 {
+        /// Replaces tensor `name` by `data` of another type (and name).
+        fn put(&mut self, name: &str, to: &str, dtype: cautreo_tensor::DType, shape: Vec<usize>, data: &[u8]) {
+            let i = self.infos.iter_mut().find(|i| i.name == name).unwrap();
+            *i = TensorInfo { name: to.into(), dtype, shape, offset: self.data.len() as u64, len: data.len() as u64 };
+            self.data.extend_from_slice(data);
+        }
+    }
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// The layout of the 12x files: BEN experts and a `BANG` table inside the model.
+    fn tiny_12x() -> TinyQ4 {
+        use cautreo_tensor::DType;
+        let (d, f) = (256, 512);
+        let mut t = tiny_q4_sized(d, f, 128);
+        for l in 0..3u64 {
+            for (i, (p, r, c)) in [("gate", f, d), ("up", f, d), ("down", d, f)].into_iter().enumerate() {
+                let name = format!("blk.{l}.ffn_{p}_exps.weight");
+                let b = samples::ben_scaled(10 * l + i as u64, 4, r, c, &[0x2c00, 0xac40, 0x2b33]);
+                t.put(&name, &name, DType::Ben(8), vec![4, r, c], &b);
+            }
+        }
+        let b = samples::bang(9, 320);
+        t.put("per_layer_token_embd.weight", doc_nen::TABLE_TENSOR, DType::I8, vec![b.len()], &b);
+        t
+    }
+
+    /// The same weights, unpacked to F32.
+    fn unpacked(mut t: TinyQ4) -> TinyQ4 {
+        use cautreo_tensor::DType;
+        for i in t.infos.clone() {
+            let b = t.tensor_bytes(&i).unwrap().to_vec();
+            if let (DType::Ben(_), &[n, r, c]) = (i.dtype, &i.shape[..]) {
+                let ix = doc_nen::ben::Experts::parse(&b, n, r, c).unwrap();
+                let mut w = vec![0f32; n * r * c];
+                w.chunks_exact_mut(r * c).enumerate().for_each(|(e, w)| ix.unpack(&b, e, w));
+                t.put(&i.name, &i.name, DType::F32, i.shape.clone(), &f32_bytes(&w));
+            } else if i.name == doc_nen::TABLE_TENSOR {
+                let n = Table::open(&b).unwrap();
+                let mut w = vec![0f32; n.rows() as usize * n.width()];
+                w.chunks_exact_mut(n.width()).enumerate().for_each(|(r, w)| n.row(&b, r as u64, w).unwrap());
+                t.put(&i.name, "per_layer_token_embd.weight", DType::F32, vec![n.rows() as usize, n.width()], &f32_bytes(&w));
+            }
+        }
+        t
+    }
+
+    /// Experts and table read compressed give what the unpacked weights give, up to the 16-bit
+    /// partial sums of the BEN product; batches and several sessions give the same bits as one
+    /// token at a time.
+    #[test]
+    fn a_12x_model_runs_like_its_unpacked_weights() {
+        let load = |t| Qwen4Model::load_with_backend(t, cautreo_kernels::detect()).unwrap();
+        let (m, w) = (load(tiny_12x()), load(unpacked(tiny_12x())));
+        let toks: Vec<u32> = (0..24).map(|i| 1 + (i * 11 % 29) as u32).collect();
+        let (mut a, mut b, mut last) = (m.new_state(), w.new_state(), Vec::new());
+        let mut all = Vec::new();
+        for (i, &t) in toks.iter().enumerate() {
+            last = m.forward(&[t], a.as_mut()).unwrap();
+            let y = w.forward(&[t], b.as_mut()).unwrap();
+            let size = y.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(size > 0.0 && last.iter().zip(&y).all(|(p, q)| (p - q).abs() <= 1e-3 * size), "token {i}");
+            all.push(last.clone());
+        }
+        let mut st = m.new_state();
+        assert!(m.forward(&toks, st.as_mut()).unwrap() == last, "one batch");
+        let mut sts = vec![m.new_state(), m.new_state(), m.new_state()];
+        let got = m.forward_multi(&[&toks[..5], &toks[..24], &toks[..9]], &mut sts).unwrap();
+        assert!(got[0] == all[4] && got[1] == all[23] && got[2] == all[8], "three sessions");
+    }
+
+    /// Damaged compressed tensors are load errors.
+    #[test]
+    fn a_damaged_12x_model_is_refused() {
+        for (name, at) in [("blk.1.ffn_up_exps.weight", 0), ("blk.2.ffn_down_exps.weight", 64 + 4 + 3), (doc_nen::TABLE_TENSOR, 16)] {
+            let mut t = tiny_12x();
+            let o = t.infos.iter().find(|i| i.name == name).unwrap().offset as usize;
+            t.data[o + at] = 0xff;
+            let e = Qwen4Model::load_with_backend(t, cautreo_kernels::detect()).err().expect(name);
+            assert!(e.contains(name), "{e}");
+        }
+        let mut t = unpacked(tiny_12x());
+        let i = tiny_12x().infos.into_iter().find(|i| i.name == "blk.0.ffn_gate_exps.weight").unwrap();
+        let b = tiny_12x().tensor_bytes(&i).unwrap().to_vec();
+        t.put(&i.name, &i.name, i.dtype, i.shape.clone(), &b);
+        assert!(Qwen4Model::load_with_backend(t, cautreo_kernels::detect()).is_err(), "BEN next to other types");
+    }
+
+    /// Tiled dense matrices (projections, padded mixers, shared experts) give the same bits.
+    #[test]
+    fn tiled_dense_matrices_change_no_bit() {
+        let mut t = tiny_q4_sized(256, 16, 64);
+        let mut g = samples::Rng(5);
+        let mut n = 0;
+        for i in t.infos.clone() {
+            if i.shape.len() != 2 || i.shape[1] % 256 != 0 || ["_exps", "token_embd", "gate_inp", "ple_"].iter().any(|x| i.name.contains(x)) {
+                continue;
+            }
+            // Q4_K blocks: 2 half-precision scales, 12 bytes of 6-bit scales, 128 bytes of codes
+            let mut b = Vec::new();
+            for _ in 0..i.shape[0] * i.shape[1] / 256 {
+                b.extend_from_slice(&[0x00, 0x08, 0x00, 0x10]);
+                (0..140).for_each(|_| b.push((g.u32() >> 24) as u8));
+            }
+            t.put(&i.name, &i.name, cautreo_tensor::DType::Q4K, i.shape.clone(), &b);
+            n += 1;
+        }
+        assert!(n > 20, "{n} matrices");
+        let mut m = Qwen4Model::load_with_backend(t, cautreo_kernels::detect()).unwrap();
+        if !m.can_relay() {
+            return;
+        }
+        let run = |m: &Qwen4Model<TinyQ4>| {
+            let toks: Vec<u32> = (0..20).map(|i| 1 + (i * 7 % 30) as u32).collect();
+            let (mut st, mut st2) = (m.new_state(), m.new_state());
+            let each: Vec<Vec<f32>> = toks.iter().map(|&t| m.forward(&[t], st.as_mut()).unwrap()).collect();
+            (each, m.forward(&toks, st2.as_mut()).unwrap())
+        };
+        m.tiled.clear();
+        m.layers.iter_mut().for_each(|l| l.moe.untile_shared());
+        let plain = run(&m);
+        assert!(plain.1.iter().all(|v| v.is_finite()) && plain.1.iter().any(|v| *v != 0.0));
+        m.tile_dense(2).unwrap();
+        assert!(m.tiled.keys().any(|k| k.contains("down_inject")) && m.tiled.contains_key("output.weight"));
+        assert!(run(&m) == plain);
     }
 
     fn argmax(v: &[f32]) -> u32 {

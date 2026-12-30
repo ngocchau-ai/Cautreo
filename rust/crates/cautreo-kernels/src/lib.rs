@@ -253,6 +253,7 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
         }
         // rows of a tile are interleaved: there is no row to dequantise
         DType::EX2 | DType::EX3A | DType::EX3B | DType::EX3C | DType::ET3 | DType::EG8 | DType::EG9 | DType::ED4 | DType::ED5 => panic!("EX layouts have no row access"),
+        DType::I8 | DType::Ben(_) => panic!("{dtype:?} has no row access"),
     }
 }
 

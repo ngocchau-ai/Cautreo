@@ -278,6 +278,8 @@ impl GgmlType {
             Self::Other(20) => Some(DType::IQ4NL),
             Self::Other(23) => Some(DType::IQ4XS),
             Self::Other(41) => Some(DType::Q1_0),
+            Self::Other(24) => Some(DType::I8),
+            Self::Other(id @ 208..=499) => Some(DType::Ben(id as u16 - 200)),
             _ => None,
         }
     }
@@ -303,6 +305,8 @@ impl GgmlType {
             DType::IQ4NL => Self::Other(20),
             DType::IQ4XS => Self::Other(23),
             DType::Q1_0 => Self::Other(41),
+            DType::I8 => Self::Other(24),
+            DType::Ben(s) => Self::Other(200 + s as u32),
             // in-memory layouts, never written to a file
             DType::EX2 | DType::EX3A | DType::EX3B | DType::EX3C | DType::ET3 | DType::EG8 | DType::EG9 | DType::ED4 | DType::ED5 => Self::Other(u32::MAX),
         }
@@ -574,6 +578,26 @@ fn map_file(path: &std::path::Path) -> std::io::Result<Bytes> {
         ptr: p as *const u8,
         len,
     })
+}
+
+/// A read-only mapped file, e.g. a compressed embedding table next to the model.
+pub struct FileMap(Bytes);
+
+impl FileMap {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        return win::map_file(path).map(Self);
+        #[cfg(unix)]
+        return map_file(path).map(Self);
+        #[cfg(not(any(unix, windows)))]
+        std::fs::read(path).map(|b| Self(Bytes::Owned(b)))
+    }
+}
+impl std::ops::Deref for FileMap {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// One file part of a GGUF model: the mapped bytes and the start of its data region.

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/doc-nen",
     "crates/cautreo-tensor",
     "crates/cautreo-kernels",
     "crates/cautreo-formats",

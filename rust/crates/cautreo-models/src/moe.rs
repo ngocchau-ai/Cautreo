@@ -42,6 +42,8 @@ pub struct Stacked {
     /// Dtype of the bytes `all` returns (`info.dtype`, or the EX layout after `repack_ex`).
     dt: DType,
     ex: Option<Arc<HugeBuf>>,
+    /// Index of a `BEN` tensor: its experts differ in size, so `bytes_per_expert` is 0.
+    ben: Option<Arc<doc_nen::ben::Experts>>,
 }
 
 /// Zeroed heap buffer on a 2 MB boundary, with transparent huge pages asked for on Linux (the
@@ -101,6 +103,11 @@ impl Stacked {
                 t.shape
             ));
         }
+        if matches!(t.dtype, DType::Ben(_)) {
+            let bytes = src.tensor_bytes(t).map_err(|e| format!("`{name}`: {e}"))?;
+            let ix = doc_nen::ben::Experts::parse(bytes, n_exp, rows, cols).map_err(|e| format!("`{name}`: {e}"))?;
+            return Ok(Self { info: t.clone(), bytes_per_expert: 0, dt: t.dtype, ex: None, ben: Some(Arc::new(ix)) });
+        }
         let row_bytes = t.dtype.bytes_for(cols).ok_or_else(|| {
             format!(
                 "`{name}`: {cols} columns not block aligned for {:?}",
@@ -117,6 +124,7 @@ impl Stacked {
             bytes_per_expert,
             dt: t.dtype,
             ex: None,
+            ben: None,
         })
     }
 
@@ -181,18 +189,41 @@ impl Stacked {
     }
 
     fn slice<'a>(&self, all: &'a [u8], e: usize) -> &'a [u8] {
-        &all[e * self.bytes_per_expert..(e + 1) * self.bytes_per_expert]
+        match &self.ben {
+            Some(ix) => ix.byte_range(e).map_or(&[], |r| &all[r]),
+            None => &all[e * self.bytes_per_expert..(e + 1) * self.bytes_per_expert],
+        }
+    }
+
+    fn ben<'a>(&'a self, bytes: &'a [u8]) -> Option<doc_nen::ben::Mat<'a>> {
+        self.ben.as_deref().map(|index| doc_nen::ben::Mat { index, bytes })
     }
 }
 
 /// Always-resident shared expert(s) (fused) with optional sigmoid gate.
 #[derive(Clone, Debug)]
 struct Shared {
+    /// gate, up, down in 8-row tiles (`tile_shared`)
+    tiled: [Option<(DType, Arc<HugeBuf>)>; 3],
     gate: TensorInfo,
     up: TensorInfo,
     down: TensorInfo,
     inp: Option<TensorInfo>,
     dim: usize,
+}
+
+impl Shared {
+    /// Views of gate, up and down: tiled when `tile_shared` ran, else as in the file.
+    fn views<'a>(&'a self, src: &'a dyn ModelSource) -> Result<[WeightView<'a>; 3], String> {
+        let v = |i: usize, t: &'a TensorInfo| {
+            let (dt, b) = match &self.tiled[i] {
+                Some((dt, b)) => (*dt, &b[..]),
+                None => (t.dtype, src.tensor_bytes(t).map_err(|e| format!("`{}`: {e}", t.name))?),
+            };
+            WeightView::new(dt, t.shape[0], t.shape[1], b).map_err(|e| format!("`{}`: {e}", t.name))
+        };
+        Ok([v(0, &self.gate)?, v(1, &self.up)?, v(2, &self.down)?])
+    }
 }
 
 /// Weights of one MoE FFN layer (tensor handles only; bytes stay in the `ModelSource`).
@@ -296,6 +327,29 @@ impl MoeLayer {
         self.gate.ex_bytes(pk) + self.up.ex_bytes(pk) + self.down.ex_bytes(pk)
     }
 
+    /// Re-lays the Q4_K / Q5_K matrices of the shared expert in 8-row tiles (same bits out).
+    pub fn tile_shared(&mut self, src: &dyn ModelSource, th: usize) -> Result<(), String> {
+        let Some(sh) = &mut self.shared else { return Ok(()) };
+        for (t, slot) in [&sh.gate, &sh.up, &sh.down].into_iter().zip(&mut sh.tiled) {
+            let (rows, cols) = (t.shape[0], t.shape[1]);
+            let Some(dt) = Pack::FAST.target(t.dtype) else { continue };
+            if rows % cautreo_kernels::expk::TILE != 0 || cols % 256 != 0 {
+                continue;
+            }
+            let b = src.tensor_bytes(t).map_err(|e| format!("`{}`: {e}", t.name))?;
+            *slot = Some((dt, Arc::new(repack_rows(b, t.dtype, dt, rows, cols, th).map_err(|e| format!("`{}`: {e}", t.name))?)));
+            crate::residency::advise(b, crate::residency::Advice::PageOut);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn untile_shared(&mut self) {
+        if let Some(sh) = &mut self.shared {
+            sh.tiled = Default::default();
+        }
+    }
+
     /// Re-lays the layer's experts into the EX layouts (tensors without one stay as they are).
     pub fn repack_ex(&mut self, src: &dyn ModelSource, f: usize, d: usize, pk: Pack, th: usize) -> Result<(), String> {
         self.gate.repack_ex(src, f, d, pk, th, true)?;
@@ -322,6 +376,9 @@ impl MoeLayer {
         let up = Stacked::resolve(src, &p("ffn_up_exps.weight"), n, f, d)?;
         let down = Stacked::resolve(src, &p("ffn_down_exps.weight"), n, d, f)?;
         // Qwen3.5/3.6/4 MoE GGUFs carry the shared expert without `expert_shared_count`
+        if [&gate, &up, &down].iter().any(|s| s.ben.is_some()) && [&gate, &up, &down].iter().any(|s| s.ben.is_none()) {
+            return Err(format!("layer {layer}: BEN experts mixed with other types"));
+        }
         let shared = if cfg.n_shared_experts > 0 || find(src, &p("ffn_gate_shexp.weight")).is_some() {
             let g = find(src, &p("ffn_gate_shexp.weight"))
                 .ok_or_else(|| format!("missing tensor `{}`", p("ffn_gate_shexp.weight")))?;
@@ -340,6 +397,7 @@ impl MoeLayer {
                 Some(_) => Some(load_mat(src, &name, 1, d)?),
             };
             Some(Shared {
+                tiled: [None, None, None],
                 gate,
                 up,
                 down,
@@ -622,6 +680,9 @@ pub fn moe_ffn(
     h: &[f32],
     out: &mut [f32],
 ) -> Result<(), String> {
+    if layer.gate.ben.is_some() {
+        return moe_ffn_batch(be, src, store, cfg, layer, layer_idx, 1, h, out);
+    }
     let (d, f) = (h.len(), cfg.expert_ffn_dim);
     let mut logits = vec![0f32; cfg.n_experts];
     let sp = crate::prof::span(1);
@@ -651,8 +712,9 @@ pub fn moe_ffn(
         }
         if let Some(sh) = &layer.shared {
             let o = 2 * k * f;
-            jobs.push(cautreo_kernels::MvJob { w: WeightView::new(sh.gate.dtype, sd, d, ib(&sh.gate)?).map_err(|e| e.to_string())?, x: h, y: unsafe { p.add(o) } });
-            jobs.push(cautreo_kernels::MvJob { w: WeightView::new(sh.up.dtype, sd, d, ib(&sh.up)?).map_err(|e| e.to_string())?, x: h, y: unsafe { p.add(o + sd) } });
+            let [wg, wu, _] = sh.views(src)?;
+            jobs.push(cautreo_kernels::MvJob { w: wg, x: h, y: unsafe { p.add(o) } });
+            jobs.push(cautreo_kernels::MvJob { w: wu, x: h, y: unsafe { p.add(o + sd) } });
             if let Some(t) = &sh.inp {
                 jobs.push(cautreo_kernels::MvJob { w: WeightView::new(t.dtype, 1, d, ib(t)?).map_err(|e| e.to_string())?, x: h, y: unsafe { p.add(o + 2 * sd) } });
             }
@@ -687,7 +749,7 @@ pub fn moe_ffn(
             jobs.push(cautreo_kernels::MvJob { w: view(&layer.down, db, *e, d, f)?, x: &acts[i * f..(i + 1) * f], y: unsafe { p.add(i * d) } });
         }
         if let Some(sh) = &layer.shared {
-            jobs.push(cautreo_kernels::MvJob { w: WeightView::new(sh.down.dtype, d, sd, ib(&sh.down)?).map_err(|e| e.to_string())?, x: &acts[k * f..], y: unsafe { p.add(k * d) } });
+            jobs.push(cautreo_kernels::MvJob { w: sh.views(src)?[2], x: &acts[k * f..], y: unsafe { p.add(k * d) } });
         }
         // SAFETY: as above.
         unsafe { be.matvec_many(&jobs) };
@@ -764,6 +826,18 @@ pub fn moe_ffn_batch(
     let (gb, ub, db) = (layer.gate.all(src)?, layer.up.all(src)?, layer.down.all(src)?);
     let view = |s: &Stacked, all, e, r, c| WeightView::new(s.dt, r, c, s.slice(all, e)).map_err(|er| er.to_string());
     let mut ys = vec![0f32; n * k * d];
+    if let (Some(gate), Some(up), Some(down)) = (layer.gate.ben(gb), layer.up.ben(ub), layer.down.ben(db)) {
+        let ex = doc_nen::ben::Exec {
+            cpu: doc_nen::ben::Cpu::detect(),
+            threads: be.threads().max(1),
+            run: &|n, f| cautreo_kernels::parallel::run_chunks(n, f),
+            act: &|g, u| be.silu_mul(g, u),
+        };
+        let picks: Vec<(usize, usize)> = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |(e, _)| (t, *e))).collect();
+        doc_nen::ben::route(&ex, gate, up, down, &picks, h, &mut ys).map_err(|e| format!("layer {layer_idx}: {e}"))?;
+        // `ys` is complete: nothing is left for the row kernels below
+        users.iter_mut().for_each(Vec::clear);
+    }
     let (mut xs, mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Experts used by few tokens of this chunk: one pooled matvec dispatch for all of them
     // (gate+up, then down) instead of three pooled matmuls each. Same values as the decode
@@ -1215,8 +1289,9 @@ pub fn moe_ffn_batch(
     if let Some(sh) = &layer.shared {
         let sd = sh.dim;
         let (mut sg, mut su) = (vec![0f32; n * sd], vec![0f32; n * sd]);
-        mm(&WeightView::new(sh.gate.dtype, sd, d, ib(&sh.gate)?).map_err(|e| e.to_string())?, h, n, &mut sg);
-        mm(&WeightView::new(sh.up.dtype, sd, d, ib(&sh.up)?).map_err(|e| e.to_string())?, h, n, &mut su);
+        let [wg, wu, wd] = sh.views(src)?;
+        mm(&wg, h, n, &mut sg);
+        mm(&wu, h, n, &mut su);
         if let Some(t) = &sh.inp {
             let mut gi = vec![0f32; n];
             mm(&WeightView::new(t.dtype, 1, d, ib(t)?).map_err(|e| e.to_string())?, h, n, &mut gi);
@@ -1230,7 +1305,7 @@ pub fn moe_ffn_batch(
         crate::ffn_probe::hist_rows(layer_idx, 1, n, sd, &sg);
         crate::ffn_probe::nskip_rows(n, sd, &mut sg);
         shy = vec![0f32; n * d];
-        mm(&WeightView::new(sh.down.dtype, d, sd, ib(&sh.down)?).map_err(|e| e.to_string())?, &sg, n, &mut shy);
+        mm(&wd, &sg, n, &mut shy);
     }
     stats::T_SHARED.fetch_add(tsh.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     for t in 0..n {

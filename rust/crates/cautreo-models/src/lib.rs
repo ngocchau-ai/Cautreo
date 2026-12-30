@@ -88,6 +88,10 @@ pub mod residency;
 pub mod rope;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+/// Synthetic files of the format tests of `doc-nen`.
+#[cfg(test)]
+#[path = "../../doc-nen/tests/common/mod.rs"]
+mod nen_samples;
 
 pub use config::{config_from_source, RopeStyle, Scalars};
 pub use decoder::{DecoderModel, Mark, Snapshot};

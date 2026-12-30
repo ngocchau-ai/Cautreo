@@ -76,6 +76,7 @@ pub fn random_weights(rng: &mut Rng, dtype: DType, rows: usize, cols: usize) -> 
     let mut out = Vec::with_capacity(nblk * dtype.block_bytes());
     match dtype {
         DType::EX2 | DType::EX3A | DType::EX3B | DType::EX3C | DType::ET3 | DType::EG8 | DType::EG9 | DType::ED4 | DType::ED5 => unreachable!("built by expk::repack only"),
+        DType::I8 | DType::Ben(_) => unreachable!("not a weight matrix"),
         DType::F32 | DType::F16 | DType::BF16 => {
             for _ in 0..rows * cols {
                 let v = rng.range(-1.0, 1.0);

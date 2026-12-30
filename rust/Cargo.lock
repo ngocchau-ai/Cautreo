@@ -76,6 +76,7 @@ dependencies = [
  "cautreo-kernels",
  "cautreo-pager",
  "cautreo-tensor",
+ "doc-nen",
  "libc",
  "serde_json",
 ]
@@ -159,6 +160,10 @@ dependencies = [
  "block-buffer",
  "crypto-common",
 ]
+
+[[package]]
+name = "doc-nen"
+version = "0.1.0"
 
 [[package]]
 name = "generic-array"

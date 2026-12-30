@@ -67,6 +67,11 @@ pub enum DType {
     /// Q4_K / Q5_K in 8-row tiles (see `cautreo-kernels::expk`).
     ED4,
     ED5,
+    /// GGUF I8: raw bytes, e.g. a compressed embedding table (`doc_nen::TABLE_TENSOR`).
+    I8,
+    /// `BEN` expert tensor (GGUF type `200 + s`). Block size is for the tensor's total length only;
+    /// the content has an index of its own and is read by `doc_nen::ben`, never through a view.
+    Ben(u16),
 }
 
 impl DType {
@@ -95,6 +100,8 @@ impl DType {
             | DType::EG9
             | DType::ED4
             | DType::ED5 => 256,
+            DType::I8 => 1,
+            DType::Ben(_) => 512,
         }
     }
 
@@ -127,6 +134,8 @@ impl DType {
             DType::EG9 => 74,
             DType::ED4 => 148,
             DType::ED5 => 180,
+            DType::I8 => 1,
+            DType::Ben(s) => s as usize,
         }
     }
 
